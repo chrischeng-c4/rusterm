@@ -3,1023 +3,351 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Rusterm #539 互動設計稿 — Tab Inspector（甲：可收合區塊 vs 乙：五個頁籤）</title>
+<title>#539 Inspector 的訊息</title>
 <style>
-  /* Theme tokens: Dark = exact src/look.rs & design/v0.9.5 */
-  :root, [data-theme="dark"] {
-    --stage-bg: #070d11;
-    --surface-lowest: #091115;
-    --surface: #0f1d23;
-    --dialog: #14252c;
-    --surface-high: #1a2f38;
-    --surface-hover: #213a45;
-    --secondary-container: #1e3a4a;
-    --on-secondary-container: #cde7f5;
-    --on-surface: #e1e8ec;
-    --on-surface-variant: #8b9da7;
-    --outline: #52646e;
-    --outline-subtle: #253944;
-    --primary: #38bdf8;
-    --primary-bright: #7dd3fc;
-    --primary-container: #123548;
-    --on-primary: #091115;
-    --waiting: #ffb95f;
-    --warning-container: #3a2a12;
-    --running: #38bdf8;
-    --done: #4ee6aa;
-    --done-container: #12302a;
-    --error: #ffb4ab;
-    --error-container: #4a181c;
-    --scrim: rgba(4, 9, 12, 0.56);
-    --focus-ring: rgba(56, 189, 248, 0.34);
-    --term-dim: #8b9da7;
-    --term-prompt: #7fd8dc;
-    --shadow-panel: -12px 0 36px rgba(0, 0, 0, 0.60);
-    --shadow-win: 0 24px 60px rgba(0, 0, 0, 0.54);
-    --font-ui: "Roboto Flex", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", "Hiragino Sans CNS", "Microsoft JhengHei", system-ui, sans-serif;
-    --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+  /* Colours of the app today: src/look.rs. The app has only this dark theme. */
+  @font-face { font-family: "Roboto Flex"; font-weight: 400; src: local("Roboto Flex"), url("../../assets/fonts/RobotoFlex-Regular.ttf"); }
+  @font-face { font-family: "Roboto Flex"; font-weight: 500 700; src: local("Roboto Flex Medium"), url("../../assets/fonts/RobotoFlex-Medium.ttf"); }
+  @font-face { font-family: "JetBrains Mono"; font-weight: 400; src: local("JetBrains Mono"), url("../../assets/fonts/JetBrainsMono-Regular.ttf"); }
+  :root {
+    --stage: #070d11; --lowest: #091115; --surface: #0f1d23; --dialog: #14252c; --high: #1a2f38; --hover: #213a45;
+    --sec: #1e3a4a; --on-sec: #cde7f5; --ink: #e1e8ec; --dim: #8b9da7; --outline: #52646e; --line: #253944;
+    --primary: #38bdf8; --primary-box: #123548; --on-primary: #091115; --waiting: #ffb95f; --waiting-box: #3a2a12;
+    --done: #4ee6aa; --error: #ffb4ab; --error-box: #4a181c;
+    --ui: "Roboto Flex", -apple-system, "SF Pro Text", "PingFang TC", sans-serif; --mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
   }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 18px; background: var(--stage); color: var(--ink); font: 13px/17px var(--ui); display: flex; flex-direction: column; align-items: center; gap: 12px; }
+  button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
+  button:disabled { cursor: default; }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 
-  [data-theme="light"] {
-    --stage-bg: #e2e9ed;
-    --surface-lowest: #f7fafb;
-    --surface: #edf2f5;
-    --dialog: #ffffff;
-    --surface-high: #eaf0f3;
-    --surface-hover: #dde7ec;
-    --secondary-container: #dcecf5;
-    --on-secondary-container: #0c4a6e;
-    --on-surface: #132229;
-    --on-surface-variant: #475c67;
-    --outline: #8ca0aa;
-    --outline-subtle: #d2dee4;
-    --primary: #0369a1;
-    --primary-bright: #075985;
-    --primary-container: #e0f2fe;
-    --on-primary: #ffffff;
-    --waiting: #8a4b00;
-    --warning-container: #fff1db;
-    --running: #0369a1;
-    --done: #0f6246;
-    --done-container: #dcf5ec;
-    --error: #9f1d24;
-    --error-container: #fde8e8;
-    --scrim: rgba(19, 34, 41, 0.28);
-    --focus-ring: rgba(3, 105, 161, 0.26);
-    --term-dim: #475c67;
-    --term-prompt: #0b6e75;
-    --shadow-panel: -10px 0 30px rgba(19, 34, 41, 0.18);
-    --shadow-win: 0 20px 52px rgba(19, 34, 41, 0.16);
-  }
+  /* Notes for the reader, not part of the product */
+  .review { width: 1180px; max-width: 100%; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 9px; }
+  .review h1 { margin: 0; font-size: 15px; font-weight: 500; }
+  .rv { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .rv-pill { font-size: 11px; padding: 2px 8px; border-radius: 99px; background: var(--waiting-box); color: var(--waiting); }
+  .rv-group { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 8px; }
+  .rv button { font-size: 12px; padding: 4px 9px; border-radius: 6px; color: var(--dim); }
+  .rv button:hover { background: var(--high); }
+  .rv button.on { background: var(--primary-box); color: var(--primary); }
+  .rv-note { font-size: 12.5px; line-height: 19px; padding: 7px 11px; border-left: 3px solid var(--primary); background: var(--dialog); border-radius: 8px; color: var(--dim); }
+  .rv-note b { color: var(--ink); font-weight: 500; }
+  .is-capture { padding: 0; } .is-capture .review { display: none; }
 
-  *, *::before, *::after { box-sizing: border-box; }
-  html, body {
-    margin: 0; padding: 0; min-height: 100%;
-    background: var(--stage-bg); color: var(--on-surface);
-    font-family: var(--font-ui);
-    -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
-  }
-  body {
-    display: flex; flex-direction: column; align-items: center;
-    padding: 16px 16px 36px; gap: 14px;
-  }
-  button {
-    font-family: inherit; color: inherit; border: 0; background: transparent;
-    padding: 0; cursor: pointer; text-align: inherit;
-  }
-  button:disabled { cursor: not-allowed; }
+  /* The window */
+  .win { width: 1180px; height: 720px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; position: relative; display: grid; grid-template-columns: 208px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); flex-shrink: 0; }
+  .win.narrow { width: 760px; grid-template-columns: 0 minmax(0, 1fr); }
+  .win.narrow .side { display: none; } .win.narrow .main { grid-column: 1 / 3; }
+  .side { border-right: 1px solid var(--line); padding: 14px 10px; display: flex; flex-direction: column; gap: 6px; }
+  .lights { display: flex; gap: 7px; padding: 0 4px 10px; } .lights i { width: 11px; height: 11px; border-radius: 9px; background: var(--outline); }
+  .ws { border-radius: 14px; padding: 8px 12px; display: flex; align-items: center; gap: 8px; } .ws.on { background: var(--sec); }
+  .ws small { display: block; font-size: 11px; color: var(--dim); }
+  .main { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 10px; gap: 8px; }
+  .tabs { display: flex; gap: 4px; height: 34px; align-items: center; min-width: 0; }
+  .tab { display: flex; align-items: center; gap: 7px; height: 32px; padding: 0 11px; border-radius: 9px; color: var(--dim); white-space: nowrap; }
+  .tab.on { background: var(--high); color: var(--ink); box-shadow: inset 0 -2px var(--primary); }
+  .cols { flex: 1; min-height: 0; display: flex; gap: 8px; position: relative; }
+  .left { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+  .ctx { height: 28px; display: flex; align-items: center; gap: 8px; color: var(--dim); font: 12px var(--mono); padding: 0 4px; }
+  .term { flex: 1; min-height: 0; background: var(--lowest); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; font: 12.5px/19px var(--mono); color: var(--ink); position: relative; overflow: hidden; }
+  .term .d { color: var(--dim); } .term .g { color: var(--done); } .term .p { color: #7fd8dc; }
+  .term .box { position: absolute; left: 14px; right: 14px; bottom: 12px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 5px 2px; }
+  .cursor { display: inline-block; width: 8px; height: 15px; background: var(--primary); vertical-align: -3px; }
+  .cursor.off { background: none; box-shadow: inset 0 0 0 1px var(--outline); }
+  .closed { position: absolute; left: 8px; right: 8px; bottom: 8px; min-height: 46px; background: var(--dialog); border: 1px solid var(--waiting); border-radius: 10px; padding: 7px 8px 7px 12px; display: flex; align-items: center; gap: 9px; font: 13px/17px var(--ui); }
+  .closed small { display: block; font-size: 11.5px; line-height: 15px; color: var(--dim); }
 
-  /* Review toolbar */
-  .review-bar {
-    width: 1240px; max-width: 100%;
-    background: var(--surface); border: 1px solid var(--outline-subtle);
-    border-radius: 12px; padding: 12px 14px;
-    display: flex; flex-direction: column; gap: 9px;
-  }
-  .review-top {
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
-  }
-  .review-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .review-title h1 { margin: 0; font-size: 14.5px; font-weight: 500; }
-  .rev-pill {
-    font-size: 11px; font-weight: 500; padding: 2px 8px; border-radius: 999px;
-    background: var(--secondary-container); color: var(--on-secondary-container);
-  }
-  .rev-pill.pri { background: var(--primary-container); color: var(--primary-bright); }
-  .rev-pill.amber { background: var(--warning-container); color: var(--waiting); }
-  .review-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-  .ctrl-group {
-    display: inline-flex; align-items: center;
-    background: var(--dialog); border: 1px solid var(--outline-subtle);
-    border-radius: 8px; padding: 2px; gap: 2px;
-  }
-  .rev-btn {
-    font-size: 11.5px; line-height: 16px; padding: 4px 9px; border-radius: 6px;
-    color: var(--on-surface-variant); border: 1px solid transparent; white-space: nowrap;
-  }
-  .rev-btn:hover { color: var(--on-surface); background: var(--surface-high); }
-  .rev-btn.active {
-    background: var(--primary-container); color: var(--primary-bright);
-    border-color: var(--primary); font-weight: 500;
-  }
-  .state-tabs { display: flex; flex-wrap: wrap; gap: 5px; }
-  .state-summary {
-    font-size: 12px; line-height: 17px; color: var(--on-surface-variant);
-    padding: 7px 10px; border-radius: 8px; background: var(--dialog);
-    border-left: 3px solid var(--primary);
-  }
-  .state-summary strong { color: var(--on-surface); font-weight: 500; }
+  /* Inspector: 320 px, padding 16 px (src/inspector.rs) */
+  .insp { width: 320px; flex-shrink: 0; background: var(--dialog); border-radius: 16px; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  .narrow .insp { position: absolute; right: 0; top: 0; bottom: 0; box-shadow: -14px 0 40px rgba(0,0,0,.65); border: 1px solid var(--line); }
+  .ihead { display: flex; align-items: center; gap: 10px; padding: 14px 16px 10px; flex-shrink: 0; }
+  .iicon { width: 32px; height: 32px; border-radius: 16px; background: var(--high); display: grid; place-items: center; color: var(--primary); flex-shrink: 0; }
+  .ihead b { font-size: 14px; font-weight: 500; display: block; } .small { font-size: 11px; line-height: 15px; color: var(--dim); }
+  .icon { width: 28px; height: 28px; border-radius: 14px; display: grid; place-items: center; color: var(--dim); flex-shrink: 0; } .icon:hover { background: var(--hover); }
+  .istat { margin: 0 16px 10px; border-radius: 10px; padding: 7px 11px; display: flex; align-items: center; gap: 8px; background: var(--high); flex-shrink: 0; }
+  .istat.w { background: var(--waiting-box); color: var(--waiting); }
+  .sp { flex: 1; min-width: 0; } .row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .dot { width: 8px; height: 8px; border-radius: 4px; background: var(--dim); flex-shrink: 0; } .dot.run { background: var(--primary); } .dot.w { background: var(--waiting); } .dot.ok { background: var(--done); } .dot.err { background: var(--error); }
+  .pill { font-size: 11px; line-height: 18px; height: 18px; padding: 0 7px; border-radius: 9px; background: var(--sec); color: var(--on-sec); white-space: nowrap; }
+  .pill.w { background: var(--waiting-box); color: var(--waiting); }
+  .med { font-weight: 500; }
+  .kick { font-size: 11px; font-weight: 500; color: var(--dim); letter-spacing: .2px; }
+  .word { height: 30px; padding: 0 11px; border-radius: 15px; color: var(--primary); font-weight: 500; white-space: nowrap; } .word:hover { background: var(--hover); }
+  .word.fill { background: var(--sec); color: var(--on-sec); }
+  .prim { height: 30px; padding: 0 14px; border-radius: 15px; background: var(--primary); color: var(--on-primary); font-weight: 500; white-space: nowrap; }
+  .prim:disabled { background: none; box-shadow: inset 0 0 0 1px var(--outline); color: var(--dim); }
+  .link { color: var(--primary); font-size: 11.5px; font-weight: 500; }
 
-  body.is-capture { padding: 0; background: var(--surface); }
-  body.is-capture .review-bar,
-  body.is-capture .en-table-card,
-  body.is-capture .stage-hint { display: none !important; }
-  body.is-capture .rusterm-window { border: 0; border-radius: 0; box-shadow: none; }
-  body.is-capture .compare-wrap,
-  body.is-capture .triple-wrap {
-    padding: 16px; border-radius: 0; border: 0; width: 100%; min-height: 100vh; align-content: start;
-  }
+  /* Version with sections */
+  .secs { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; display: flex; flex-direction: column; padding: 0 8px 8px; gap: 6px; }
+  .sec { background: var(--surface); border-radius: 12px; flex-shrink: 0; display: flex; flex-direction: column; min-height: 0; }
+  .sec-h { display: flex; align-items: center; gap: 7px; height: 38px; padding: 0 8px 0 10px; width: 100%; border-radius: 12px; flex-shrink: 0; } .sec-h:hover { background: var(--high); }
+  .chev { width: 12px; color: var(--dim); font-size: 10px; } .grip { color: var(--outline); font-size: 12px; letter-spacing: -2px; padding: 0 3px; cursor: grab; }
+  .sec-b { padding: 2px 10px 11px; display: flex; flex-direction: column; gap: 9px; }
+  .sec.top { max-height: calc(100% - 132px); box-shadow: inset 0 0 0 1px var(--waiting); }
+  .sec.top .sec-b { min-height: 0; flex: 1; } .sec.top .q { flex: 0 1 auto; } .sec.top .card, .sec.top .kick { flex-shrink: 0; }
+  .sec.lift { box-shadow: 0 8px 24px rgba(0,0,0,.6), inset 0 0 0 2px var(--primary); background: var(--high); }
+  .drop { height: 3px; border-radius: 2px; background: var(--primary); flex-shrink: 0; }
 
-  /* Window */
-  .rusterm-window {
-    width: 1240px; max-width: 100%; height: 740px;
-    background: var(--surface); border: 1px solid var(--outline-subtle);
-    border-radius: 14px; box-shadow: var(--shadow-win);
-    display: flex; flex-direction: column; overflow: hidden; position: relative;
-  }
-  .rusterm-window.is-narrow { width: 680px; height: 680px; }
-  .top-bar {
-    height: 44px; flex-shrink: 0; display: flex; align-items: center; gap: 10px;
-    padding: 0 14px; border-bottom: 1px solid var(--outline-subtle);
-  }
-  .traffic-lights { display: flex; gap: 7px; flex-shrink: 0; }
-  .tl { width: 11px; height: 11px; border-radius: 999px; }
-  .tl.c { background: #ff5f56; } .tl.m { background: #ffbd2e; } .tl.x { background: #27c93f; }
-  .ws-title { font-size: 13px; font-weight: 500; white-space: nowrap; }
-  .top-spacer { flex: 1; }
-  .top-chip {
-    display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px;
-    border-radius: 13px; font-size: 11.5px; font-weight: 500; white-space: nowrap;
-    background: var(--secondary-container); color: var(--on-secondary-container);
-  }
-  .top-chip.wait { background: var(--warning-container); color: var(--waiting); }
-  .dot-sm { width: 7px; height: 7px; border-radius: 999px; display: inline-block; flex-shrink: 0; }
-  .dot-sm.wait { background: var(--waiting); }
-  .dot-sm.run { background: var(--running); }
-  .dot-sm.done { background: var(--done); }
-  .dot-sm.calm { background: var(--on-secondary-container); }
+  /* Version with pages */
+  .pagebar { display: flex; gap: 11px; padding: 0 16px; border-bottom: 1px solid var(--high); flex-shrink: 0; }
+  .pagebar button { font-size: 12.5px; color: var(--dim); padding: 5px 0 7px; white-space: nowrap; display: flex; gap: 4px; align-items: center; }
+  .pagebar button.on { color: var(--ink); font-weight: 500; box-shadow: inset 0 -3px var(--primary); }
+  .pagebar .dot { width: 6px; height: 6px; } .pagebar .pill { height: 16px; line-height: 16px; padding: 0 5px; font-size: 10.5px; }
+  .page { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; padding: 12px 16px 16px; display: flex; flex-direction: column; gap: 10px; }
+  .page.fix { overflow: hidden; }
 
-  .window-body { flex: 1; min-height: 0; display: flex; overflow: hidden; position: relative; }
-  .sidebar {
-    width: 204px; flex-shrink: 0; padding: 10px;
-    border-right: 1px solid var(--outline-subtle);
-    display: flex; flex-direction: column; gap: 6px;
-  }
-  .is-narrow .sidebar { display: none; }
-  .sb-kicker { font-size: 10.5px; font-weight: 500; color: var(--on-surface-variant); padding: 4px 8px 2px; }
-  .ws-item { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 12px; }
-  .ws-item.active { background: var(--secondary-container); color: var(--on-secondary-container); }
-  .ws-item-meta { flex: 1; min-width: 0; }
-  .ws-item-name { font-size: 12.5px; font-weight: 500; }
-  .ws-item-sub { font-size: 10.5px; color: var(--on-surface-variant); }
-  .ws-item.active .ws-item-sub { color: var(--on-secondary-container); }
+  /* A question */
+  .q { display: flex; flex-direction: column; gap: 9px; min-height: 0; }
+  .q-body { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; scrollbar-width: none; min-height: 0; padding: 2px; }
+  .q-body > * { flex-shrink: 0; }
+  .q h3 { margin: 0; font-size: 15px; line-height: 20px; font-weight: 500; }
+  .opt { display: flex; gap: 9px; padding: 8px 10px; border-radius: 12px; border: 1px solid var(--outline); background: var(--high); width: 100%; }
+  .opt .n { width: 18px; color: var(--dim); font-size: 12px; font-weight: 500; }
+  .opt.on { border-color: var(--primary); background: var(--sec); box-shadow: 0 0 0 1px var(--primary); }
+  .opt small { display: block; font-size: 12px; line-height: 16px; color: var(--dim); }
+  .own { width: 100%; height: 34px; border-radius: 17px; border: 1px solid var(--outline); background: var(--lowest); color: var(--ink); padding: 0 13px; font: 13px var(--ui); flex-shrink: 0; }
+  .own::placeholder { color: var(--dim); }
+  .keys { font-size: 11px; line-height: 15px; color: var(--dim); }
+  .foot { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .note { border-radius: 10px; padding: 8px 10px; background: var(--sec); color: var(--on-sec); font-size: 12.5px; line-height: 17px; }
+  .note.w { background: var(--waiting-box); color: var(--waiting); } .note.e { background: var(--error-box); color: var(--error); }
+  .card { background: var(--high); border-radius: 12px; padding: 9px 11px; display: flex; flex-direction: column; gap: 5px; }
+  .confirm { border: 1px solid var(--waiting); border-radius: 12px; padding: 10px 11px; display: flex; flex-direction: column; gap: 8px; background: var(--dialog); }
+  .steps { display: flex; gap: 4px; } .steps span { font-size: 12px; padding: 4px 9px; border-radius: 13px; color: var(--dim); } .steps .on { background: var(--sec); color: var(--on-sec); }
 
-  .main-area {
-    flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; padding: 0 8px 8px;
-  }
-  .tab-bar { height: 40px; flex-shrink: 0; display: flex; align-items: center; gap: 4px; padding: 0 2px; }
-  .tab-chip {
-    position: relative; height: 32px; padding: 0 10px; border-radius: 8px;
-    display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500;
-    color: var(--on-surface-variant); white-space: nowrap;
-  }
-  .tab-chip.active { background: var(--surface-high); color: var(--on-surface); }
-  .tab-chip.active::after {
-    content: ""; position: absolute; left: 10px; right: 10px; bottom: 0; height: 3px;
-    border-radius: 1.5px; background: var(--primary);
-  }
-  .q-pill {
-    font-size: 10.5px; line-height: 15px; font-weight: 500; padding: 1px 6px; border-radius: 999px;
-    background: var(--secondary-container); color: var(--on-secondary-container);
-    font-variant-numeric: tabular-nums;
-  }
-  .q-pill.wait { background: var(--warning-container); color: var(--waiting); font-weight: 600; }
-
-  .workspace-split { flex: 1; min-height: 0; display: flex; gap: 8px; position: relative; }
-  .left-col { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-  .context-row { height: 34px; flex-shrink: 0; display: flex; align-items: center; gap: 6px; padding: 0 4px; }
-  .ctx-path { font-family: var(--font-mono); font-size: 11px; color: var(--on-surface-variant); }
-  .ctx-chip { font-size: 10.5px; padding: 2px 7px; border-radius: 6px; background: var(--surface-high); }
-  .ctx-spacer { flex: 1; }
-  .ctx-insp-btn {
-    height: 26px; padding: 0 9px; border-radius: 13px;
-    background: var(--secondary-container); color: var(--on-secondary-container);
-    font-size: 11px; font-weight: 500; display: inline-flex; align-items: center; gap: 5px;
-  }
-  .terminal-pane {
-    flex: 1; min-height: 0; background: var(--surface-lowest);
-    border: 1px solid var(--outline-subtle); border-radius: 14px;
-    padding: 12px 14px; font-family: var(--font-mono); font-size: 12px; line-height: 18px;
-    display: flex; flex-direction: column;
-  }
-  .term-meta {
-    display: flex; justify-content: space-between; font-family: var(--font-ui); font-size: 11px;
-    color: var(--term-dim); padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--outline-subtle);
-  }
-  .t-dim { color: var(--term-dim); } .t-prompt { color: var(--term-prompt); } .t-done { color: var(--done); }
-  .t-wait { color: var(--waiting); }
-  .term-foot {
-    margin-top: auto; padding-top: 8px; border-top: 1px solid var(--outline-subtle);
-    font-family: var(--font-ui); font-size: 11px; color: var(--term-dim);
-    display: flex; justify-content: space-between;
-  }
-
-  .overlay-scrim { display: none; position: absolute; inset: 0; background: var(--scrim); border-radius: 12px; z-index: 15; }
-  .is-narrow .overlay-scrim { display: block; }
-
-  /* 320 px Inspector */
-  .inspector-pane {
-    width: 320px; max-width: calc(100% - 24px); flex-shrink: 0; min-height: 0;
-    background: var(--dialog); border: 1px solid var(--outline-subtle);
-    border-radius: 16px; display: flex; flex-direction: column; overflow: hidden;
-  }
-  .is-narrow .inspector-pane {
-    position: absolute; top: 0; right: 0; bottom: 0; z-index: 25;
-    box-shadow: var(--shadow-panel); border-color: var(--outline);
-  }
-  .insp-head { padding: 12px 12px 8px 14px; display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
-  .insp-avatar {
-    width: 30px; height: 30px; border-radius: 15px; background: var(--surface-high);
-    display: inline-flex; align-items: center; justify-content: center; font-size: 13px; flex-shrink: 0;
-  }
-  .insp-title-col { flex: 1; min-width: 0; }
-  .insp-title { font-size: 13.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .insp-sub { font-size: 11px; color: var(--on-surface-variant); }
-  .insp-ret-btn {
-    display: none; height: 26px; padding: 0 9px; border-radius: 13px;
-    background: var(--secondary-container); color: var(--on-secondary-container);
-    font-size: 11px; font-weight: 500; flex-shrink: 0;
-  }
-  .is-narrow .insp-ret-btn { display: inline-flex; align-items: center; }
-  .insp-close-btn {
-    width: 28px; height: 28px; border-radius: 14px; color: var(--on-surface-variant);
-    display: inline-flex; align-items: center; justify-content: center; font-size: 15px; flex-shrink: 0;
-  }
-  .insp-status {
-    margin: 0 14px 10px; padding: 8px 11px; border-radius: 12px;
-    display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 500; flex-shrink: 0;
-    background: var(--secondary-container); color: var(--on-secondary-container);
-  }
-  .insp-status.wait { background: var(--warning-container); color: var(--waiting); }
-  .insp-status.muted { background: var(--surface-high); color: var(--on-surface-variant); }
-  .insp-status .st-time { margin-left: auto; font-size: 11px; font-weight: 400; }
-
-  /* Version B: 5-tab bar inside 320px */
-  .page-bar {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 0 10px; gap: 2px; border-bottom: 1px solid var(--outline-subtle); flex-shrink: 0;
-  }
-  .page-bar.is-en { padding: 0 6px; gap: 1px; }
-  .page-tab {
-    position: relative; height: 32px; padding: 0 5px;
-    display: inline-flex; align-items: center; gap: 3px;
-    font-size: 11.5px; color: var(--on-surface-variant); white-space: nowrap;
-  }
-  .page-bar.is-en .page-tab { font-size: 10.5px; padding: 0 4px; gap: 2px; letter-spacing: -0.01em; }
-  .page-tab.active { color: var(--on-surface); font-weight: 500; }
-  .page-tab.active::after {
-    content: ""; position: absolute; left: 2px; right: 2px; bottom: 0; height: 3px;
-    border-radius: 1.5px; background: var(--primary);
-  }
-
-  .cnt-pill {
-    min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px;
-    font-size: 10px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center;
-    background: var(--secondary-container); color: var(--on-secondary-container);
-    font-variant-numeric: tabular-nums;
-  }
-  .cnt-pill.wait { background: var(--warning-container); color: var(--waiting); }
-
-  /* Scrollable body */
-  .insp-body {
-    flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px 12px;
-    display: flex; flex-direction: column; gap: 8px;
-    scrollbar-width: thin; scrollbar-color: rgba(139, 157, 167, 0.45) transparent;
-  }
-  .insp-body::-webkit-scrollbar { width: 6px; }
-  .insp-body::-webkit-scrollbar-thumb { background: rgba(139, 157, 167, 0.45); border-radius: 3px; }
-
-  /* Version A: Collapsible reorderable large sections */
-  .acc-sec {
-    background: var(--surface-high); border: 1px solid var(--outline-subtle);
-    border-radius: 12px; overflow: hidden; flex-shrink: 0;
-  }
-  .acc-sec.is-pinned { border-color: rgba(255, 185, 95, 0.55); }
-  .acc-sec.is-dragging {
-    border-color: var(--primary);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42), 0 0 0 2px var(--focus-ring);
-    opacity: 0.96;
-  }
-  .acc-sec.is-kbd-grabbed {
-    border-color: var(--primary-bright);
-    box-shadow: 0 0 0 2px var(--primary);
-  }
-  .acc-sec.is-empty {
-    background: transparent; border-style: dashed; border-color: var(--outline-subtle);
-  }
-  .drop-indicator {
-    height: 3px; border-radius: 2px; background: var(--primary);
-    box-shadow: 0 0 8px rgba(56, 189, 248, 0.65); flex-shrink: 0; margin: -2px 4px;
-  }
-  .acc-head {
-    width: 100%; display: flex; align-items: center; gap: 5px;
-    padding: 8px 10px; font-size: 12px; font-weight: 500; color: var(--on-surface);
-    background: var(--surface-high);
-  }
-  .acc-sec.is-empty .acc-head { background: transparent; color: var(--on-surface-variant); padding: 7px 10px; }
-  .acc-head.sticky { position: sticky; top: 0; z-index: 4; border-bottom: 1px solid var(--outline-subtle); }
-  .acc-drag {
-    color: var(--on-surface-variant); font-size: 11px; letter-spacing: -1px;
-    padding: 0 2px; cursor: grab;
-  }
-  .acc-drag.active { color: var(--primary); }
-  .acc-title-btn {
-    font-size: 12px; font-weight: 500; color: inherit;
-    display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
-  }
-  .acc-meta {
-    margin-left: auto; display: inline-flex; align-items: center; gap: 4px;
-    font-size: 10.5px; color: var(--on-surface-variant); font-weight: 400; white-space: nowrap;
-  }
-  .acc-move {
-    width: 18px; height: 18px; border-radius: 4px; font-size: 10px; color: var(--on-surface-variant);
-    display: inline-flex; align-items: center; justify-content: center;
-  }
-  .acc-move:hover:not(:disabled) { background: var(--dialog); color: var(--on-surface); }
-  .acc-body { padding: 2px 9px 9px; display: flex; flex-direction: column; gap: 6px; }
-  .acc-body.capped { max-height: 210px; overflow-y: auto; }
-  .acc-show-all {
-    padding: 5px 10px 8px; border-top: 1px solid var(--outline-subtle);
-    display: flex; align-items: center; justify-content: space-between; font-size: 11px;
-  }
-
-  /* Inner cards inside sections */
-  .inner-card {
-    background: var(--dialog); border: 1px solid var(--outline-subtle);
-    border-radius: 10px; padding: 8px 9px; display: flex; flex-direction: column; gap: 5px;
-  }
-  .inner-card.must { border-color: rgba(255, 185, 95, 0.45); }
-  .msg-head { display: flex; align-items: center; gap: 5px; font-size: 10.5px; }
-  .order-badge {
-    font-family: var(--font-mono); font-size: 10px; font-weight: 600;
-    padding: 1px 5px; border-radius: 4px;
-    background: var(--secondary-container); color: var(--on-secondary-container);
-  }
-  .mono-sm { font-family: var(--font-mono); font-size: 11px; color: var(--on-surface); }
-  .muted-sm { font-size: 11px; line-height: 15px; color: var(--on-surface-variant); }
-  .body-sm { font-size: 12px; line-height: 17px; color: var(--on-surface); word-break: break-word; }
-  .body-sm.clamped {
-    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
-  }
-  .calm-strip {
-    font-size: 11px; line-height: 15px; padding: 5px 7px; border-radius: 7px;
-    background: var(--secondary-container); color: var(--on-secondary-container);
-  }
-  .err-strip {
-    font-size: 11px; line-height: 15px; padding: 5px 7px; border-radius: 7px;
-    background: var(--error-container); color: var(--error);
-  }
-  .row-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .btn-pill {
-    height: 26px; padding: 0 10px; border-radius: 13px; font-size: 11px; font-weight: 500;
-    background: var(--secondary-container); color: var(--on-secondary-container);
-    display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
-  }
-  .btn-pill.primary { background: var(--primary); color: var(--on-primary); }
-  .btn-pill.outline { background: transparent; border: 1px solid var(--outline); color: var(--on-surface); }
-  .link-btn { font-size: 11px; font-weight: 500; color: var(--primary); }
-
-  .st-badge {
-    font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px; white-space: nowrap;
-  }
-  .st-badge.delivered { background: var(--done-container); color: var(--done); }
-  .st-badge.taken { background: var(--primary-container); color: var(--primary-bright); }
-  .st-badge.withdrawn { background: var(--surface-high); color: var(--on-surface-variant); border: 1px solid var(--outline-subtle); }
-  .st-badge.failed { background: var(--error-container); color: var(--error); }
-
-  .kbd-tip {
-    padding: 7px 9px; border-radius: 9px;
-    background: var(--primary-container); border: 1px solid rgba(56, 189, 248, 0.4);
-    color: var(--on-secondary-container); font-size: 11px; line-height: 15px;
-  }
-  .kbd-chip {
-    font-family: var(--font-mono); font-size: 10px; padding: 1px 4px; border-radius: 4px;
-    background: var(--dialog); color: var(--primary-bright); border: 1px solid rgba(56, 189, 248, 0.35);
-  }
-  .filter-chips { display: flex; gap: 5px; flex-wrap: wrap; }
-  .f-chip {
-    font-size: 11px; padding: 2px 9px; border-radius: 999px;
-    background: var(--dialog); color: var(--on-surface-variant); border: 1px solid var(--outline-subtle);
-  }
-  .f-chip.active {
-    background: var(--secondary-container); color: var(--on-secondary-container); border-color: var(--primary);
-  }
-  .stat-row {
-    display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--on-surface);
-  }
-  .insp-foot {
-    padding: 8px 12px 10px; border-top: 1px solid var(--outline-subtle);
-    font-size: 10.5px; line-height: 15px; color: var(--on-surface-variant); flex-shrink: 0;
-  }
-
-  /* Comparison grids */
-  .compare-wrap {
-    width: 1240px; max-width: 100%;
-    background: var(--surface); border: 1px solid var(--outline-subtle);
-    border-radius: 14px; padding: 18px;
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px;
-  }
-  .triple-wrap {
-    width: 1240px; max-width: 100%;
-    background: var(--surface); border: 1px solid var(--outline-subtle);
-    border-radius: 14px; padding: 18px;
-    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px;
-  }
-  .compare-col {
-    background: var(--dialog); border: 1px solid var(--outline-subtle);
-    border-radius: 14px; padding: 13px; display: flex; flex-direction: column; gap: 9px;
-  }
-  .compare-col.rec { border-color: var(--primary); }
-  .compare-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-  .compare-head h3 { margin: 0; font-size: 13.5px; font-weight: 500; }
-  .mock-320 {
-    width: 320px; max-width: 100%; background: var(--surface);
-    border: 1px solid var(--outline); border-radius: 14px; overflow: hidden;
-  }
-  .compare-pros {
-    margin: 0; padding-left: 17px; font-size: 11.5px; line-height: 17px; color: var(--on-surface-variant);
-  }
-  .compare-pros strong { color: var(--on-surface); font-weight: 500; }
-
-  /* English Mapping Table */
-  .en-table-card {
-    width: 1240px; max-width: 100%;
-    background: var(--surface); border: 1px solid var(--outline-subtle);
-    border-radius: 12px; padding: 14px 16px; display: none;
-  }
-  .en-table-card.open { display: block; }
-  .en-table-card h2 { margin: 0 0 10px; font-size: 14px; font-weight: 500; }
-  .en-table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  .en-table th, .en-table td {
-    text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--outline-subtle); vertical-align: top;
-  }
-  .en-table th { color: var(--on-surface-variant); background: var(--dialog); font-weight: 500; }
-  .en-table code { font-family: var(--font-mono); font-size: 11.5px; color: var(--primary-bright); }
-  .stage-hint { font-size: 11.5px; color: var(--on-surface-variant); text-align: center; }
+  /* Messages */
+  .badge { font: 10px/16px var(--mono); padding: 0 5px; border-radius: 4px; background: var(--sec); color: var(--on-sec); }
+  .who { font: 11px/15px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .txt { font-size: 12.5px; line-height: 17px; overflow-wrap: anywhere; }
+  .clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; } .clamp.two { -webkit-line-clamp: 2; }
+  .hist { padding: 7px 0; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 3px; } .hist:first-child { border-top: 0; }
+  .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; border: 1px solid var(--outline); border-radius: 14px; height: 28px; overflow: hidden; }
+  .seg button { font-size: 12px; font-weight: 500; text-align: center; } .seg button + button { border-left: 1px solid var(--outline); } .seg .on { background: var(--sec); color: var(--on-sec); }
+  .err { color: var(--error); }
+  .pair { display: flex; gap: 26px; } .pair figure { margin: 0; display: flex; flex-direction: column; gap: 8px; } .pair figcaption { font-size: 12.5px; color: var(--dim); max-width: 320px; }
+  .pairs { background: var(--stage); padding: 18px 24px; display: flex; justify-content: center; } .pairs .insp { height: 640px; }
 </style>
 </head>
-<body data-theme="dark">
-
-<div class="review-bar" role="region" aria-label="設計稿狀態切換列">
-  <div class="review-top">
-    <div class="review-title">
-      <h1>#539 Tab Inspector — 甲：可收合區塊（主提案）vs 乙：五個頁籤（對照）</h1>
-      <span class="rev-pill">Rusterm 0.10.0 設計稿</span>
-      <span class="rev-pill pri">甲為主要提案</span>
-      <span class="rev-pill amber">待擁有者核准</span>
-    </div>
-    <div class="review-controls">
-      <div class="ctrl-group" role="group" aria-label="語言">
-        <button class="rev-btn active" data-lang="zh">中文</button>
-        <button class="rev-btn" data-lang="en">EN</button>
-      </div>
-      <div class="ctrl-group" role="group" aria-label="視窗寬度">
-        <button class="rev-btn active" data-layout="wide">一般寬度</button>
-        <button class="rev-btn" data-layout="narrow">窄視窗浮層</button>
-      </div>
-      <div class="ctrl-group" role="group" aria-label="外觀主題">
-        <button class="rev-btn active" data-theme-btn="dark">深色</button>
-        <button class="rev-btn" data-theme-btn="light">淺色</button>
-      </div>
-      <button class="rev-btn" id="toggle-en">英文對照表</button>
-    </div>
+<body>
+<div class="review" role="region" aria-label="設計稿說明">
+  <div class="rv"><h1>#539 Inspector 的訊息</h1><span class="rv-pill">第 2 版 · 待核准 · 不在 Folio</span></div>
+  <div class="rv">
+    <span class="rv-group"><button data-set="frame" data-val="sections">區塊</button><button data-set="frame" data-val="pages">頁籤</button></span>
+    <span class="rv-group"><button data-set="win" data-val="wide">一般寬度</button><button data-set="win" data-val="narrow">窄視窗</button></span>
   </div>
-  <div class="state-tabs" role="tablist" aria-label="切換狀態">
-    <button class="rev-btn active" data-state="all-expanded">甲：全部展開</button>
-    <button class="rev-btn" data-state="all-collapsed">甲：全部收合</button>
-    <button class="rev-btn" data-state="reorder-drag-kbd">甲：拖曳與鍵盤排序</button>
-    <button class="rev-btn" data-state="long-section">甲：某一段很長（1a vs 1b）</button>
-    <button class="rev-btn" data-state="must-pin-and-restore">甲：必須回答置頂與歸位</button>
-    <button class="rev-btn" data-state="messages-detail">甲：訊息區塊細節</button>
-    <button class="rev-btn" data-state="shell-tab">甲：Shell 分頁</button>
-    <button class="rev-btn" data-state="version-b-tabs">乙：五個頁籤（對照）</button>
-    <button class="rev-btn" data-state="compare-a-vs-b">甲 vs 乙 並列比較</button>
-  </div>
-  <div class="state-summary" id="state-summary"></div>
+  <div class="rv" id="states"></div>
+  <div class="rv-note" id="note"></div>
 </div>
-
-<div id="stage-host"></div>
-
-<p class="stage-hint">提示：甲版可直接點擊區塊標頭收合／展開，或按右側 ↑↓ 模擬鍵盤改順序；所有區塊順序與收合狀態為全域設定（跨分頁一致、重開後保留）。只有「必須回答」等待期間會暫時置頂展開。</p>
-
-<section class="en-table-card" id="en-table-card" aria-label="繁體中文與英文介面文字對照表">
-  <h2>介面文字英文對照表（App 介面以英文為主）</h2>
-  <table class="en-table">
-    <thead>
-      <tr><th style="width:30%;">台灣繁體中文（設計稿）</th><th style="width:34%;">English (App UI)</th><th>用途說明</th></tr>
-    </thead>
-    <tbody>
-      <tr><td>概覽 · 程序 · 問答 · 訊息 · 排程</td><td><code>Overview · Processes · Questions · Messages · Loops</code></td><td>甲版五個可收合區塊 / 乙版五個頁籤</td></tr>
-      <tr><td>暫時置頂</td><td><code>Pinned</code></td><td>必須回答等待時暫時移到最上方</td></tr>
-      <tr><td>2 待送 / 1 等你 / 3 個程序 / 空</td><td><code>2 waiting / 1 waiting / 3 running / Empty</code></td><td>收合時仍顯示的狀態摘要</td></tr>
-      <tr><td>顯示全部（共 6 則）</td><td><code>Show all (6)</code></td><td>甲-1a 長區塊展開按鈕</td></tr>
-      <tr><td>待送訊息 / 收發紀錄</td><td><code>Queued messages / History</code></td><td>訊息區塊內的兩個子段</td></tr>
-      <tr><td>現在就插話送出</td><td><code>Send now (steer)</code></td><td>#510 part 3 插話按鈕位置</td></tr>
-      <tr><td>已等待超過 3 小時（這輪尚未結束）</td><td><code>Waiting over 3 h (turn still running)</code></td><td>久候平靜藍灰提示，不用琥珀</td></tr>
-      <tr><td>已送達 / 已取走 / 已撤回 / 失敗</td><td><code>Delivered / Taken / Withdrawn / Failed</code></td><td>歷史紀錄狀態</td></tr>
-      <tr><td>抓起區塊 → ↑↓ 移動 → Enter 放下</td><td><code>Space to grab → ↑↓ move → Enter drop</code></td><td>鍵盤改順序操作提示</td></tr>
-      <tr><td>收合的區塊不發出查詢</td><td><code>Collapsed sections pause queries</code></td><td>效能與背景請求邊界</td></tr>
-    </tbody>
-  </table>
-</section>
-
+<div id="stage"></div>
 <script>
 (function() {
-  const STATE_INFO = {
-    "all-expanded": {
-      title: "甲：可收合區塊 — 全部展開（主要提案）",
-      desc: "整個 Tab Inspector 取消頁籤列，改為單欄五個可收合、可排序大區塊（概覽、程序、問答、訊息、排程）。所有狀態一眼可見，沒有 320 px 五個英文頁籤擠爆的問題。"
-    },
-    "all-collapsed": {
-      title: "甲：可收合區塊 — 全部收合",
-      desc: "每個區塊收合後仍保留一行清楚的標頭：名稱、數量與等待記號（例如「問答 · 1 等你」「訊息 · 3 待送」「程序 · 3 個程序」「排程 · 空」）。收合的區塊不發出任何背景查詢。"
-    },
-    "reorder-drag-kbd": {
-      title: "甲：拖曳與鍵盤改順序",
-      desc: "支援拖曳左側手把（⋮⋮）顯示藍色插入線，也支援鍵盤操作（聚焦手把後按 Space 抓起 → ↑↓ 移動 → Enter 放下）。排序與收合狀態是全域設定，套用到所有分頁並跨越重開保留。"
-    },
-    "long-section": {
-      title: "甲：某一段很長（1a 限高＋顯示全部 vs 1b 黏性標頭）",
-      desc: "比較兩種處理長區塊的方式：1a（推薦）設最大高度並附「顯示全部」，避免把下方區塊擠出畫面；1b 不限高但捲動時區塊標頭黏在頂部。"
-    },
-    "must-pin-and-restore": {
-      title: "甲：必須回答置頂展開與答完歸位（三階段時序）",
-      desc: "使用者原本把「問答」排在第三且收合；當「必須回答」出現時，它暫時移到最上方並自動展開；答完後自動回到原本第三位與收合狀態。其他區塊永不自行移動或展開。"
-    },
-    "messages-detail": {
-      title: "甲：訊息區塊細節（#510 + #539）",
-      desc: "完整呈現待送訊息佇列（#1 久候 3 小時以上平靜藍灰提醒、長訊息 3 行摺疊、#510 part 3 插話按鈕位置）與收發紀錄（全部／收到／寄出篩選，含已送達、已取走、已撤回、失敗附原因）。"
-    },
-    "shell-tab": {
-      title: "甲：Shell 分頁",
-      desc: "Shell 分頁只顯示適用的區塊（「概覽」「訊息」，有問題時才顯示「問答」），不出現「程序」與「排程」。"
-    },
-    "version-b-tabs": {
-      title: "乙：五個頁籤（對照方案）",
-      desc: "保留傳統頁籤列並塞入五頁（中文：概覽 · 程序 · 問答 · 訊息 · 排程；英文：Overview · Processes · Questions · Messages · Loops）。切換右上角「中文 / EN」可檢視 320 px 實測寬度。"
-    },
-    "compare-a-vs-b": {
-      title: "甲（可收合區塊，主提案）vs 乙（五個頁籤，對照）並列比較",
-      desc: "完整比較兩種 Inspector 結構的優缺點、未來擴充性與操作成本，協助擁有者決定。"
-    }
+  let S = null;
+  const W = () => [
+    { id: "1", from: "checkout:console", ago: "3 h 12 min", long: true, text: "The first tests of the checkout form are ready. Please check: 1. Is the error text clear when the network is down? 2. Can the migration run twice without a second copy of the records? 3. Write what you did not test." },
+    { id: "2", from: "checkout:tests", ago: "18 min", text: "214 tests pass on my branch." }];
+  const R = () => [
+    { who: "checkout:console", ago: "42 min", text: "Start with the form, then the migration.", st: "delivered" },
+    { who: "checkout:tests", ago: "1 h", text: "Which branch do you use?", st: "taken" },
+    { who: "docs:console", ago: "2 h", text: "Please add the new field to the guide.", st: "withdrawn" }];
+  const T = () => [
+    { who: "To checkout:console", ago: "35 min", text: "The form is split into three parts.", st: "delivered" },
+    { who: "To checkout:old", ago: "1 h", text: "Do you still need the old API?", st: "failed", why: "the tab was closed" }];
+  const MUST = () => ({ id: "m1", kind: "must", name: "Old data", ago: "1 min", text: "Delete the 14 old test records, or archive them first?", opts: [["Archive them first", "Can be restored at any time.", 1], ["Delete them", "Cannot be undone."]] });
+  const fill = s => { s.page = "messages"; s.msgs = W(); s.received = R(); s.sent = T(); };
+  const MANY = () => Array.from({ length: 12 }, (_, i) => ({ who: ["checkout:tests", "checkout:docs", "checkout:api"][i % 3], ago: `${i * 7 + 5} min`, text: ["214 tests pass on my branch.", "The guide is ready to read.", "The API returns the new field."][i % 3], st: "delivered" }));
+  const small = f => { const keep = S; S = BASE(); Object.assign(S, { frame: keep.frame }); f(S); const html = inspector(); S = keep; return html; };
+  const STATES = {
+    "messages": ["訊息", "上半部是還在等的訊息、順序和原因。下半部是收到和寄出的紀錄，寄出的失敗會寫原因。打開這裡不會把訊息標成已讀，也不改順序。", s => { fill(s); s.open = { messages: true }; }],
+    "sent": ["寄出的訊息", "切到「Sent」。沒送到的用紅點和原因標示。", s => { fill(s); s.msgs = []; s.dir = "sent"; s.open = { messages: true }; }],
+    "empty": ["沒有訊息", "一行安靜的文字。", s => { s.page = "messages"; s.open = { messages: true }; }],
+    "send-now": ["立刻交給代理（之後，不在 #539）", "這是 #510 還沒做的部分，這裡只保留位置：在那一則訊息裡再確認一次才交出去。", s => { fill(s); s.steer = true; s.sending = "2"; s.open = { messages: true }; }],
+    "open": ["一般使用", "只展開你要看的區塊。順序和展開的區塊是全部分頁共用的一個設定，重開後還在。", s => { fill(s); s.msgs = s.msgs.slice(1); s.page = "overview"; s.open = { overview: true, messages: true }; }],
+    "folded": ["全部收合", "收合時標題仍看得到數量。收合的區塊不讀取任何東西。", s => { fill(s); s.page = "overview"; }],
+    "question": ["有必須回答的問題時", "只有這時會自動移到最上面並展開。答完後回到你原本的順序。其他東西不會自己移動或展開。", s => { fill(s); s.q = [MUST()]; s.page = "questions"; s.locked = "closed"; s.since = "1 min"; s.termLine = `<span style="color:var(--waiting)">●</span> Waiting for your answer…`; }],
+    "move": ["改順序", "拖曳右邊的 ⋮⋮，或焦點在標題時按 ⌥↑、⌥↓。藍線是放下的位置。", s => { fill(s); s.page = "overview"; s.lift = "messages"; s.dropBefore = "processes"; s.order = ["overview", "processes", "messages", "questions"]; }],
+    "long": ["很長的紀錄", "左：先顯示最新 5 則，按「Show all」才全部展開，下面的區塊不會被推走。右：全部展開，要捲過整份紀錄才看得到下面的區塊。", s => { s.pair = () => `<div class="pairs"><div class="pair">${[["建議：先顯示 5 則", 5], ["對照：全部展開", 0]].map(([t, cap]) => `<figure><figcaption>${t}</figcaption>${small(x => { x.order = ["messages", "overview", "processes", "questions"]; x.open = { messages: true }; x.page = "messages"; x.received = MANY(); x.cap = cap; x.total = cap ? 63 : 0; x.idle = true; })}</figure>`).join("")}</div></div>`; }],
+    "shell": ["Shell 分頁", "只有它用得到的區塊，沒有「Processes」和「Questions」。", s => { s.shell = true; s.tab = "rush"; s.page = "messages"; s.received = []; s.open = { overview: true, messages: true }; }]
   };
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const btn = (label, act, cls = "word", data = "", off = false) => `<button class="${cls}" data-act="${act}" ${data} ${off ? "disabled" : ""}>${label}</button>`;
+  const dot = c => `<i class="dot ${c}"></i>`;
+  const pill = (t, w) => `<span class="pill ${w ? "w" : ""}">${t}</span>`;
+  const row = (...x) => `<div class="row">${x.join("")}</div>`;
+  const sp = `<span class="sp"></span>`;
+  const NAMES = { overview: "Overview", processes: "Processes", questions: "Questions", messages: "Messages" };
 
-  const TITLES = {
-    zh: { overview: "概覽", processes: "程序", questions: "問答", messages: "訊息", loops: "排程" },
-    en: { overview: "Overview", processes: "Processes", questions: "Questions", messages: "Messages", loops: "Loops" }
-  };
+  const overview = () => `
+    ${S.shell ? "" : `<div class="kick">TASK</div><div class="txt">Refactor the checkout form</div>`}
+    <div class="kick">CHANGES</div>${row(`<span>3 files</span>`, sp, `<span style="color:var(--done)">+42</span>`, `<span class="err">−8</span>`)}
+    <div class="kick">RESOURCES</div>${row(`<span class="small">3 processes · 12% CPU · 410 MB</span>`)}
+    ${S.frame === "pages" && waitingMsgs().length ? `<div class="kick">MESSAGES</div>${btn(`${waitingMsgs().length} messages wait ›`, "page", "link", 'data-page="messages"')}` : ""}
+    ${row(`<span class="small">Auto-Ask · Inherit (ON)</span>`, sp, btn("Tab settings", "none", "link"))}`;
+  const processes = () => `<div class="kick">IN THIS TAB</div>
+    <div class="card"><span class="who">cargo test --workspace</span><span class="small">02:14 · 8% CPU · 280 MB</span></div>
+    <div class="card"><span class="who">claude</span><span class="small">18:40 · 1% CPU · 130 MB</span></div>`;
 
-  let ui = {
-    state: "all-expanded",
-    lang: "zh",
-    layout: "wide",
-    theme: "dark",
-    showEn: false,
-    histFilter: "all",
-    expandedLong: false,
-    order: ["overview", "processes", "questions", "messages", "loops"],
-    open: { overview: true, processes: true, questions: true, messages: true, loops: false }
-  };
-
-  function esc(s) {
-    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  // ----- questions -----
+  function mustCard(q) {
+    const body = S.asking
+      ? `<h3>${esc(q.text)}</h3><div class="small">What do you want to know? The agent explains and asks again.</div>`
+      : `<h3>${esc(q.text)}</h3>${q.opts.map((o, i) => `<button class="opt ${q.pick === i ? "on" : ""}" data-act="pick" data-q="${q.id}" data-i="${i}"><span class="n">${i + 1}</span><span class="sp"><span class="med">${esc(o[0])}</span>${o[2] ? ` ${pill("Recommended")}` : ""}<small>${esc(o[1])}</small></span></button>`).join("")}`;
+    const field = `<input class="own" id="own" placeholder="${S.asking ? "What do you mean by …?" : "Or write your own answer"}" value="${esc(S.asking ? S.askText : q.own || "")}">`;
+    const confirm = `<div class="confirm"><span class="med">Tell the agent to stop?</span><span class="small">It ends its turn and waits for you. It does not choose by itself.</span><div class="foot">${sp}${btn("Keep the question", "close-no")}${btn("Tell it to stop", "close-yes", "word fill")}</div></div>`;
+    const steps = q.steps ? `<div class="steps">${q.steps.map((s, i) => `<span class="${i === 0 ? "on" : ""}">${i + 1} ${s}</span>`).join("")}</div>` : "";
+    return `<div class="q">
+      ${row(pill("Needs an answer", 1), `<span class="small">${q.ago}</span>`, sp, S.frame === "pages" ? `<button class="icon" title="Fold the question" data-act="fold-q">▾</button>` : "", `<button class="icon" title="Tell the agent to stop" data-act="close">✕</button>`)}
+      ${q.from ? `<span class="med">${esc(q.from)}</span>` : ""}${q.total ? `<span class="small">${q.total}</span>` : ""}${q.cut ? `<div class="note">The agent stopped waiting after 10 min. Your answer goes to it as a message.</div>` : ""}${steps}
+      ${S.closing ? confirm : ""}<div class="q-body">${body}</div>
+      ${S.closing ? "" : field + `<div class="foot">${S.asking ? btn("Back to the choices", "ask-back") : q.cut ? "" : btn("Ask the agent first", "ask-first")}${sp}${btn(S.asking ? "Ask" : q.steps ? "Next" : "Answer", S.asking ? "ask-send" : "answer", "prim", `data-q="${q.id}"`, !S.asking && q.pick == null && !q.own)}</div>
+      <div class="keys">${S.asking ? "Enter Ask · Esc Back to the choices" : `↑↓ Options · 1–${q.opts.length} Focus · Enter Pick${S.locked === "closed" ? "" : " · Esc Terminal"}`}</div>`}
+    </div>`;
+  }
+  function laterCard(q) {
+    if (q.done) return `<div class="card">${row(dot("ok"), `<span class="med">${esc(q.name)}: ${esc(q.done)}</span>`)}<span class="small">${q.doneNote}</span></div>`;
+    if (!q.open) return `<button class="card" data-act="open-later" data-q="${q.id}">${row(`<span class="med">${esc(q.name)}</span>`, `<span class="small">Goes on with “${esc(q.opts[q.going][0])}”</span>`, sp, `<span class="small">${q.ago}</span>`)}</button>`;
+    const chosen = q.pick != null && q.pick !== q.going;
+    return `<div class="card" style="gap:8px">
+      ${row(pill("Can wait"), q.from ? `<span class="who">${esc(q.from)}</span>` : "", sp, `<span class="small">${q.ago}</span>`)}
+      ${q.ended ? `<div class="note">This agent has ended. An answer cannot reach it any more.</div>` : `<div class="note">The agent goes on with “${esc(q.opts[q.going][0])}”.</div>`}
+      <h3 style="margin:0;font-size:14px;line-height:19px;font-weight:500">${esc(q.text)}</h3>
+      ${q.opts.map((o, i) => `<button class="opt ${q.pick === i ? "on" : ""}" style="background:var(--dialog)" data-act="pick" data-q="${q.id}" data-i="${i}" ${q.ended ? "disabled" : ""}><span class="n">${i + 1}</span><span class="sp"><span class="med">${esc(o[0])}</span>${i === q.going ? ` ${pill("In use")}` : ""}<small>${esc(o[1])}</small></span></button>`).join("")}
+      ${q.ended ? `<div class="foot">${btn("Copy the question", "none")}${sp}${btn("Remove", "keep", "word", `data-q="${q.id}"`)}</div>` : `<input class="own" placeholder="Or write your own answer"><div class="foot">${btn(`Keep “${esc(q.opts[q.going][0])}”`, "keep", "word", `data-q="${q.id}"`)}${sp}${btn("Send answer", "later-send", "prim", `data-q="${q.id}"`, !chosen)}</div>`}
+    </div>`;
+  }
+  const must = () => S.q.filter(q => q.kind === "must");
+  const later = () => S.q.filter(q => q.kind === "later");
+  const openLater = () => later().filter(q => !q.done && !q.ended);
+  function questions() {
+    if (S.forwarded) return `<div class="card">${row(dot("w"), `<span class="med">Waiting in checkout:console (1 of 2)</span>`)}<span class="small">The answer returns only to this tab.</span><div class="foot">${sp}${btn("Go to console", "none")}</div></div>`;
+    let out = S.said ? `<div class="note">${S.said}</div>` : "";
+    if (must().length) out += mustCard(must()[0]);
+    if (later().length) out += must().length && !S.showLater ? btn(`${later().length} more can wait ›`, "show-later", "link") : later().map(laterCard).join("");
+    return out || `<span class="small">No question waits.</span>`;
   }
 
-  function renderSectionBody(key, opts = {}) {
-    if (key === "overview") {
-      if (opts.isShell) {
-        return `
-          <div class="stat-row"><span>資料夾</span><span class="mono-sm">~/repos/rusterm</span></div>
-          <div class="stat-row"><span>Shell</span><span class="mono-sm">rush</span></div>
-        `;
-      }
-      return `
-        <div class="stat-row"><span>分支</span><span class="mono-sm">main</span></div>
-        <div class="stat-row"><span>變更</span><span>3 檔（<span style="color:var(--done);">+42</span> / <span style="color:var(--error);">-8</span>）</span></div>
-        <div class="stat-row"><span>資源</span><span class="muted-sm">3 程序 · 12% CPU · 410 MB</span></div>
-      `;
+  // ----- messages -----
+  const waitingMsgs = () => S.msgs || [];
+  const STATUS = { delivered: "Delivered", taken: "Taken by the agent", withdrawn: "Withdrawn by the sender", failed: "Not delivered" };
+  function waitCard(m, i) {
+    return `<div class="card">${row(`<span class="badge">#${i + 1}</span>`, `<span class="who">${esc(m.from)}</span>`, sp, `<span class="small">${m.ago}</span>`)}
+      <div class="txt ${S.more[m.id] ? "" : "clamp"}">${esc(m.text)}</div>${m.long ? `<span class="small">Waiting for a long time (this turn has not ended).</span>` : ""}
+      ${S.sending === m.id ? `<div class="confirm" style="border-color:var(--outline)"><span class="small" style="color:var(--ink)">Hand it over now, into the running turn?</span><div class="foot">${sp}${btn("Cancel", "send-no")}${btn("Send now", "send-yes", "prim")}</div></div>` : (m.text.length > 120 || S.steer) ? row(m.text.length > 120 ? btn(S.more[m.id] ? "Show less" : "Show more", "more", "link", `data-m="${m.id}"`) : "", sp, S.steer ? btn("Send now…", "send-now", "link", `data-m="${m.id}"`) : "") : ""}</div>`;
+  }
+  function histRow(m) {
+    return `<div class="hist">${row(`<span class="who">${esc(m.who)}</span>`, sp, `<span class="small">${m.ago}</span>`)}<div class="txt clamp two">${esc(m.text)}</div>
+      ${row(m.st === "failed" ? dot("err") : "", `<span class="small ${m.st === "failed" ? "err" : ""}">${STATUS[m.st]}${m.why ? `: ${m.why}` : ""}</span>`)}</div>`;
+  }
+  function messages() {
+    const w = waitingMsgs(), all = (S.dir === "sent" ? S.sent : S.received) || [], few = S.cap && !S.showAll ? all.slice(0, S.cap) : all;
+    const none = !w.length && !(S.received || []).length && !(S.sent || []).length;
+    if (none) return `<span class="small">No messages. What other tabs send to this tab appears here.</span>`;
+    return `${w.length ? `<div class="kick">WAITING</div><span class="small">${S.reason}</span>${w.map(waitCard).join("")}` : `<span class="small">No message waits.</span>`}
+      <div class="seg" role="radiogroup" aria-label="Which messages">${[["received", "Received"], ["sent", "Sent"]].map(([k, l]) => `<button role="radio" aria-checked="${S.dir === k}" class="${S.dir === k ? "on" : ""}" data-act="dir" data-v="${k}">${S.dir === k ? "✓ " : ""}${l}</button>`).join("")}</div>
+      <div>${few.map(histRow).join("") || `<span class="small">Nothing ${S.dir === "sent" ? "sent" : "received"} yet.</span>`}</div>
+      ${few.length < all.length ? btn(`Show all (${S.total || all.length})`, "show-all", "link") : `<span class="small">The list starts again when Rusterm restarts.</span>`}`;
+  }
+
+  // ----- the Inspector -----
+  const BODY = { overview, processes, questions, messages };
+  function summary(k) {
+    const n = waitingMsgs().length;
+    if (k === "overview") return `<span class="small">main · 3 files</span>`;
+    if (k === "processes") return `<span class="small">3</span>`;
+    if (k === "questions") return must().length || S.forwarded ? pill("1 waits", 1) : openLater().length ? pill(`${openLater().length} can wait`) : `<span class="small">${S.ended && S.q.length ? "Not answered" : "None"}</span>`;
+    return n ? pill(`${n} waiting`) : `<span class="small">${(S.received || []).length ? "None waiting" : "None"}</span>`;
+  }
+  function order() {
+    const list = S.order.filter(k => !(S.shell && k === "processes") && !(S.shell && k === "questions" && !S.q.length));
+    return must().length && !S.noPin ? ["questions", ...list.filter(k => k !== "questions")] : list;
+  }
+  function section(k) {
+    const top = k === "questions" && must().length && !S.noPin, open = top ? !S.foldedQ : S.open[k];
+    return `${S.dropBefore === k ? `<div class="drop"></div>` : ""}<div class="sec ${top && open ? "top" : ""} ${S.lift === k ? "lift" : ""}"><button class="sec-h" data-act="${top ? "fold-q" : "fold"}" data-k="${k}" aria-expanded="${!!open}"><span class="chev">${open ? "▼" : "▶"}</span><span class="med">${NAMES[k]}</span><span class="sp"></span>${summary(k)}${top ? "" : `<span class="grip" title="Drag to move. Keyboard: Option and up or down.">⋮⋮</span>`}</button>${open ? `<div class="sec-b">${BODY[k]()}</div>` : ""}</div>`;
+  }
+  function inspector() {
+    const w = must().length || S.forwarded, status = S.ended ? ["", "Exited"] : w ? ["w", "Waiting for your answer"] : S.shell ? ["", "Idle"] : S.idle ? ["ok", "Done"] : ["run", "Running"];
+    const head = `<div class="ihead"><span class="iicon">${S.shell ? "›_" : "✦"}</span><span class="sp"><b>${esc(S.tab)}</b><span class="small">${S.shell ? "Shell · rush" : S.agent}</span></span>${S.win === "narrow" ? btn("Return", "none", "word fill") : ""}<button class="icon" title="Close Inspector" data-act="none">✕</button></div>
+      <div class="istat ${w ? "w" : ""}">${dot(status[0])}<span class="sp med">${status[1]}</span><span class="small" ${w ? 'style="color:inherit"' : ""}>${S.since}</span></div>`;
+    if (S.frame === "sections") return `<div class="insp">${head}<div class="secs">${order().map(section).join("")}</div></div>`;
+    const keys = ["overview", "processes", "questions", "messages"].filter(k => !(S.shell && k === "processes")), page = S.page;
+    return `<div class="insp">${head}<div class="pagebar" role="tablist">${keys.map(k => `<button role="tab" class="${k === page ? "on" : ""}" data-act="page" data-page="${k}">${NAMES[k]}${k === "questions" && w ? dot("w") : k === "questions" && openLater().length ? pill(openLater().length) : k === "messages" && waitingMsgs().length ? pill(waitingMsgs().length) : ""}</button>`).join("")}</div><div class="page ${page === "questions" && must().length ? "fix" : ""}">${BODY[page]()}</div></div>`;
+  }
+  function windowView() {
+    const w = must().length || S.forwarded, own = S.typing ? "and keep the old API for" : "";
+    const lines = S.shell ? `<span class="p">~/checkout ❯</span> git status<br><span class="d">On branch main, 3 files changed</span><br><br><span class="p">~/checkout ❯</span> <i class="cursor"></i>`
+      : `<span class="d">❯</span> Refactor the checkout form<br><br><span class="g">●</span> I split the form into three parts.<br><span class="g">●</span> cargo test --workspace<br><span class="d">&nbsp;&nbsp;⎿ 214 passed</span><br><br>${S.termLine || ""}`;
+    const box = S.shell || S.ended ? "" : `<div class="box"><span class="d">❯</span> ${own}<i class="cursor ${S.locked === "closed" ? "off" : ""}"></i></div>`;
+    const closed = S.locked === "closed" ? `<div class="closed">${dot("w")}<span class="sp"><span class="med">${S.forwarded ? "The question is in checkout:console" : "The agent waits for your answer"}</span><small>You can scroll and copy. Ctrl+C still stops the agent.</small></span>${S.forwarded ? btn("Go to console", "none", "word fill") : S.lock === "soft" ? btn("Write here anyway", "unlock", "word fill") : ""}</div>` : "";
+    const mark = S.ended ? "" : w ? pill("1 waits", 1) : openLater().length ? pill(`? ${openLater().length}`) : "";
+    const n = waitingMsgs().length;
+    return `<div class="win ${S.win}"><div class="side"><div class="lights"><i></i><i></i><i></i></div><div class="ws on">${dot(w ? "w" : "run")}<span class="sp">checkout<small>3 tabs</small></span></div><div class="ws">${dot("")}<span class="sp">docs<small>1 tab</small></span></div></div>
+      <div class="main"><div class="tabs"><span class="tab on">${dot(w ? "w" : S.shell || S.ended ? "" : S.idle ? "ok" : "run")}${esc(S.tab)}${mark}${n ? pill(n) : ""}</span><span class="tab">${dot("run")}checkout:tests</span><span class="tab">${dot("")}${S.shell ? "checkout:login" : "rush"}</span></div>
+      <div class="cols"><div class="left"><div class="ctx"><span>~/checkout</span><span class="pill">main</span></div><div class="term">${lines}${box}${closed}</div></div>${inspector()}</div></div></div>`;
+  }
+  const BASE = () => ({ frame: S ? S.frame : "sections", win: S ? S.win : "wide", lock: S ? S.lock : "soft", page: "questions", tab: "checkout:login", agent: "Claude Code", since: "4 min", q: [], more: {}, open: {}, order: ["overview", "processes", "questions", "messages"], dir: "received", reason: "Agent is working. Delivered in order after this turn ends.", received: [], sent: [], msgs: [] });
+
+  function act(b) {
+    const d = b.dataset, q = S.q.find(x => x.id === d.q);
+    switch (d.act) {
+      case "pick": q.pick = Number(d.i); break;
+      case "answer": S.q = S.q.filter(x => x !== q); S.locked = ""; S.said = `Answered: ${esc(q.pick != null ? q.opts[q.pick][0] : q.own)}`; S.open.questions = true; break;
+      case "ask-first": S.asking = true; S.askText = ""; break;
+      case "ask-back": S.asking = false; break;
+      case "ask-send": S.asking = false; S.q = S.q.filter(x => x.kind !== "must"); S.locked = ""; S.said = "Your question went to the agent. It explains and asks again."; S.open.questions = true; break;
+      case "close": S.closing = true; break;
+      case "close-no": S.closing = false; break;
+      case "close-yes": S.closing = false; S.q = S.q.filter(x => x.kind !== "must"); S.locked = ""; S.said = "The agent was told to stop and wait for you."; S.open.questions = true; break;
+      case "show-later": S.showLater = true; break;
+      case "fold-q": S.foldedQ = !S.foldedQ; break;
+      case "unlock": S.locked = ""; break;
+      case "open-later": S.q.forEach(x => { x.open = x === q; }); break;
+      case "keep": S.q = S.q.filter(x => x !== q); break;
+      case "later-send": q.done = q.opts[q.pick][0]; q.doneNote = "Waits under Messages until this turn ends."; S.msgs = [...S.msgs, { id: "a" + q.id, from: "You", ago: "now", text: `Answer to “${q.text}”: ${q.done}` }]; break;
+      case "fold": S.open[d.k] = !S.open[d.k]; break;
+      case "page": S.page = d.page; break;
+      case "dir": S.dir = d.v; S.showAll = false; break;
+      case "more": S.more[d.m] = !S.more[d.m]; break;
+      case "show-all": S.showAll = true; break;
+      case "send-now": S.sending = d.m; break;
+      case "send-no": case "send-yes": S.sending = null; break;
+      default: return false;
     }
-    if (key === "processes") {
-      return `
-        <div class="inner-card"><div class="mono-sm">cargoq test --workspace</div><div class="muted-sm">02:14 · 8% CPU · 280 MB</div></div>
-        <div class="inner-card"><div class="mono-sm">rush --session</div><div class="muted-sm">18:40 · 1% CPU · 24 MB</div></div>
-      `;
-    }
-    if (key === "questions") {
-      if (opts.noQuestion) return `<div class="muted-sm">目前沒有等待回答的問題。</div>`;
-      return `
-        <div class="inner-card must">
-          <div class="msg-head">
-            <span class="q-pill wait" style="font-size:10px;">必須回答</span>
-            <span class="muted-sm">代理已停下</span>
-          </div>
-          <div class="body-sm">要刪除 14 筆舊的測試紀錄，還是先封存起來？</div>
-          <div class="row-actions">
-            <button class="btn-pill primary">前往選擇</button>
-          </div>
-        </div>
-      `;
-    }
-    if (key === "messages") {
-      const longBody = "已完成付款重構的初步測試，請確認：一、離線錯誤訊息是否清楚；二、資料庫遷移腳本能否安全回滾；三、docs/README.md 索引連結是否已同步。";
-      const histItems = [
-        { dir: "in", who: "rusterm:claude:console", time: "12:18", st: "delivered", stText: "已送達", text: "設計稿先不要提交，放到 work/design-0100/。" },
-        { dir: "in", who: "rusterm:agy:worker", time: "11:52", st: "taken", stText: "已取走", text: "已補齊淺色模式對比度驗證。" },
-        { dir: "out", who: "→ rusterm:codex:review", time: "11:40", st: "withdrawn", stText: "已撤回", text: "（寄出端已撤回）" },
-        { dir: "out", who: "→ rusterm:agy:old-tab", time: "11:05", st: "failed", stText: "失敗", text: "請協助跑無畫面截圖檢查。", err: "原因：目標分頁已關閉。" }
-      ].filter(x => ui.histFilter === "all" || (ui.histFilter === "in" && x.dir === "in") || (ui.histFilter === "out" && x.dir === "out"));
-
-      const queueHtml = `
-        <div class="muted-sm" style="font-weight:500;">待送訊息 · 3 則（依序送出）</div>
-        <div class="inner-card">
-          <div class="msg-head">
-            <span class="order-badge">#1</span>
-            <span class="mono-sm">claude:console</span>
-            <span class="muted-sm" style="margin-left:auto;color:var(--on-secondary-container);">3 小時 12 分</span>
-          </div>
-          <div class="body-sm ${ui.expandedLong ? "" : "clamped"}">${esc(longBody)}</div>
-          <div class="calm-strip">已等待超過 3 小時（這輪尚未結束）</div>
-          <div class="row-actions">
-            <button class="link-btn" data-act="toggle-long">${ui.expandedLong ? "收合" : "顯示更多"}</button>
-            <span style="flex:1;"></span>
-            <button class="btn-pill outline">現在就插話送出</button>
-          </div>
-        </div>
-        <div class="inner-card">
-          <div class="msg-head"><span class="order-badge">#2</span><span class="mono-sm">codex:review</span><span class="muted-sm" style="margin-left:auto;">18 分鐘</span></div>
-          <div class="body-sm">審查完畢：建議補上邊界條件測試。</div>
-        </div>
-        <div class="inner-card">
-          <div class="msg-head"><span class="order-badge">#3</span><span class="mono-sm">agy:docs</span><span class="muted-sm" style="margin-left:auto;">剛剛</span></div>
-          <div class="body-sm">docs/README.md 已更新。</div>
-        </div>
-      `;
-      if (!opts.withHistory) return queueHtml;
-      return `
-        ${queueHtml}
-        <div class="muted-sm" style="font-weight:500;margin-top:4px;">收發紀錄（${histItems.length} 筆）</div>
-        <div class="filter-chips">
-          <button class="f-chip ${ui.histFilter === "all" ? "active" : ""}" data-hf="all">全部</button>
-          <button class="f-chip ${ui.histFilter === "in" ? "active" : ""}" data-hf="in">收到</button>
-          <button class="f-chip ${ui.histFilter === "out" ? "active" : ""}" data-hf="out">寄出</button>
-        </div>
-        ${histItems.map(it => `
-          <div class="inner-card">
-            <div class="msg-head">
-              <span class="mono-sm">${esc(it.who)}</span>
-              <span class="st-badge ${it.st}">${esc(it.stText)}</span>
-              <span class="muted-sm" style="margin-left:auto;">${esc(it.time)}</span>
-            </div>
-            <div class="body-sm">${esc(it.text)}</div>
-            ${it.err ? `<div class="err-strip">${esc(it.err)}</div>` : ""}
-          </div>
-        `).join("")}
-      `;
-    }
-    return `<div class="muted-sm">目前沒有排程工作。</div>`;
+    return true;
   }
-
-  function renderMetaBadge(key, opts = {}) {
-    if (key === "overview") return `<span>執行中</span>`;
-    if (key === "processes") return `<span>3 個程序</span>`;
-    if (key === "questions") {
-      if (opts.noQuestion) return `<span>空</span>`;
-      return `<span class="cnt-pill wait">1</span><span style="color:var(--waiting);">等你</span>`;
-    }
-    if (key === "messages") return `<span class="cnt-pill">3</span><span>3 待送</span>`;
-    return `<span>空</span>`;
-  }
-
-  function renderOneSection(key, opts = {}) {
-    const t = TITLES[ui.lang][key];
-    const isEmpty = (key === "loops") || (key === "questions" && opts.noQuestion);
-    const isOpen = !!opts.open && !isEmpty;
-    const cls = [
-      "acc-sec",
-      opts.pinned ? "is-pinned" : "",
-      opts.dragging ? "is-dragging" : "",
-      opts.kbdGrabbed ? "is-kbd-grabbed" : "",
-      isEmpty ? "is-empty" : ""
-    ].filter(Boolean).join(" ");
-
-    return `
-      <section class="${cls}">
-        <div class="acc-head ${opts.sticky ? "sticky" : ""}">
-          <span class="acc-drag ${opts.dragging || opts.kbdGrabbed ? "active" : ""}">⋮⋮</span>
-          <button class="acc-title-btn" data-sec-toggle="${key}">${isEmpty ? "·" : (isOpen ? "▾" : "▸")} ${esc(t)}</button>
-          ${opts.pinned ? `<span class="q-pill wait" style="font-size:10px;">暫時置頂</span>` : ""}
-          <span class="acc-meta">
-            ${renderMetaBadge(key, opts)}
-            ${opts.showArrows ? `<button class="acc-move" data-sec-move="${key}:-1">↑</button><button class="acc-move" data-sec-move="${key}:1">↓</button>` : ""}
-          </span>
-        </div>
-        ${isOpen ? `<div class="acc-body ${opts.capped ? "capped" : ""}">${renderSectionBody(key, opts)}</div>` : ""}
-        ${isOpen && opts.capped && key === "messages" ? `<div class="acc-show-all"><span></span><button class="link-btn">顯示全部（6）</button></div>` : ""}
-      </section>
-    `;
-  }
-
-  function renderVersionBTabBar(lang = ui.lang, isShell = false) {
-    const items = isShell
-      ? [{ id: "overview", label: lang === "en" ? "Overview" : "概覽" }, { id: "messages", label: lang === "en" ? "Messages" : "訊息", cnt: 3, active: true }]
-      : [
-          { id: "overview", label: TITLES[lang].overview },
-          { id: "processes", label: TITLES[lang].processes },
-          { id: "questions", label: TITLES[lang].questions, cnt: 1, wait: true },
-          { id: "messages", label: TITLES[lang].messages, cnt: 3, active: true },
-          { id: "loops", label: TITLES[lang].loops }
-        ];
-    return `
-      <div class="page-bar ${lang === "en" ? "is-en" : ""}" role="tablist">
-        ${items.map(it => `<span class="page-tab ${it.active ? "active" : ""}">${esc(it.label)}${it.cnt ? `<span class="cnt-pill ${it.wait ? "wait" : ""}">${it.cnt}</span>` : ""}</span>`).join("")}
-      </div>
-    `;
-  }
-
-  function renderTriplePinFlow() {
-    const stage1 = [
-      renderOneSection("overview", { open: false }),
-      renderOneSection("messages", { open: false }),
-      renderOneSection("questions", { open: false, noQuestion: true }),
-      renderOneSection("processes", { open: false }),
-      renderOneSection("loops", { open: false })
-    ].join("");
-
-    const stage2 = [
-      renderOneSection("questions", { open: true, pinned: true }),
-      renderOneSection("overview", { open: false }),
-      renderOneSection("messages", { open: false }),
-      renderOneSection("processes", { open: false }),
-      renderOneSection("loops", { open: false })
-    ].join("");
-
-    const stage3 = stage1;
-
-    return `
-      <div class="triple-wrap">
-        <div class="compare-col">
-          <div class="compare-head"><h3>1. 出現前（使用者原順序）</h3><span class="rev-pill">全域設定</span></div>
-          <div class="mock-320" style="padding:10px;display:flex;flex-direction:column;gap:7px;">${stage1}</div>
-          <div class="muted-sm">使用者把「問答」排在第三且收合；排序會跨分頁同步並跨越重開保留。</div>
-        </div>
-        <div class="compare-col rec">
-          <div class="compare-head"><h3>2. 必須回答出現（暫時置頂展開）</h3><span class="rev-pill amber">唯一例外</span></div>
-          <div class="mock-320" style="padding:10px;display:flex;flex-direction:column;gap:7px;">${stage2}</div>
-          <div class="muted-sm">只有「必須回答」會暫時移到最上方並展開；其他區塊都不會自行移動或展開。</div>
-        </div>
-        <div class="compare-col">
-          <div class="compare-head"><h3>3. 答完後（自動回到原順序）</h3><span class="rev-pill">恢復原狀</span></div>
-          <div class="mock-320" style="padding:10px;display:flex;flex-direction:column;gap:7px;">${stage3}</div>
-          <div class="muted-sm">回答完畢後，「問答」自動回到第三位並恢復原本的收合狀態。</div>
-        </div>
-      </div>
-    `;
-  }
-
-  function renderLongSectionCompare() {
-    const capCol = [
-      renderOneSection("questions", { open: true, pinned: true }),
-      renderOneSection("messages", { open: true, capped: true }),
-      renderOneSection("overview", { open: false }),
-      renderOneSection("processes", { open: false }),
-      renderOneSection("loops", { open: false })
-    ].join("");
-    const stickyCol = [
-      renderOneSection("questions", { open: true, pinned: true, sticky: true }),
-      renderOneSection("messages", { open: true, sticky: true }),
-      renderOneSection("overview", { open: false, sticky: true }),
-      renderOneSection("processes", { open: false, sticky: true })
-    ].join("");
-    return `
-      <div class="compare-wrap">
-        <div class="compare-col rec">
-          <div class="compare-head"><h3>甲-a：限高捲動 +「顯示全部」</h3><span class="rev-pill pri">推薦</span></div>
-          <div class="mock-320" style="padding:10px;display:flex;flex-direction:column;gap:7px;">${capCol}</div>
-          <ul class="compare-pros">
-            <li><strong>優點：</strong>單一長區塊不會把其他區塊擠出視窗，隨時看得到各段狀態與數量。</li>
-            <li><strong>缺點：</strong>需要多按一次「顯示全部」才能一次展開所有項目。</li>
-          </ul>
-        </div>
-        <div class="compare-col">
-          <div class="compare-head"><h3>甲-b：不限高 + 黏性區塊標頭</h3><span class="rev-pill">備選</span></div>
-          <div class="mock-320" style="padding:10px;max-height:460px;overflow-y:auto;display:flex;flex-direction:column;gap:7px;">${stickyCol}</div>
-          <ul class="compare-pros">
-            <li><strong>優點：</strong>一鏡到底瀏覽，捲動時當前區塊標頭固定在頂部。</li>
-            <li><strong>缺點：</strong>當某段有數十筆紀錄時，下方區塊要捲很久才能摸到。</li>
-          </ul>
-        </div>
-      </div>
-    `;
-  }
-
-  function renderCompareAandB() {
-    const colA = [
-      renderOneSection("questions", { open: true, pinned: true }),
-      renderOneSection("messages", { open: true, capped: true }),
-      renderOneSection("overview", { open: false }),
-      renderOneSection("processes", { open: false }),
-      renderOneSection("loops", { open: false })
-    ].join("");
-    return `
-      <div class="compare-wrap">
-        <div class="compare-col rec">
-          <div class="compare-head"><h3>甲：可收合區塊（主要提案）</h3><span class="rev-pill pri">推薦</span></div>
-          <div class="mock-320" style="padding:10px;display:flex;flex-direction:column;gap:7px;">${colA}</div>
-          <ul class="compare-pros">
-            <li><strong>優點：</strong>不再被 320 px 五個頁籤卡死，中英文皆寬鬆好讀。</li>
-            <li><strong>優點：</strong>可同時看見「問答」「訊息」與「程序」狀態，收合區塊不發查詢。</li>
-            <li><strong>優點：</strong>使用者可自行排序，未來加入新功能（如 #502）不需重排頁籤列。</li>
-            <li><strong>注意：</strong>會調整 2026-12-29 頁籤順序與切換頁面的快捷鍵。</li>
-          </ul>
-        </div>
-        <div class="compare-col">
-          <div class="compare-head"><h3>乙：五個頁籤（對照方案）</h3><span class="rev-pill">對照</span></div>
-          <div class="mock-320">
-            <div class="insp-head"><div class="insp-avatar" style="color:var(--primary);">✦</div><div class="insp-title-col"><div class="insp-title">payment-refactor</div><div class="insp-sub">Claude Code</div></div></div>
-            ${renderVersionBTabBar("en", false)}
-            <div style="padding:10px;display:flex;flex-direction:column;gap:7px;">${renderSectionBody("messages")}</div>
-          </div>
-          <ul class="compare-pros">
-            <li><strong>優點：</strong>每頁享有完整高度，延續目前的操作習慣。</li>
-            <li><strong>缺點：</strong>五個英文頁籤加上數字記號在 320 px 內非常緊湊（<code>10.5 px</code>），幾乎沒有再加功能或較長翻譯的空間。</li>
-          </ul>
-        </div>
-      </div>
-    `;
-  }
-
-  function renderWindow() {
-    const isNarrow = ui.layout === "narrow";
-    const s = ui.state;
-    const isShell = s === "shell-tab";
-    const isB = s === "version-b-tabs";
-
-    let bodyHtml = "";
-    let statusKind = isShell ? "muted" : "";
-    let statusText = isShell ? "等待輸入" : "執行中";
-
-    if (s === "all-expanded") {
-      bodyHtml = ui.order.map(k => renderOneSection(k, { open: k !== "loops", capped: k === "messages", showArrows: true })).join("");
-    } else if (s === "all-collapsed") {
-      bodyHtml = ui.order.map(k => renderOneSection(k, { open: false, showArrows: true })).join("");
-    } else if (s === "reorder-drag-kbd") {
-      bodyHtml = `
-        <div class="kbd-tip">拖曳 <span class="kbd-chip">⋮⋮</span> 或按 <span class="kbd-chip">Space</span> 抓起 → <span class="kbd-chip">↑↓</span> 移動 → <span class="kbd-chip">Enter</span> 放下</div>
-        ${renderOneSection("overview", { open: false, showArrows: true })}
-        <div class="drop-indicator"></div>
-        ${renderOneSection("messages", { open: false, dragging: true, showArrows: true })}
-        ${renderOneSection("questions", { open: false, showArrows: true })}
-        ${renderOneSection("processes", { open: false, kbdGrabbed: true, showArrows: true })}
-        ${renderOneSection("loops", { open: false, showArrows: true })}
-      `;
-    } else if (s === "messages-detail") {
-      bodyHtml = [
-        renderOneSection("messages", { open: true, withHistory: true }),
-        renderOneSection("overview", { open: false }),
-        renderOneSection("questions", { open: false })
-      ].join("");
-    } else if (s === "shell-tab") {
-      bodyHtml = [
-        renderOneSection("overview", { open: true, isShell: true }),
-        renderOneSection("messages", { open: true })
-      ].join("");
-    } else if (s === "version-b-tabs") {
-      bodyHtml = renderSectionBody("messages", { withHistory: false });
-    }
-
-    return `
-      <div class="rusterm-window ${isNarrow ? "is-narrow" : ""}">
-        <div class="top-bar">
-          <div class="traffic-lights"><span class="tl c"></span><span class="tl m"></span><span class="tl x"></span></div>
-          <span class="ws-title">Rusterm · 專案工作區</span>
-          <span class="top-spacer"></span>
-          <span class="top-chip wait"><span class="dot-sm wait"></span>等你 · 1</span>
-          <span class="top-chip"><span class="dot-sm calm"></span>待送 · 3</span>
-        </div>
-        <div class="window-body">
-          <aside class="sidebar">
-            <div class="sb-kicker">工作區</div>
-            <div class="ws-item active">
-              <span class="dot-sm run"></span>
-              <div class="ws-item-meta"><div class="ws-item-name">rusterm</div><div class="ws-item-sub">main · 3 個分頁</div></div>
-            </div>
-          </aside>
-          <main class="main-area">
-            <div class="tab-bar">
-              <div class="tab-chip active"><span class="dot-sm run"></span><span>${isShell ? "終端（Shell）" : "付款重構"}</span><span class="q-pill">3</span></div>
-              <div class="tab-chip"><span class="dot-sm wait"></span><span>資料庫遷移</span><span class="q-pill wait">等你</span></div>
-              <div class="tab-chip"><span class="dot-sm done"></span><span>文件同步</span></div>
-            </div>
-            <div class="workspace-split">
-              <div class="left-col">
-                <div class="context-row">
-                  <span class="ctx-path">~/repos/rusterm</span>
-                  <span class="ctx-chip">main</span>
-                  <span class="ctx-spacer"></span>
-                  <span class="ctx-insp-btn">Inspector</span>
-                </div>
-                <div class="terminal-pane">
-                  <div class="term-meta"><span>終端機</span><span>80×24</span></div>
-                  <div class="t-prompt">$ ${isShell ? "rush" : "cargoq test --workspace"}</div>
-                  <div class="t-dim">${isShell ? "Ready." : "Running unit tests..."}</div>
-                  <div class="t-done">${isShell ? "" : "test inspector::tests::keeps_order ... ok"}</div>
-                  <div class="term-foot"><span>~/repos/rusterm</span><span>80×24</span></div>
-                </div>
-              </div>
-              <div class="overlay-scrim"></div>
-              <aside class="inspector-pane" aria-label="Tab Inspector">
-                <div class="insp-head">
-                  <div class="insp-avatar" style="color:var(--primary);">${isShell ? ">" : "✦"}</div>
-                  <div class="insp-title-col">
-                    <div class="insp-title">${isShell ? "終端（Shell）" : "付款重構"}</div>
-                    <div class="insp-sub">${isShell ? "Shell · rush" : "Claude Code"}</div>
-                  </div>
-                  <button class="insp-ret-btn">返回</button>
-                  <button class="insp-close-btn">×</button>
-                </div>
-                <div class="insp-status ${statusKind}">
-                  <span class="dot-sm ${isShell ? "calm" : "run"}"></span>
-                  <span>${statusText}</span>
-                  <span class="st-time">4 分鐘</span>
-                </div>
-                ${isB ? renderVersionBTabBar(ui.lang, isShell) : ""}
-                <div class="insp-body">${bodyHtml}</div>
-              </aside>
-            </div>
-          </main>
-        </div>
-      </div>
-    `;
-  }
-
-  function render() {
-    document.body.dataset.theme = ui.theme;
-    const info = STATE_INFO[ui.state] || STATE_INFO["all-expanded"];
-    document.getElementById("state-summary").innerHTML = `<strong>${esc(info.title)}：</strong>${esc(info.desc)}`;
-    document.querySelectorAll("[data-state]").forEach(b => b.classList.toggle("active", b.dataset.state === ui.state));
-    document.querySelectorAll("[data-lang]").forEach(b => b.classList.toggle("active", b.dataset.lang === ui.lang));
-    document.querySelectorAll("[data-layout]").forEach(b => b.classList.toggle("active", b.dataset.layout === ui.layout));
-    document.querySelectorAll("[data-theme-btn]").forEach(b => b.classList.toggle("active", b.dataset.themeBtn === ui.theme));
-    document.getElementById("toggle-en").classList.toggle("active", ui.showEn);
-    document.getElementById("en-table-card").classList.toggle("open", ui.showEn);
-
-    const host = document.getElementById("stage-host");
-    if (ui.state === "must-pin-and-restore") host.innerHTML = renderTriplePinFlow();
-    else if (ui.state === "long-section") host.innerHTML = renderLongSectionCompare();
-    else if (ui.state === "compare-a-vs-b") host.innerHTML = renderCompareAandB();
-    else host.innerHTML = renderWindow();
-  }
-
   document.addEventListener("click", e => {
-    const b = e.target.closest("button");
-    if (!b) return;
-    if (b.dataset.state) { ui.state = b.dataset.state; render(); return; }
-    if (b.dataset.lang) { ui.lang = b.dataset.lang; render(); return; }
-    if (b.dataset.layout) { ui.layout = b.dataset.layout; render(); return; }
-    if (b.dataset.themeBtn) { ui.theme = b.dataset.themeBtn; render(); return; }
-    if (b.id === "toggle-en") { ui.showEn = !ui.showEn; render(); return; }
-    if (b.dataset.hf) { ui.histFilter = b.dataset.hf; render(); return; }
-    if (b.dataset.act === "toggle-long") { ui.expandedLong = !ui.expandedLong; render(); return; }
-    if (b.dataset.secMove) {
-      const [k, d] = b.dataset.secMove.split(":");
-      const idx = ui.order.indexOf(k);
-      const next = idx + Number(d);
-      if (next >= 0 && next < ui.order.length) {
-        ui.order.splice(idx, 1);
-        ui.order.splice(next, 0, k);
-        render();
-      }
-    }
+    const b = e.target.closest("button"); if (!b) return;
+    const d = b.dataset;
+    if (d.state) { load(d.state); return; }
+    if (d.set) { S[d.set] = d.val; if (d.set === "frame" || d.set === "lock") load(S.view); else render(); return; }
+    if (act(b)) render();
   });
-
-  const p = new URLSearchParams(location.search);
-  if (p.get("state") && STATE_INFO[p.get("state")]) ui.state = p.get("state");
-  if (["zh", "en"].includes(p.get("lang"))) ui.lang = p.get("lang");
-  if (["wide", "narrow"].includes(p.get("layout"))) ui.layout = p.get("layout");
-  if (["dark", "light"].includes(p.get("theme"))) ui.theme = p.get("theme");
-  if (p.get("capture") === "1") document.body.classList.add("is-capture");
-  if (p.get("en") === "1") ui.showEn = true;
-  render();
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape") { if (S.closing) S.closing = false; else if (S.asking) S.asking = false; else return; render(); }
+    const h = e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown") && document.activeElement.closest?.(".sec-h");
+    if (h) { e.preventDefault(); const k = h.dataset.k, i = S.order.indexOf(k), j = i + (e.key === "ArrowUp" ? -1 : 1); if (j >= 0 && j < S.order.length) { S.order.splice(i, 1); S.order.splice(j, 0, k); render(); document.querySelector(`.sec-h[data-k="${k}"]`).focus(); } }
+  });
+  function load(name) {
+    const old = S; S = BASE(); if (old) Object.assign(S, { frame: old.frame, win: old.win, lock: old.lock });
+    S.view = name; STATES[name][2](S); render();
+  }
+  function render() {
+    document.getElementById("stage").innerHTML = S.pair ? S.pair() : windowView();
+    document.getElementById("note").innerHTML = `<b>${STATES[S.view][0]}：</b>${STATES[S.view][1]}`;
+    document.querySelectorAll("[data-state]").forEach(b => b.classList.toggle("on", b.dataset.state === S.view));
+    document.querySelectorAll("[data-set]").forEach(b => b.classList.toggle("on", S[b.dataset.set] === b.dataset.val));
+    const own = document.getElementById("own"), q = must()[0];
+    if (own && q) own.addEventListener("input", () => { if (S.asking) S.askText = own.value; else q.own = own.value; const p = document.querySelector('[data-act="answer"]'); if (p) p.disabled = q.pick == null && !q.own; });
+  }
+  const P = new URLSearchParams(location.search);
+  document.getElementById("states").innerHTML = Object.keys(STATES).map(k => `<button data-state="${k}">${STATES[k][0]}</button>`).join("");
+  if (P.get("capture") === "1") document.body.classList.add("is-capture");
+  S = BASE();
+  if (P.get("frame") === "pages") S.frame = "pages";
+  if (P.get("win") === "narrow") S.win = "narrow";
+  if (P.get("lock") === "strict") S.lock = "strict";
+  load(STATES[P.get("state")] ? P.get("state") : Object.keys(STATES)[0]);
 })();
 </script>
 </body>
