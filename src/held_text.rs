@@ -2511,6 +2511,133 @@ while (1) {{
         );
     }
 
+    /// Combines #549's `holds_cut` comparison with #535's `held_text` guard:
+    /// a tall Chinese message shown with `↑ 10 more lines` and a single changed
+    /// character fails `holds_cut` with `Why::NotShown`, reports that it can
+    /// still be in the box, and drops the later held Enter so it is not sent.
+    #[test]
+    fn after_cut_box_not_shown_held_enter_is_not_typed() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = Home::new();
+        let agy_id = "95959595-2222-3333-4444-555555555555";
+        seed_agy_conversation(&home, agy_id);
+        let bin = home.root.join("bin");
+        let log = home.root.join("cut-not-shown.log");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = format!(
+            r#"#!/usr/bin/perl
+use strict;
+use warnings;
+use utf8;
+$| = 1;
+my $log = '{log}';
+my $bar = "\x{{2500}}" x 80;
+sub draw_empty {{
+    binmode(STDOUT, ':utf8');
+    print "\x1b[2J\x1b[H\x1b[?2004h$bar\r\n> \r\n$bar\r\n? for shortcuts\x1b[2;3H";
+}}
+sub draw_cut {{
+    binmode(STDOUT, ':utf8');
+    print "\x1b[2J\x1b[H\x1b[?2004h$bar\r\n> \x{{2191}} 10 more lines\r\n  中段測試\r\n  尾段內容X\r\n$bar\r\n\x1b[4;11H";
+}}
+system('stty raw -echo 2>/dev/null');
+print "\x1b]7501;app=antigravity:state=idle\x07";
+draw_empty();
+my $buf = '';
+my $box = '';
+while (1) {{
+    my $chunk = '';
+    my $n = sysread(STDIN, $chunk, 4096);
+    last if !$n;
+    $buf .= $chunk;
+    while (length($buf)) {{
+        if ($buf =~ s/^\x1b\[200~(.*?)\x1b\[201~//s) {{
+            $box = $1;
+            draw_cut();
+        }} elsif ($buf =~ /^\x1b\[200~/) {{
+            last;
+        }} elsif ($buf =~ s/^\r//) {{
+            if (length($box)) {{
+                open(my $fh, '>>', $log) or die $!;
+                print $fh "$box\n";
+                close($fh);
+                $box = '';
+                draw_empty();
+            }}
+        }} else {{
+            substr($buf, 0, 1, '');
+        }}
+    }}
+}}
+"#,
+            log = log.display()
+        );
+        let path = bin.join("agy");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (mut window, state, sessions) = open_with_starts(rusterm(vec![agy_tab(agy_id)]), bin);
+        let tab_id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+        let mut lines: Vec<String> = (1..=10).map(|n| format!("前段第 {n} 行")).collect();
+        lines.push("中段測試".into());
+        lines.push("尾段內容".into());
+        let tall = lines.join("\n");
+        let first = record_msg(0, &tab_id, &tall);
+        let second = record_msg(0, &tab_id, "");
+        state.1.update(|h| {
+            h.hold_text(
+                &tab_id,
+                Held {
+                    text: tall,
+                    enter: true,
+                    paste: false,
+                    target: None,
+                    history: History::Has(first),
+                },
+                &sessions,
+            );
+            h.hold_text(
+                &tab_id,
+                Held {
+                    text: String::new(),
+                    enter: true,
+                    paste: false,
+                    target: None,
+                    history: History::Has(second),
+                },
+                &sessions,
+            );
+        });
+        let settled = pump_until(
+            &mut window,
+            state,
+            &sessions,
+            Duration::from_secs(20),
+            || history_of(first).0 != "starting" && history_of(second).0 != "starting",
+        );
+        assert!(
+            settled,
+            "stayed in starting: first={:?} second={:?}",
+            history_of(first),
+            history_of(second)
+        );
+        let (first_status, first_reason) = history_of(first);
+        let (second_status, second_reason) = history_of(second);
+        assert_eq!(first_status, "failed");
+        assert!(
+            first_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("still be in the input box")),
+            "expected NotShown reason to mention box, got: {first_reason:?}"
+        );
+        assert_eq!(second_status, "failed");
+        assert_eq!(second_reason.as_deref(), Some(NOT_SHOWN_DROPPED));
+        assert!(
+            !log.exists(),
+            "held Enter submitted the unconfirmed cut-box draft"
+        );
+    }
+
     fn pump_until_tab(
         window: &mut Harness,
         state: Shared,
