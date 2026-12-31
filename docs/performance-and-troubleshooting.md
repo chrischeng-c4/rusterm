@@ -8,7 +8,7 @@ This document covers Rusterm's UI responsiveness invariants, key runtime budgets
 
 - **Synchronous `rustermd` reads/writes or screen parsing**: the window mirror talks to `rustermd` through background reader threads (`src/window_transport.rs`, [window-and-rustermd.md](window-and-rustermd.md)).
 - **Subprocess execution**: git fetches (`src/new_work.rs`), PR lookups (`src/pull_request.rs`), system/agent metrics (zero-subprocess sampling, [system-metrics.md](system-metrics.md)), and Rush version probes (`src/rush_supervisor.rs`) run off the UI thread.
-- **Disk I/O on transcripts, saves, or restart handoff**: reading Claude transcripts (`src/resume_guard.rs`), waiting up to `2 s` for the exiting window's `msg-queue-restart.lock` (`src/msg_queue.rs`), and writing `slow.jsonl` / `turns.jsonl` (`src/slow_record.rs`) happen on background threads.
+- **Disk I/O on transcripts, saves, and slow records**: reading Claude transcripts (`src/resume_guard.rs`), waiting up to `2 s` for the exiting window's `msg-queue-restart.lock` (`src/msg_queue.rs`), and writing `slow.jsonl` / `turns.jsonl` (`src/slow_record.rs`) happen on background threads. *(Note: once the restart lock is acquired, `move_queued_messages` at `src/msg_queue.rs:2016-2025` — called from `src/lib.rs:4039` — calls `load_snapshot_after_restart`, which reads `msg-queue-restart.json` synchronously on the UI thread at `src/msg_queue.rs:1690`.)*
 - **macOS App Nap activity calls**: `NSProcessInfo.beginActivityWithOptions` / `endActivity` run only on the dedicated `awake` thread (`src/awake.rs`).
 
 ### Debug checks
@@ -51,8 +51,8 @@ macOS gives apps launched from Finder or Dock an open-file soft limit of **256**
 
 macOS throttles hidden windows (App Nap), dropping thread priority to `4` and delaying timers by ~100 ms. `rustermd` is not an app bundle and is not throttled, but control commands, MCP tools, notifications, and message delivery still pass through the window.
 
-- **Held while**: any tab is `Running` with a reachable `rustermd`, any control RPC is in flight, or typed text is waiting for a starting Claude — plus `AFTER = 60 s` after the last activity.
-- **Released when idle**: idle shells, tabs waiting on the user, and unstarted tabs do not hold an activity.
+- **Held while**: any non-private-TTY tab (`tab.tty_parent.is_none()`) is `Running` with a live shell, no exit, and `!tab.restored_status_pending` (`src/awake.rs:268-282`), or any control RPC is in flight, or typed text is waiting for a starting Claude — plus `AFTER = 60 s` after the last activity.
+- **Released when idle**: idle shells, tabs waiting on the user, unstarted tabs, private TTY tabs, and tabs with `restored_status_pending` do not hold an activity.
 - **Options**: `UserInitiatedAllowingIdleSystemSleep | LatencyCritical` (never disables system or display sleep). Full rationale and measurements live in [app-nap.md](app-nap.md).
 
 ### Reading `slow.jsonl` and `turns.jsonl`
@@ -65,7 +65,7 @@ tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
 
 - `stage: "turn"`: UI thread turn exceeded `100 ms`. Compare `cpu` with `ms`: `cpu` near `ms` means CPU-bound work (`parts` names up to 4 top stages); `cpu` far below `ms` means waiting on a lock, I/O, or CPU contention.
 - `stage: "key to rustermd"`: measures key event lag (`before`), typing queue wait (`queue`), and daemon write RTT (`rustermd`).
-- `stage: "key to picture"`: adds `program` (tab program think/output time), `reader` (screen read from `rustermd`), and `window` (view rebuild). When `program` exceeds `100 ms`, `was` classifies it as `not read`, `ran`, `waited`, or `idle`.
+- `stage: "key to picture"`: adds `program` (tab program think/output time), `reader` (screen read from `rustermd`), and `window` (view rebuild). When `program` exceeds `100 ms` and sampling succeeds, `was` classifies it as `not read`, `ran`, `waited`, or `idle`; `was` is omitted when `rustermd` had not written the key by 100 ms, when the line was due under 50 ms after the first look, or when macOS cannot sample the job (e.g., another user's process, >256 processes, or a changed job; see [slow-record.md](slow-record.md)).
 - `turns.jsonl`: summarizes turn counts alongside `slow.jsonl`. Full field reference lives in [slow-record.md](slow-record.md).
 
 ## Troubleshooting
@@ -75,7 +75,7 @@ tail -f ~/Library/Application\ Support/rusterm/slow.jsonl
 | Symptom or error | First command or file to inspect |
 | --- | --- |
 | Tab/CLI unresponsive or "window did not answer" | `rusterm tab status "$RUSTERM_SESSION_ID" --json`, `rusterm tab list`, and tail `slow.jsonl` in the channel data directory (`turn` vs. `key to rustermd`). |
-| `Too many open files (os error 24)` in `rustermd` | Check `rusterm daemon status` and stderr for `open_files::raise` errors; confirm whether tabs are running in window fallback (capped at 256) or whether `rustermd` needs a restart after upgrading. |
+| `Too many open files (os error 24)` in `rustermd` | Run `rusterm daemon status` for the daemon PID and session count (note: `daemon status` does not report the FD limit, `src/main.rs:184-195`). Check open FD count with `lsof -p <pid> \| wc -l` and confirm whether tabs are running in window fallback (capped at 256). Auto-spawned `rustermd` redirects stderr to `/dev/null` (`src/daemon_client.rs:552-561`), so `open_files::raise` failure messages appear only when `rusterm daemon serve` is run directly in a terminal. |
 | `protocol version mismatch` or `rustermd is still stopping` | Check `rusterm daemon status` (uses `connect_any_version`) and look for `.stopping` / `.reopen` beside the PTY socket; do not spawn a second daemon manually. |
 | Rush panel shows `Mismatch`, `Update pending`, or `Restart required` | Inspect `upgrade-error` in the Rush runtime directory (`~/Library/Application Support/<channel>/rush/upgrade-error`, or `~/.<channel>/rush/upgrade-error` when socket path falls back). Format: `Failed <new>, rollback <old>, restored=<true|false>, reason=<reason>`. See [rush-upgrade.md](rush-upgrade.md). |
 | `rusterm` command missing or stale after DMG install | Confirm bundle path (`~/Applications/Rusterm.app` or `/Applications/Rusterm.app`) and run `scripts/check-app.sh <path-to-app>` (verifies signature, `arm64`, `Contents/Helpers/rush`, and `rush.sha`). |

@@ -19,7 +19,7 @@ Each part is useful alone. `#428` and `#422` are in `main`.
 | 4. Resume ([#443](https://github.com/chrischeng-c4/rusterm/issues/443), with [#412](https://github.com/chrischeng-c4/rusterm/issues/412)) | A tab comes back to its conversation (not implemented yet) |
 | 5. Start text and skills ([#444](https://github.com/chrischeng-c4/rusterm/issues/444), [rush#366](https://github.com/chrischeng-c4/rush/issues/366)) | Shipped for `wt new`, `tab open --cwd <dir> --agent codex`, and typed `codex` in a new integrated Rush tab (`rush.pair` `v0.9.5`, `src/start_hook.rs`, `src/new_work.rs`) |
 
-Nothing here has a new screen. If a part gets one, it goes to Claude Design first.
+Nothing here has a new screen. If a part gets one, it goes to Folio (**Rusterm Design**) first (see [design-versions.md](design-versions.md)).
 
 Messages (#442) use the shared way of typing of
 [#438](https://github.com/chrischeng-c4/rusterm/issues/438)

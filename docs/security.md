@@ -11,11 +11,16 @@ This document describes Rusterm's public security boundaries, isolation mechanis
 - **Peer identity check**: both servers and clients call `getpeereid` (`src/peer.rs`, `check_peer`) and drop or refuse any connection whose peer UID does not match `geteuid()`. Because a path in `/tmp` can change between inspection and `connect`, the peer check on the live connection is the authoritative check.
 - **Framing limits**: control socket requests are capped at `1 MiB` and `32` concurrent client threads (`src/control.rs`).
 
-## 2. Caller scoping (`_caller`) and profile boundaries
+## 2. Caller scoping (`_caller`) and input permissions
 
-- **Client-side injection**: the CLI and MCP server strip any incoming `_caller` argument and attach one from the tab's environment (`RUSTERM_SESSION_ID`, `RUSTERM_PROFILE_ID`) only when `RUSTERM_TAB_SOCKET` matches the target socket (`src/cli.rs`, `add_caller`; `src/lib.rs`, `is_tab_owner`).
-- **Server-side scoping**: `scoped_control` (`src/lib.rs`) checks that `_caller.session_id` exists and matches `_caller.profile_id`, resolves relative tab numbers, names, workspaces, and closed tabs inside the caller's profile, and prevents a hidden tab from switching the visible profile (`profile.select`).
-- **Tab-only queue commands**: `msg queue` and `msg next` require a present `_caller` matching an open tab (`verified_caller_sid` in `src/lib.rs`); only the sender may withdraw its own queued message.
+- **Client-side injection**: the CLI and MCP server strip any incoming `_caller` argument and attach one from the tab's environment (`RUSTERM_SESSION_ID`, `RUSTERM_PROFILE_ID`) when `is_tab_owner` (`src/lib.rs:258-264`) accepts the target socket: either `RUSTERM_TAB_SOCKET` matches the target socket, or it is unset/empty (kept for compatibility with tabs created before the variable existed) (`src/cli.rs`, `add_caller`).
+- **Server-side scoping**: `scoped_control` (`src/lib.rs:7062-7128`) checks that `_caller.session_id` exists and matches `_caller.profile_id`, resolves relative tab numbers, names, workspaces, and closed tabs inside the caller's profile, prevents a hidden tab from switching the visible profile (`profile.select`), and blocks changing global `config.auto_nudge` when multiple profiles exist.
+- **Who may send input to whom**:
+  - **Tab caller (`_caller` present)**: may target tabs in its own profile only (and may target its own tab for `msg queue`/`msg next` via `verified_caller_sid` in `src/lib.rs:9177-9185`); only the sender may withdraw its own queued message.
+  - **External client (no `_caller`)**: follows the GUI's selected profile, an explicit `profile_id`, or the profile owning a referenced `tab_id` (`src/lib.rs:7078-7090`). `tab.focus` without `_caller` switches profile if no modal dialog is open (`src/lib.rs:7118-7124`).
+  - **Broadcast (`msg.send` to `@all`)**: stays inside the caller's workspace (or current workspace), excludes the sender tab itself, excludes private TTY tabs, and skips unstarted cold tabs (`src/lib.rs:8794-8819`).
+  - **Private TTY tabs**: every control method naming a private TTY except `tab.status` is rejected (`src/lib.rs:7292-7307`).
+  - See [control-plane.md](control-plane.md) for the full RPC summary.
 - **Cross-instance isolation**: `instance_socket` (`src/lib.rs`) prevents an inherited default socket from the opposite channel (Release vs. Preview) from redirecting a CLI or window.
 - **Limit**: this scoping prevents accidental cross-profile and cross-instance operations by agents and scripts; all processes running as the same macOS user still share local socket and filesystem access.
 
@@ -30,8 +35,8 @@ This document describes Rusterm's public security boundaries, isolation mechanis
 
 ## 4. Credentials, Keychain, environment stripping, and `__claude-key`
 
-- **No secrets on the daemon wire**: `rustermd` receives only non-secret profile bindings (`profile_id`, `auth_source`). API keys are stored in the macOS Keychain under the pinned service `com.faberline.rusterm.claude-api` (`src/names.rs`, `src/auth.rs`).
-- **Private profile directories**: custom profile folders are created with mode `0700`; Rusterm re-applies `0700` on use and refuses symlinks or directories owned by another user (`src/auth.rs`, `private_dir_of`).
+- **Claude API key storage and delivery**: Rusterm's managed Claude API keys are never placed in daemon spawn/layout metadata or sent as environment values on the daemon wire; `rustermd` receives only non-secret profile bindings (`profile_id`, `auth_source`). API keys are stored in the macOS Keychain under the pinned service `com.faberline.rusterm.claude-api` (`src/names.rs`, `src/auth.rs`). Note that `rustermd` does transport interactive terminal input (`WriteUser`) and control input (`SendControlInput`) (`src/daemon.rs:294-303, 1822-1843`), so sensitive data typed into a terminal passes over the local `0600` daemon socket.
+- **Private profile directories**: custom profile folders live under `~/.rusterm/profiles/<id>/claude` (fixed `names::cli!()` in `src/profiles.rs:74-81` and `src/names.rs:20-23`, so Release and Preview share a custom profile folder if both use the same profile ID; see [lifecycle-and-state.md](lifecycle-and-state.md)). Folders are created with mode `0700`; Rusterm re-applies `0700` on use and refuses symlinks or directories owned by another user (`src/auth.rs`, `private_dir_of`).
 - **Environment stripping**: custom profile tabs strip every inherited `ANTHROPIC_*` variable and conflicting provider/auth variables listed in `CONFLICTS` (`src/auth.rs`), both at shell launch and again in the profile's `claude` launcher before exec. Default profile keeps the user's environment.
 - **Limits**: calling another `claude` binary by full path or alias bypasses the profile launcher. Claude Code also applies `env` entries from its own settings files, which Rusterm does not modify.
 - **`__claude-key` helper checks**: the internal `__claude-key` entrypoint (`src/auth.rs`) outputs a key only when all checks pass: valid API-key binding, `ANTHROPIC_BASE_URL` equals `https://api.anthropic.com`, `CLAUDE_CONFIG_DIR` matches the profile directory, the profile is listed in `workspaces.json` (or `hive-preview-workspaces.json`), the parent process matches the installed `claude` binary (`helper_parent` / `same_install`), stdout is not a terminal, and no extra arguments are passed.
@@ -43,10 +48,10 @@ This document describes Rusterm's public security boundaries, isolation mechanis
 - **Delivery gating**: automated message delivery requires bracketed paste, checks the input box for existing user drafts or open prompts/menus, and never bypasses permissions or folder-trust dialogs (`src/deliver.rs`, `src/deliver_agent.rs`, [message-and-draft.md](message-and-draft.md)).
 - **Human-only steering**: neither CLI nor MCP can steer a message into a running turn (`src/msg_queue.rs`, [message-queue.md](message-queue.md)).
 
-## 6. Auto-Ask Judge fail-closed routing
+## 6. Auto-Ask Judge routing and fallback
 
 - **Heuristic classifier**: `HeuristicQuestionClassifier` (`src/auto_nudge.rs`) evaluates strict exclusions first (manual command checklists, explicit fallback explanations, polite sign-offs) and defaults to `Decision::no(...)` when no actionable question matches.
-- **LLM Judge failures**: errors or unavailable results from the judge fail closed (no nudge is sent); `Busy` and `Gateway` failures remain silent.
+- **LLM Judge error fallback**: when the LLM judge returns an error (or times out/fails), `src/auto_nudge.rs:746-755` re-runs `HeuristicQuestionClassifier` and **may still send a nudge** (`type_line` at `src/auto_nudge.rs:910-912`) if the heuristic says `should_nudge`. `JudgeFailure::Busy` and `JudgeFailure::Gateway` suppress only the failure notice (`silent`), not the rule-based fallback. See [auto-nudge.md](auto-nudge.md#when-the-judge-does-not-answer).
 - **Never answers permissions**: Auto-Ask never answers permission prompts, folder-trust prompts, or private TTY tabs.
 
 ## 7. Hive check sandbox
@@ -55,13 +60,15 @@ When Hive runs a project check command (`src/hive/worker.rs`), it wraps executio
 
 - Denies all network access (`deny network*`).
 - Denies all file writes except the job's worktree (`WORK`), private `0700` scratch directory (`SCRATCH`), and `/dev/null`.
-- Denies reads on sensitive user directories (`PROFILES` under `~/.<channel>/profiles`, `~/.claude`, `~/.codex`, `~/.gemini`, `~/.ssh`, `~/.aws`, `~/Library/Keychains`, and the Hive root).
+- Denies reads on sensitive user directories (`PROFILES` under `~/.rusterm/profiles`, using fixed `names::cli!()` in `src/hive/worker.rs:134-137`, plus `~/.claude`, `~/.codex`, `~/.gemini`, `~/.ssh`, `~/.aws`, `~/Library/Keychains`, and the Hive root).
 - Runs with `TMPDIR` and `CARGO_TARGET_DIR` inside `SCRATCH`, and `CI=1`.
 - **Limit**: this sandbox restricts project check commands in Hive; interactive terminal tabs run with the user's normal environment (and any sandbox configured by an agent CLI itself).
 
 ## 8. Signing and self-update verification
 
-- **Bundle signing order**: `scripts/bundle-app.sh` and `src/update.rs` sign `Contents/Helpers/rush` first with identifier `com.faberline.rush`, then sign the app bundle **without** `--deep` (so the helper's identifier is preserved), and verify with `codesign --verify --deep --strict`. When signed with a certificate identity, the designated requirement is checked to ensure it does not fall back to `cdhash`.
+- **Bundle signing checks (source install vs. self-update)**:
+  - **Source install (`scripts/bundle-app.sh:1139-1142`)**: signs `Contents/Helpers/rush` with identifier `com.faberline.rush`, signs the app bundle **without** `--deep` (preserving the helper's identifier), and verifies with `codesign --verify --deep --strict`. It does not run a designated-requirement `cdhash` check.
+  - **Self-update (`src/update.rs:913-933`)**: uses the same signing order and `--verify --deep --strict`, and additionally checks that the designated requirement of both the app and `Contents/Helpers/rush` does not contain `cdhash` when signing with a certificate identity.
 - **Update integrity checks**: `rusterm update` (`src/update.rs`) fetches the release `.dmg`, its `.sha256` file, and `rush.pair`. Before mounting, it verifies the exact SHA-256 digest and filename, checks that `rush.pair` names `v<version>` with a 40-character hexadecimal commit, and verifies the mounted app without executing anything from the image.
 - **Bundled Rush copy checks**: at startup, `src/app_rush.rs` verifies `Contents/Resources/rush.sha` before and after reading the binary, refuses symlinks or group/world-writable directories, writes to a temporary file with `fsync`, verifies SHA-256, and renames atomically.
 - **Offline verification**: `scripts/check-app.sh` and `scripts/check-dmg.sh` verify signatures, `arm64` architecture, helper identifier, and `rush.sha` against `rush.pair`. See [release-dmg.md](release-dmg.md) and [update.md](update.md).
