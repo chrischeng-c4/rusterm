@@ -1,75 +1,66 @@
-# Profile 設定設計稿說明（#518 · 第 2 版）
+# Profile settings 設計稿說明（#518 · 第 3 版）
 
 檔案：[profile-518.html](./profile-518.html)  
 對象：Rusterm 0.10.0（對話框寬 `528 px`，高度 `420 / 570 / 720 px`）  
-狀態：**第 2 版，尚未放上 Folio，等待擁有者核准**（version 2, not yet in Folio, waits for approval）。Folio 上仍是第 1 版（三個職位）。核准前不寫測試與程式碼。
+狀態：**第 3 版，尚未放上 Folio，等待擁有者核准**（version 3, not yet in Folio, waits for approval）。Folio 上仍是第 1 版。核准前不寫測試與程式碼。
 
-## 第 2 版改了什麼
+產品畫面全部是英文，和現在的 app 一樣。只有畫面外的說明是中文；「中文對照」按鈕列出英文的意思。
 
-依 [#543](https://github.com/chrischeng-c4/rusterm/issues/543) 與擁有者的決定：
+## 先做哪一部分
 
-1. 新增第四個職位**規劃者**：「看需求能否開工、寫 issue 和畫面設計」，預設 Claude Code、Opus、`high`。
-2. **主控**的預設強度從 `high` 改為 `low`。已存的設定不變。
-3. **執行者**改為「實作、測試，交出 PR／MR」，不再撰寫 issue。
-4. 職位從一張張卡片改成**一個面板、每個職位一列**，「代理／模型／強度」只寫一次。第 1 版的卡片加到四張後，連 `720 px` 都放不下。
-5. 登入全部正常時，「登入」標題併入那一行；登入與自動信任之間的分隔線拿掉。
-6. 職位選到未登入的代理時，提醒縮成該列右側的「Codex 尚未登入 · 去登入」。
-7. 鍵盤編號改由畫面上實際的控制項產生：第 1 版漏了「改名」等三個按鈕與自動信任。四個職位時共 22 站。
+| 階段 | 內容 | Issue |
+| --- | --- | --- |
+| **第一步（第一個 PR）** (`first-step`) | 只加 ROLES。Claude Code 登入與 Auto-Ask Nudge 維持現在的樣子 | [#518](https://github.com/chrischeng-c4/rusterm/issues/518) |
+| 之後 | agy 與 Codex 登入，三個代理收成一行 | [#427](https://github.com/chrischeng-c4/rusterm/issues/427)、[#536](https://github.com/chrischeng-c4/rusterm/issues/536) |
+| 之後 | Auto-trust folders；Auto-Ask Nudge 改成一行，放在它下面 | [#493](https://github.com/chrischeng-c4/rusterm/issues/493) |
 
-## 四個職位放不放得下
+打開檔案時先顯示第一步。上方的「階段」可切換，職位的各種狀態在兩個階段都能看。
 
-用 Chrome 量測，正常登入、自動信任收合：
+第一步只知道 Claude Code 有沒有登入，所以用 agy 或 Codex 的職位不會提醒「未登入」。
 
-| 對話框高度 | 不捲動就完整看到的職位 |
-| --- | --- |
-| `720 px` | 四個，並看得到 Auto-Ask 提醒 |
-| `570 px` | 四個 |
-| `420 px` | 主控；規劃者的三個欄位也看得到，其餘往下捲 |
+## 第 3 版改了什麼
 
-有登入問題、清單過期或展開詳情時，上方的內容變多，`570 px` 也要捲動才看得到全部職位。關閉列一直固定在底部。
+1. 產品畫面改為英文，沿用 `src/profile_view.rs` 的文字。
+2. Auto-Ask Nudge 移到職位上方，有 Inherit、On、Off。`570 px` 的每個設定畫面都不用捲動就看得到。
+3. 職位名稱是 Console、Planner、Worker、Reviewer，與 `--role` 相同。
+4. 外觀回到現在的樣子：等寬字大寫標題、狀態點、圓鈕、沒有卡片。確認登出沿用現在的確認頁。
+5. `Default` 不顯示 Rename、Copy workspaces…、Remove profile。
+6. 補回第 2 版漏掉的現有功能：API key 的兩個按鈕與 New tab with…。
+7. 「Refresh list」移到模型選單底部，讓職位區少一列。
 
-## 每個狀態一句話
+第 2 版的決定不變：四個職位、Console 預設 `low`、Worker 交出 PR／MR 而不寫 issue。
 
-1. **正常已登入（精簡摘要）(`default`)**：三個代理都正常時收成一行「3 個都已登入」，`420 px` 高度下也能直接看到前兩個職位。
-2. **展開登入詳情與路徑 (`auth-expanded`)**：點「展開詳情」與單列「詳情」才顯示各代理的資料夾路徑與操作按鈕，主畫面維持乾淨。
-3. **登出確認 (`signout-confirm`)**：自訂 Profile 點「登出」前會跳出確認框，寫明只影響哪一個 Profile；`Default` 不放 agy、Codex 的登出按鈕。
-4. **未登入 (`signed-out`)**：有問題的代理自動展開並顯示「登入」按鈕；其他已登入的代理收成一行。Claude Code 未登入時，主控與規劃者兩列都會提醒。
-5. **找不到程式 (`missing-cli`)**：只展開找不到程式的那列並停用登入／檢查按鈕，提醒確認 PATH；使用它的職位那列也會標示。
-6. **分不開帳號 (`cannot-separate`)**：只展開異常列，明確說明不會混用其他 Profile 的帳號；使用它的職位那列也會標示。
-7. **清單過期 / 離線 (`stale-offline`)**：顯示快取日期（如 `2026-12-28`）與「重試」，僅提醒不阻擋。
-8. **清單外模型 (`custom-unverified`)**：允許保留清單外的模型名稱，標記「未驗證」。
-9. **不支援的已存組合 (`unsupported-combo`)**：保留原值（`GPT-6.2-Sol` + `persistent`），不靜默替換，並列出支援強度。
-10. **職位選到未登入代理 (`role-signed-out`)**：該職位那列直接提醒，按「去登入」即可登入。
-11. **展開長清單選單 (`dropdown-open`)**：使用真實 `agy models` 合併強度後的 8 個模型（不含 Argon），支援搜尋、自訂輸入與捲動。
-12. **鍵盤導覽順序 (`kbd-order`)**：編號標示 `Tab` / `Shift+Tab` 順序，包含標題列、自動信任與四個職位。
-13. **自動信任：關閉（預設）(`default`)**：位於「登入」與「職位」之間，平常收成一行「自動信任 已關閉」，確保 `420` 與 `570 px` 下仍看得到「職位」。
-14. **自動信任：開啟無專案 (`trust-on-empty`)**：說明只要在任一代理信任過專案，就會自動出現在清單；只管信任資料夾，不會自動同意指令、檔案或登入。
-15. **自動信任：開啟數個專案 (`trust-on-projects`)**：列出專案、信任來源代理與「收回」按鈕，並寫明 Claude Code 和 Codex 會在各自設定各加一筆、agy 不用改設定。
-16. **自動信任：曾被拒絕 (`trust-refused`)**：某專案曾在任一代理被拒絕時顯示提醒，維持詢問、不自動信任。
-17. **自動信任：收回確認 (`trust-revoke-confirm`)**：收回前確認框清楚告知將從 Claude Code 與 Codex 設定移除該專案，三個代理下次都會重新詢問。
+## 不捲動看得到什麼（用 Chrome 量測）
 
-## 第 1 版已套用的 `review-518.md` 修正
+| 畫面 | `420 px` | `570 px` | `720 px` |
+| --- | --- | --- | --- |
+| 第一步，自訂 Profile | 登入；Auto-Ask 要捲動 | Auto-Ask、Console 的欄位 | Auto-Ask、四個職位的欄位；Reviewer 的說明要捲動 |
+| 第一步，`Default` | Auto-Ask、Console | Auto-Ask、四個職位 | 全部 |
+| 全部完成，自訂 Profile | Auto-Ask、Console | Auto-Ask、四個職位 | 全部 |
+| 全部完成，`Default` | Auto-Ask、Console、Planner | Auto-Ask、四個職位 | 全部 |
 
-1. 移除「儲存變更」，改為**即時儲存**，底列精簡為單行提示＋「關閉」。
-2. 移除產品畫面內給設計者看的文字（`528 × 720 px`、`上限 152 px`、`#518 分離`、`來源：代理查詢快取`），改放在畫面外註記區。
-3. 審查者副標改為「**檢查別人的變更**」，並加小字「**目前仍可寫檔**」。
-4. `Default` 不放 `agy` / `Codex` 的登出按鈕（`Claude Code` 照現有畫面）；自訂 Profile 登出前加確認框並寫明受影響的 Profile。
-5. 改用真實模型清單：`agy` 來自 `agy models`（合併強度共 8 個）、`Codex` 來自 `codex debug models`（9 個可見模型）、`Claude` 來自 `docs/agent-catalog.md`（4 個別名）。
-6. 底列縮矮，登入全部正常時收成一行「3 個都已登入」，有問題的那列才展開，讓 `420 px` 下也看得到「職位」。
-7. 登入路徑移至每列「詳情」展開區，主畫面不再直接顯示路徑。
-8. 移除已決定的事項（即時儲存與帳號不混用）。
+有登入問題或展開清單時，職位會往下移，但 `570 px` 仍看得到 Auto-Ask。Close 一直固定在底部。
 
-## 與現有畫面的不同（對照 `src/profile_view.rs`）
+## 狀態
 
-1. 登入區從單一 Claude Code 擴充為三代理（Claude Code、agy、Codex），全部正常時收成精簡摘要列，異常才展開。
-2. 新增「職位」區（主控、規劃者、執行者、審查者），選項來自 `#516` 模型清單快取；Codex `persistent` 附平靜佇列說明。
-3. Auto-Ask 提醒等功能旗標仍留在下方獨立區段。
+- 整體：`first-step`、`default`（全部完成）、`kbd-order`
+- 職位：`dropdown-open`、`custom-unverified`、`unsupported-combo`、`stale-offline`、`missing-cli`
+- 登入（之後）：`auth-expanded`、`signed-out`、`role-signed-out`、`cannot-separate`、`signout-confirm`
+- 自動信任（之後）：`trust-on-empty`、`trust-on-projects`、`trust-refused`、`trust-revoke-confirm`
 
-## 需要擁有者決定的事（僅保留真正待決定項）
+網址參數：`?state=<名稱>&phase=first|full&height=420|570|720&profile=custom|default&capture=1`。
 
-1. **對話框最大高度要維持 `530 px` 還是放寬到 `570 px`？**
-   - **建議**：放寬到上限 `570 px`（小視窗仍會縮小至 `420 px` 並維持捲動）。登入正常收合為一行後，`570 px` 剛好可同時看清登入摘要、自動信任與四個職位；`530 px` 會切到審查者那列。
-2. **「自動信任」收回後，是否要在清單保留一行已收回紀錄（可隨時重新信任），或直接從清單移除？**
-   - **建議**：**直接從清單移除**，維持清單精簡；下次啟動代理時會照正常流程重新詢問。
-3. **規劃者要不要也標「目前仍可寫檔」？**
-   - **建議**：不標。審查者標示是因為它本來應該唯讀；規劃者要寫設計檔，可寫是正常的。實際權限由 [#515](https://github.com/chrischeng-c4/rusterm/issues/515) 決定，若決定規劃者也唯讀，這裡再改。
+## 與現在的 app 不同的地方
+
+1. 底部的訊息和 Close 併成一行，省下的高度給職位。平常顯示「Defaults for new tabs. Any agent can take any role.」，更改後顯示現有的「Applies to new tabs only.」。
+2. 現在的程式在有兩個以上 Profile 時，`Default` 也會顯示 Copy workspaces…。這份設計畫的是沒有這個按鈕的樣子，沒有要求移除該功能。
+3. 全部完成後，Auto-Ask Nudge 從現在的兩層（標題在上、按鈕在下）變成一行。
+
+## 需要擁有者決定的事
+
+1. **對話框最大高度維持 `530 px`，還是放寬到 `570 px`？** 尚未決定。
+   - **建議** `570 px`：全部完成後，四個職位都放得下。`530 px` 時，自訂 Profile 的 Reviewer 會被切到（`Default` 放得下），Auto-Ask 仍看得到。第一步的自訂 Profile 在兩種高度都要捲動才看得到全部職位。
+2. **收回自動信任後，直接從清單移除，還是留一行紀錄？**
+   - **建議**直接移除。
+3. **Planner 要不要也標「can still write files」？**
+   - **建議**不標。Planner 要寫設計檔，可寫是正常的；實際權限由 [#515](https://github.com/chrischeng-c4/rusterm/issues/515) 決定。

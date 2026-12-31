@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Rusterm #518 互動設計稿 — Profile 設定（登入與職位）</title>
+<title>Rusterm #518 互動設計稿 — Profile settings（第 3 版）</title>
 <style>
   :root {
     /* Rusterm Material Dark tokens (src/look.rs & design/v0.9.5) */
@@ -87,7 +87,8 @@
     background: var(--primary-container); color: var(--primary-bright);
     border-color: rgba(56, 189, 248, 0.55); font-weight: 500;
   }
-  .state-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+  .state-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .rev-btn:disabled { opacity: .4; }
   .state-summary {
     font-size: 12px; line-height: 17px; color: var(--on-surface-variant);
     padding: 7px 10px; border-radius: 8px; background: var(--dialog);
@@ -106,7 +107,7 @@
 
   body.is-capture { padding: 0; background: var(--stage-bg); }
   body.is-capture .review-bar,
-  body.is-capture .en-table-card,
+  body.is-capture .zh-table-card,
   body.is-capture .stage-hint { display: none !important; }
   body.is-capture .stage-window { width: 640px; border: 0; border-radius: 0; box-shadow: none; }
   body.is-capture.h-420 .stage-window { height: 468px; }
@@ -136,330 +137,102 @@
     display: flex; align-items: center; justify-content: center; padding: 14px 12px;
   }
 
-  /* Actual Profile Settings Dialog: 528 px wide, 420 / 570 / 720 px tall */
+  /* Sizes of today: src/profile_view.rs, src/hive_view.rs (button), src/dialog.rs (flag row) */
   .profile-dialog {
-    width: 528px; max-width: calc(100% - 24px); height: 570px;
-    background: var(--dialog); border: 1px solid var(--outline-subtle);
-    border-radius: 22px; padding: 16px 18px 12px;
-    display: flex; flex-direction: column; gap: 8px;
-    position: relative; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.62); overflow: hidden;
+    width: 528px; max-width: calc(100% - 24px); background: var(--dialog);
+    border-radius: 22px; padding: 18px; display: flex; flex-direction: column; gap: 9px;
+    position: relative; overflow: hidden; font-size: 13px; line-height: 16px;
   }
-  .profile-dialog.h-420 { height: 420px; padding: 13px 16px 10px; gap: 7px; }
-  .profile-dialog.h-570 { height: 570px; }
-  .profile-dialog.h-720 { height: 720px; }
-
-  /* Pinned dialog header */
-  .dlg-header { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
-  .dlg-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .dlg-title { margin: 0; font-size: 18px; line-height: 22px; font-weight: 500; }
-  .dlg-profile-name {
-    font-size: 12.5px; font-weight: 500; color: var(--primary);
-    padding: 2px 9px; border-radius: 999px; background: var(--primary-container); white-space: nowrap;
-  }
-  .dlg-profile-name.is-default { color: var(--on-secondary-container); background: var(--secondary-container); }
-  .dlg-spacer { flex: 1; }
-
-  .pill-btn {
-    height: 28px; padding: 0 11px; border-radius: 14px;
-    background: var(--secondary-container); color: var(--on-surface);
-    font-size: 12px; font-weight: 500;
-    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
-    white-space: nowrap; flex-shrink: 0; border: 1px solid transparent;
-  }
-  .pill-btn:hover:not(:disabled) { background: #274a5e; }
-  .pill-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
-  .pill-btn.primary { background: var(--primary); color: var(--on-primary); }
-  .pill-btn.outline { background: transparent; border-color: var(--outline); color: var(--on-surface); }
-  .pill-btn.outline:hover:not(:disabled) { background: var(--surface-high); }
-  .pill-btn.danger-text { color: var(--error); background: var(--secondary-container); }
-  .pill-btn.danger-solid { background: var(--error); color: var(--on-primary); }
-  .pill-btn.compact { height: 25px; padding: 0 9px; border-radius: 13px; font-size: 11.5px; }
-  .pill-btn:disabled {
-    background: transparent; border-color: var(--outline-subtle);
-    color: var(--on-surface-variant); opacity: 0.58;
-  }
-
-  .dlg-sub-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .profile-divider { height: 1px; background: var(--outline-subtle); flex-shrink: 0; }
-
-  /* Scrollable middle area */
+  .profile-dialog.h-420 { height: 420px; } .profile-dialog.h-570 { height: 570px; } .profile-dialog.h-720 { height: 720px; }
+  .profile-dialog.is-page { height: 258px; }
+  .dlg-title { margin: 0; font-size: 19px; line-height: 23px; font-weight: 500; flex-shrink: 0; }
   .dlg-scroll {
-    flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
-    padding: 2px 6px 6px 2px; display: flex; flex-direction: column; gap: 8px;
-    scrollbar-width: thin; scrollbar-color: rgba(139, 157, 167, 0.45) transparent;
+    flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 4px;
+    display: flex; flex-direction: column; gap: 8px; scrollbar-width: none;
   }
-  .dlg-scroll::-webkit-scrollbar { width: 6px; }
-  .dlg-scroll::-webkit-scrollbar-thumb { background: rgba(139, 157, 167, 0.45); border-radius: 3px; }
+  .phase-first .dlg-scroll { gap: 10px; }
+  .dlg-scroll::-webkit-scrollbar { width: 0; }
+  .dlg-scroll > * { flex-shrink: 0; }
+  .row { display: flex; align-items: center; gap: 6px; min-height: 30px; min-width: 0; }
+  .spacer { flex: 1; min-width: 0; }
+  .prof-name { font-size: 16px; line-height: 20px; font-weight: 500; color: var(--primary); }
+  .kicker { font-family: var(--font-mono); font-size: 11px; line-height: 13px; color: var(--on-surface-variant); }
+  .hint { font-size: 12px; line-height: 16px; color: var(--on-surface-variant); margin: 0; }
+  .hint.warn { color: var(--waiting); } .hint.err { color: var(--error); }
+  .med { font-size: 13px; line-height: 16px; font-weight: 500; white-space: nowrap; }
+  .small { font-size: 11px; line-height: 14px; color: var(--on-surface-variant); }
+  .path { font-family: var(--font-mono); font-size: 10px; line-height: 13px; color: var(--on-surface-variant); white-space: nowrap; }
+  .stack { display: flex; flex-direction: column; min-width: 0; }
+  .dot { width: 8px; height: 8px; border-radius: 4px; flex-shrink: 0; margin-right: 4px; background: var(--on-surface-variant); }
+  .dot.done { background: var(--done); } .dot.waiting { background: var(--waiting); } .dot.error { background: var(--error); }
 
-  .section { display: flex; flex-direction: column; gap: 7px; }
-  .section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-  .section-kicker {
-    font-family: var(--font-mono); font-size: 11px; font-weight: 500;
-    letter-spacing: 0.04em; color: var(--on-surface-variant);
+  .btn {
+    height: 30px; padding: 0 11px; border-radius: 15px; background: var(--secondary-container);
+    font-size: 12px; font-weight: 500; line-height: 16px; white-space: nowrap; flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center; border: 1px solid transparent;
   }
-  .roles-head { flex-wrap: nowrap; }
-  .roles-head .section-desc { flex: 1; min-width: 0; }
-  .section-desc { margin: 0; font-size: 12px; line-height: 17px; color: var(--on-surface-variant); }
+  .btn:hover:not(:disabled) { background: #274a5e; }
+  .btn.primary { background: var(--primary); color: var(--on-primary); }
+  .btn.danger { color: var(--error); }
+  .btn.red { background: var(--error); color: var(--on-primary); }
+  .btn:disabled { background: transparent; border-color: var(--outline); color: var(--on-surface-variant); }
+  .btn.mini { height: 20px; padding: 0 8px; font-size: 11px; border-radius: 10px; }
+  .btn:focus-visible, .select:focus-visible, .seg button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 
-  /* Compact summary row when all 3 sign-ins are healthy */
-  .auth-summary-bar {
-    background: var(--surface-high); border: 1px solid var(--outline-subtle);
-    border-radius: 12px; padding: 8px 11px;
-    display: flex; align-items: center; gap: 8px;
-  }
-  .auth-summary-text { font-size: 12.5px; font-weight: 500; color: var(--on-surface); }
-  .auth-summary-sub { font-size: 11.5px; color: var(--on-surface-variant); }
+  /* Segmented control, as in today's Auto-Ask row */
+  .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; border: 1px solid var(--outline); border-radius: 20px; height: 40px; flex-shrink: 0; overflow: hidden; }
+  .seg.slim { height: 30px; }
+  .seg button { font-size: 12px; font-weight: 500; display: flex; align-items: center; justify-content: center; gap: 4px; white-space: nowrap; }
+  .seg button + button { border-left: 1px solid var(--outline); }
+  .seg button.on { background: var(--secondary-container); color: var(--on-secondary-container); }
+  .seg button.on::before { content: "✓"; }
 
-  /* Compact auto-trust bar & expanded project list (#493) */
-  .trust-bar {
-    background: var(--surface-high); border: 1px solid var(--outline-subtle);
-    border-radius: 12px; padding: 7px 11px;
-    display: flex; align-items: center; gap: 8px;
-  }
-  .trust-bar.is-on { border-color: rgba(56, 189, 248, 0.35); }
-  .trust-title { font-size: 12.5px; font-weight: 500; color: var(--on-surface); white-space: nowrap; }
-  .trust-sub { font-size: 11px; color: var(--on-surface-variant); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .switch-btn {
-    width: 36px; height: 20px; border-radius: 10px;
-    background: var(--dialog); border: 1px solid var(--outline);
-    position: relative; flex-shrink: 0; transition: background 120ms, border-color 120ms;
-  }
-  .switch-btn::after {
-    content: ""; position: absolute; top: 2px; left: 2px;
-    width: 14px; height: 14px; border-radius: 999px;
-    background: var(--on-surface-variant); transition: transform 120ms, background 120ms;
-  }
-  .switch-btn.on { background: var(--primary); border-color: var(--primary); }
-  .switch-btn.on::after { transform: translateX(16px); background: var(--on-primary); }
-  .trust-panel {
-    background: var(--surface-high); border: 1px solid var(--outline-subtle);
-    border-radius: 13px; padding: 9px 11px;
-    display: flex; flex-direction: column; gap: 7px;
-  }
-  .trust-row {
-    background: var(--dialog); border: 1px solid var(--outline-subtle);
-    border-radius: 10px; padding: 7px 9px;
-    display: flex; align-items: center; gap: 8px;
-  }
-  .trust-row.is-refused { border-color: rgba(255, 185, 95, 0.45); }
-  .trust-proj-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-  .trust-proj-name { font-family: var(--font-mono); font-size: 11.5px; color: var(--on-surface); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .trust-proj-src { font-size: 11px; color: var(--on-surface-variant); }
-  .trust-proj-src.warn { color: var(--waiting); }
-  .trust-explain { font-size: 11px; line-height: 15px; color: var(--on-surface-variant); margin: 0; }
+  .trust-list { display: flex; flex-direction: column; gap: 6px; }
 
-  /* Sign-in rows */
-  .auth-list { display: flex; flex-direction: column; gap: 6px; }
-  .auth-card {
-    background: var(--surface-high); border: 1px solid var(--outline-subtle);
-    border-radius: 13px; padding: 9px 11px;
-    display: flex; flex-direction: column; gap: 6px;
+  /* Roles: one line of fields and one line of text for each */
+  .role-grid { display: grid; grid-template-columns: 62px 112px minmax(0, 1fr) 104px; gap: 8px; align-items: center; }
+  .role-list { display: flex; flex-direction: column; gap: 6px; }
+  .role { display: flex; flex-direction: column; gap: 2px; }
+  .role-foot { display: flex; align-items: center; gap: 6px; min-height: 14px; }
+  .select {
+    height: 28px; width: 100%; padding: 0 9px; border-radius: 8px; border: 1px solid var(--outline);
+    font-size: 12px; display: flex; align-items: center; justify-content: space-between; gap: 5px; min-width: 0;
   }
-  .auth-card.is-warn {
-    border-color: rgba(255, 185, 95, 0.45);
-    background: linear-gradient(0deg, rgba(58, 42, 18, 0.28), rgba(58, 42, 18, 0.28)), var(--surface-high);
-  }
-  .auth-card.is-err {
-    border-color: rgba(255, 180, 171, 0.45);
-    background: linear-gradient(0deg, rgba(74, 24, 28, 0.34), rgba(74, 24, 28, 0.34)), var(--surface-high);
-  }
-  .auth-row { display: flex; align-items: center; gap: 9px; min-width: 0; }
-  .agent-icon {
-    width: 26px; height: 26px; border-radius: 13px; background: var(--dialog);
-    display: inline-flex; align-items: center; justify-content: center;
-    font-size: 12.5px; font-weight: 600; flex-shrink: 0; border: 1px solid var(--outline-subtle);
-  }
-  .agent-icon.claude { color: #e8916c; }
-  .agent-icon.agy { color: #a88bfa; }
-  .agent-icon.codex { color: #52d18a; }
-  .auth-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-  .auth-name-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .auth-name { font-size: 13px; font-weight: 500; color: var(--on-surface); }
-  .status-dot { width: 8px; height: 8px; border-radius: 999px; flex-shrink: 0; display: inline-block; }
-  .status-dot.done { background: var(--done); }
-  .status-dot.waiting { background: var(--waiting); }
-  .status-dot.error { background: var(--error); }
-  .status-text { font-size: 11.5px; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
-  .status-text.done { color: var(--done); }
-  .status-text.waiting { color: var(--waiting); }
-  .status-text.error { color: var(--error); }
-  .auth-actions { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
-  .auth-detail-line {
-    padding-top: 5px; border-top: 1px solid rgba(82, 100, 110, 0.28);
-    font-family: var(--font-mono); font-size: 11px; color: var(--on-surface-variant);
-    display: flex; align-items: center; gap: 6px;
-  }
-  .auth-subrow {
-    display: flex; align-items: center; gap: 8px; padding-top: 5px;
-    border-top: 1px solid rgba(82, 100, 110, 0.28);
-    flex-wrap: wrap; font-size: 11.5px; color: var(--on-surface-variant);
-  }
-  .seg-ctrl {
-    display: inline-flex; border: 1px solid var(--outline); border-radius: 14px;
-    overflow: hidden; height: 23px; flex-shrink: 0;
-  }
-  .seg-btn { padding: 0 10px; font-size: 11px; font-weight: 500; color: var(--on-surface); display: inline-flex; align-items: center; }
-  .seg-btn.active { background: var(--secondary-container); color: var(--on-secondary-container); }
+  .select:hover { background: var(--surface-high); }
+  .select.is-open { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); }
+  .select.is-warn { border-color: var(--waiting); } .select.is-err { border-color: var(--error); }
+  .select-val { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .caret { font-size: 9px; color: var(--on-surface-variant); }
 
-  .inline-callout {
-    border-radius: 10px; padding: 6px 9px; font-size: 11.5px; line-height: 16px;
-    display: flex; align-items: flex-start; gap: 7px;
-  }
-  .inline-callout.warn { background: var(--warning-container); color: var(--waiting); border: 1px solid rgba(255, 185, 95, 0.35); }
-  .inline-callout.err { background: var(--error-container); color: var(--error); border: 1px solid rgba(255, 180, 171, 0.35); }
-  .inline-callout.calm { background: var(--primary-container); color: var(--on-secondary-container); border: 1px solid rgba(56, 189, 248, 0.28); }
-  .callout-icon { flex-shrink: 0; font-weight: 700; line-height: 16px; }
+  .menu { background: var(--surface-high); border-radius: 12px; display: flex; flex-direction: column; overflow: hidden; margin: 2px 0 4px; }
+  .menu-head { padding: 8px 8px 4px; }
+  .menu-search { width: 100%; height: 30px; padding: 0 10px; border-radius: 8px; background: var(--dialog); border: 1px solid var(--outline); font-size: 12px; outline: none; }
+  .menu-list { max-height: 152px; overflow-y: auto; padding: 4px; display: flex; flex-direction: column; gap: 2px; scrollbar-width: thin; scrollbar-color: var(--outline) transparent; }
+  .menu-item { padding: 6px 8px; border-radius: 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; flex-shrink: 0; }
+  .menu-item:hover { background: var(--surface-hover); }
+  .menu-item.sel { background: var(--secondary-container); color: var(--on-secondary-container); font-weight: 500; }
+  .menu-foot { padding: 4px 8px 8px; display: flex; align-items: center; justify-content: space-between; }
 
-  .cache-bar {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 6px 10px; border-radius: 10px;
-    background: var(--warning-container); border: 1px solid rgba(255, 185, 95, 0.38);
-    color: var(--waiting); font-size: 11.5px; line-height: 16px;
-  }
-  .cache-bar .pill-btn.outline { border-color: rgba(255, 185, 95, 0.55); color: var(--waiting); }
+  .dlg-footer { display: flex; align-items: center; gap: 8px; flex-shrink: 0; min-height: 30px; }
+  .dlg-note { font-size: 12px; line-height: 15px; color: var(--primary); flex: 1; min-width: 0; }
+  .dlg-note.calm { color: var(--on-surface-variant); } .dlg-note.warn { color: var(--waiting); } .dlg-note.err { color: var(--error); }
 
-  /* Roles */
-  .role-list {
-    background: var(--surface-high); border: 1px solid var(--outline-subtle);
-    border-radius: 13px; display: flex; flex-direction: column;
-  }
-  .role-card { padding: 5px 10px 6px; display: flex; flex-direction: column; gap: 3px; position: relative; }
-  .role-card + .role-card { border-top: 1px solid var(--outline-subtle); }
-  .role-card.is-warn { box-shadow: inset 3px 0 0 var(--waiting); }
-  .role-card.is-err { box-shadow: inset 3px 0 0 var(--error); }
-  .role-card .inline-callout { margin: 2px 0 3px; }
-  .role-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 14px; }
-  .role-calm { font-size: 11px; line-height: 14px; color: var(--on-secondary-container); }
-  .role-badges { display: flex; gap: 4px; flex-shrink: 0; }
-  .role-title { font-size: 13px; font-weight: 500; color: var(--on-surface); }
-  .role-sub { font-size: 11px; line-height: 14px; color: var(--on-surface-variant); }
-  .tag-chip { font-size: 10.5px; line-height: 14px; font-weight: 500; padding: 2px 7px; border-radius: 999px; white-space: nowrap; }
-  .tag-chip.warn { background: var(--warning-container); color: var(--waiting); border: 1px solid rgba(255, 185, 95, 0.4); }
-  .tag-chip.err { background: var(--error-container); color: var(--error); border: 1px solid rgba(255, 180, 171, 0.4); }
-
-  .role-grid { display: grid; grid-template-columns: 58px 108px minmax(0, 1fr) 100px; gap: 7px; align-items: center; }
-  .role-cols { padding: 5px 10px 0; }
-  .field-wrap { display: flex; flex-direction: column; gap: 3px; min-width: 0; position: relative; }
-  .field-label { font-size: 10.5px; color: var(--on-surface-variant); padding-left: 2px; }
-  .select-btn {
-    height: 29px; width: 100%; padding: 0 9px; border-radius: 10px;
-    background: var(--dialog); border: 1px solid var(--outline);
-    color: var(--on-surface); font-size: 12px;
-    display: flex; align-items: center; justify-content: space-between; gap: 5px; min-width: 0;
-  }
-  .select-btn:hover { background: var(--surface-hover); border-color: #6b8491; }
-  .select-btn.is-open, .select-btn:focus-visible {
-    border-color: var(--primary); box-shadow: 0 0 0 2px var(--focus-ring); outline: none;
-  }
-  .select-btn.is-warn { border-color: var(--waiting); }
-  .select-btn.is-err { border-color: var(--error); }
-  .select-val { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; text-align: left; }
-  .select-caret { font-size: 10px; color: var(--on-surface-variant); flex-shrink: 0; }
-
-  /* Scrollable dropdown */
-  .dropdown-inline {
-    position: relative; margin-top: 2px; background: var(--surface);
-    border: 1px solid var(--primary); border-radius: 12px;
-    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.56);
-    display: flex; flex-direction: column; overflow: hidden;
-  }
-  .dd-head { padding: 7px 9px; border-bottom: 1px solid var(--outline-subtle); background: var(--dialog); display: flex; flex-direction: column; gap: 5px; }
-  .dd-head-meta { display: flex; align-items: center; justify-content: space-between; font-size: 10.5px; color: var(--on-surface-variant); }
-  .dd-search {
-    width: 100%; height: 28px; padding: 0 9px; border-radius: 8px;
-    background: var(--surface-lowest); border: 1px solid var(--outline); color: var(--on-surface); font-size: 12px; outline: none;
-  }
-  .dd-list {
-    max-height: 152px; overflow-y: auto; padding: 4px; display: flex; flex-direction: column; gap: 2px;
-    scrollbar-width: thin; scrollbar-color: rgba(139, 157, 167, 0.55) transparent;
-  }
-  .dd-list::-webkit-scrollbar { width: 6px; }
-  .dd-list::-webkit-scrollbar-thumb { background: rgba(139, 157, 167, 0.55); border-radius: 3px; }
-  .dd-item {
-    width: 100%; padding: 6px 8px; border-radius: 8px;
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    font-size: 12px; color: var(--on-surface);
-  }
-  .dd-item:hover { background: var(--surface-high); }
-  .dd-item.selected { background: var(--secondary-container); color: var(--on-secondary-container); font-weight: 500; }
-  .dd-item-sub { font-family: var(--font-mono); font-size: 10.5px; color: var(--on-surface-variant); white-space: nowrap; }
-  .dd-foot {
-    padding: 5px 9px; border-top: 1px solid var(--outline-subtle); background: var(--dialog);
-    font-size: 10.5px; color: var(--on-surface-variant);
-    display: flex; justify-content: space-between; align-items: center;
-  }
-
-  /* Compact sign-out confirmation card inside dialog */
-  .confirm-scrim {
-    position: absolute; inset: 0; background: rgba(7, 13, 17, 0.72);
-    display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 40;
-  }
-  .confirm-box {
-    width: 100%; max-width: 390px; background: var(--dialog);
-    border: 1px solid var(--outline); border-radius: 18px; padding: 18px;
-    display: flex; flex-direction: column; gap: 10px;
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
-  }
-  .confirm-title { font-size: 16px; font-weight: 500; margin: 0; }
-  .confirm-text { font-size: 12.5px; line-height: 18px; color: var(--on-surface); margin: 0; }
-  .confirm-sub { font-size: 11.5px; line-height: 16px; color: var(--on-surface-variant); margin: 0; }
-  .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
-
-  /* Compact pinned footer — single row for instant-save (no Save button) */
-  .dlg-footer {
-    display: flex; align-items: center; gap: 8px;
-    padding-top: 7px; border-top: 1px solid var(--outline-subtle); flex-shrink: 0;
-  }
-  .dlg-note {
-    font-size: 11.5px; line-height: 15px; color: var(--on-surface-variant);
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0;
-  }
-  .dlg-note.ok { color: var(--primary); }
-  .dlg-note.warn { color: var(--waiting); }
-  .dlg-note.err { color: var(--error); }
-
-  .other-flags-note {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 7px 10px; border-radius: 10px;
-    background: var(--surface); border: 1px dashed var(--outline-subtle);
-    font-size: 11.5px; color: var(--on-surface-variant);
-  }
-
-  /* Keyboard order badges */
+  /* Notes for the reader: Tab order */
+  .kbd-host { position: relative; outline: 1px dashed rgba(56, 189, 248, .6); outline-offset: 1px; }
   .kbd-badge {
-    display: none; position: absolute; top: -8px; right: -6px;
-    min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
-    background: var(--primary); color: var(--on-primary);
-    font-family: var(--font-mono); font-size: 10px; font-weight: 700;
-    align-items: center; justify-content: center; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
-    z-index: 25; pointer-events: none;
+    position: absolute; top: -7px; right: -5px; min-width: 17px; height: 17px; padding: 0 4px; border-radius: 9px;
+    background: var(--primary); color: var(--on-primary); font: 700 10px/17px var(--font-mono); text-align: center; z-index: 5; pointer-events: none;
   }
-  .show-kbd .kbd-badge { display: inline-flex; }
-  .show-kbd .kbd-host { position: relative; outline: 1px dashed rgba(56, 189, 248, 0.55); outline-offset: 1px; }
-  .show-kbd .seg-ctrl { overflow: visible; }
-  .show-kbd .kbd-legend { display: flex; }
-  .kbd-legend {
-    display: none; flex-wrap: wrap; gap: 6px; padding: 6px 9px; border-radius: 10px;
-    background: var(--primary-container); border: 1px solid rgba(56, 189, 248, 0.45);
-    color: var(--on-secondary-container); font-size: 11px; flex-shrink: 0;
-  }
-  .kbd-chip {
-    font-family: var(--font-mono); font-size: 10.5px; padding: 1px 5px; border-radius: 5px;
-    background: var(--dialog); color: var(--primary-bright); border: 1px solid rgba(56, 189, 248, 0.35);
-  }
+  .show-kbd .seg { overflow: visible; }
+  .show-kbd .seg button.on { border-radius: 14px; }
 
-  /* English Mapping Table */
-  .en-table-card {
-    width: 1060px; max-width: 100%; background: var(--surface);
-    border: 1px solid var(--outline-subtle); border-radius: 12px; padding: 14px 16px; display: none;
-  }
-  .en-table-card.open { display: block; }
-  .en-table-card h2 { margin: 0 0 10px; font-size: 14px; font-weight: 500; }
-  .en-table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  .en-table th, .en-table td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--outline-subtle); vertical-align: top; }
-  .en-table th { color: var(--on-surface-variant); font-weight: 500; background: var(--dialog); }
-  .en-table code { font-family: var(--font-mono); font-size: 11.5px; color: var(--primary-bright); }
-  .stage-hint { font-size: 11.5px; color: var(--on-surface-variant); text-align: center; }
+  .zh-table-card { width: 1060px; max-width: 100%; background: var(--surface); border: 1px solid var(--outline-subtle); border-radius: 12px; padding: 14px 16px; display: none; }
+  .zh-table-card.open { display: block; }
+  .zh-table-card h2 { margin: 0 0 10px; font-size: 14px; font-weight: 500; }
+  .zh-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .zh-table th, .zh-table td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--outline-subtle); vertical-align: top; }
+  .zh-table th { color: var(--on-surface-variant); font-weight: 500; background: var(--dialog); }
+  .stage-hint { font-size: 11.5px; line-height: 17px; color: var(--on-surface-variant); max-width: 1060px; margin: 0; }
 </style>
 </head>
 <body>
@@ -467,161 +240,52 @@
 <div class="review-bar" role="region" aria-label="設計稿狀態切換列">
   <div class="review-top">
     <div class="review-title">
-      <h1>#518 Profile 設定 — 登入與四個職位（第 2 版）</h1>
+      <h1>#518 Profile settings — 四個職位（第 3 版）</h1>
       <span class="rev-pill">Rusterm 0.10.0 設計稿</span>
-      <span class="rev-pill">528 px 寬 · 420 / 570 / 720 高</span>
-      <span class="rev-pill amber">第 2 版 · 尚未放上 Folio · 待核准</span>
+      <span class="rev-pill amber">第 3 版 · 尚未放上 Folio · 待核准</span>
     </div>
     <div class="review-controls">
-      <div class="ctrl-group" role="group" aria-label="對話框高度">
-        <span class="ctrl-label">高度</span>
-        <button class="rev-btn" data-height="420">420</button>
-        <button class="rev-btn active" data-height="570">570</button>
-        <button class="rev-btn" data-height="720">720</button>
-      </div>
+      <div class="ctrl-group" role="group" aria-label="階段"><span class="ctrl-label">階段</span>
+        <button class="rev-btn" data-phase="first">第一步（第一個 PR）</button><button class="rev-btn" data-phase="full">全部完成</button></div>
+      <div class="ctrl-group" role="group" aria-label="對話框高度"><span class="ctrl-label">高度</span>
+        <button class="rev-btn" data-height="420">420</button><button class="rev-btn" data-height="570">570</button><button class="rev-btn" data-height="720">720</button></div>
       <div class="ctrl-group" role="group" aria-label="Profile 類型">
-        <button class="rev-btn active" data-profile="custom">自訂 Profile</button>
-        <button class="rev-btn" data-profile="default">Default</button>
-      </div>
-      <button class="rev-btn" id="toggle-kbd">顯示鍵盤順序</button>
-      <button class="rev-btn" id="toggle-en">英文對照表</button>
+        <button class="rev-btn" data-profile="custom">自訂 Profile</button><button class="rev-btn" data-profile="default">Default</button></div>
+      <button class="rev-btn" id="toggle-kbd">鍵盤順序</button>
+      <button class="rev-btn" id="toggle-zh">中文對照</button>
     </div>
   </div>
-  <div class="state-tabs" role="tablist" aria-label="切換畫面狀態">
-    <button class="rev-btn active" data-state="default">正常已登入（收合摘要）</button>
-    <button class="rev-btn" data-state="auth-expanded">展開登入詳情與路徑</button>
-    <button class="rev-btn" data-state="signout-confirm">登出確認（自訂 Profile）</button>
-    <button class="rev-btn" data-state="signed-out">未登入</button>
-    <button class="rev-btn" data-state="missing-cli">找不到程式</button>
-    <button class="rev-btn" data-state="cannot-separate">分不開帳號</button>
-    <button class="rev-btn" data-state="stale-offline">清單過期 / 離線</button>
-    <button class="rev-btn" data-state="custom-unverified">清單外模型</button>
-    <button class="rev-btn" data-state="unsupported-combo">不支援的已存組合</button>
-    <button class="rev-btn" data-state="role-signed-out">職位選到未登入代理</button>
-    <button class="rev-btn" data-state="dropdown-open">展開長清單選單</button>
-    <button class="rev-btn" data-state="kbd-order">鍵盤導覽順序</button>
-    <button class="rev-btn" data-state="trust-on-empty">自動信任：開啟無專案</button>
-    <button class="rev-btn" data-state="trust-on-projects">自動信任：數個專案</button>
-    <button class="rev-btn" data-state="trust-refused">自動信任：曾被拒絕</button>
-    <button class="rev-btn" data-state="trust-revoke-confirm">自動信任：收回確認</button>
-  </div>
+  <div class="state-tabs"><span class="ctrl-label">整體</span><button class="rev-btn" data-state="first-step">第一步</button><button class="rev-btn" data-state="default">全部完成</button><button class="rev-btn" data-state="kbd-order">鍵盤順序</button></div>
+  <div class="state-tabs"><span class="ctrl-label">職位（兩個階段都有）</span><button class="rev-btn" data-state="dropdown-open">展開模型選單</button><button class="rev-btn" data-state="custom-unverified">清單外模型</button><button class="rev-btn" data-state="unsupported-combo">不支援的已存組合</button><button class="rev-btn" data-state="stale-offline">清單過期／離線</button><button class="rev-btn" data-state="missing-cli">找不到程式</button></div>
+  <div class="state-tabs"><span class="ctrl-label">登入（之後，#427、#536）</span><button class="rev-btn" data-state="auth-expanded">展開登入詳情</button><button class="rev-btn" data-state="signed-out">三個都未登入</button><button class="rev-btn" data-state="role-signed-out">職位選到未登入代理</button><button class="rev-btn" data-state="cannot-separate">分不開帳號</button><button class="rev-btn" data-state="signout-confirm">登出確認</button></div>
+  <div class="state-tabs"><span class="ctrl-label">自動信任（之後，#493）</span><button class="rev-btn" data-state="trust-on-empty">開啟，沒有專案</button><button class="rev-btn" data-state="trust-on-projects">開啟，數個專案</button><button class="rev-btn" data-state="trust-refused">曾被拒絕</button><button class="rev-btn" data-state="trust-revoke-confirm">收回確認</button></div>
   <div class="state-summary" id="state-summary"></div>
 </div>
 
-<div class="stage-window" id="stage-window">
+<div class="stage-window">
   <div class="bg-app" aria-hidden="true">
-    <div class="bg-sidebar">
-      <div class="bg-lights"><div class="bg-light"></div><div class="bg-light"></div><div class="bg-light"></div></div>
-      <div class="bg-bar"></div>
-      <div class="bg-row sel"></div>
-      <div class="bg-row"></div>
-      <div class="bg-row"></div>
-    </div>
-    <div class="bg-main">
-      <div class="bg-tabs"></div>
-      <div class="bg-term"></div>
-    </div>
+    <div class="bg-sidebar"><div class="bg-lights"><div class="bg-light"></div><div class="bg-light"></div><div class="bg-light"></div></div><div class="bg-bar"></div><div class="bg-row sel"></div><div class="bg-row"></div><div class="bg-row"></div></div>
+    <div class="bg-main"><div class="bg-tabs"></div><div class="bg-term"></div></div>
   </div>
-
-  <div class="modal-backdrop">
-    <div class="profile-dialog h-570" id="profile-dialog" role="dialog" aria-labelledby="dlg-title">
-      <div class="dlg-header">
-        <div class="dlg-title-row">
-          <h2 class="dlg-title" id="dlg-title">Profile 設定</h2>
-          <span class="dlg-profile-name" id="dlg-profile-badge">Work</span>
-          <span class="dlg-spacer"></span>
-          <span>
-            <button class="pill-btn compact" id="btn-add-profile">新增 Profile…</button>
-          </span>
-          <span>
-            <button class="pill-btn compact" id="btn-compact">緊湊</button>
-          </span>
-        </div>
-        <div class="dlg-sub-actions" id="dlg-sub-actions">
-          <button class="pill-btn compact" id="btn-rename">改名</button>
-          <button class="pill-btn compact" id="btn-copy-ws">複製工作區…</button>
-          <button class="pill-btn compact danger-text" id="btn-remove">移除 Profile</button>
-        </div>
-        <div class="kbd-legend" aria-label="鍵盤快捷鍵說明">
-          <span><span class="kbd-chip">Tab</span> / <span class="kbd-chip">⇧Tab</span> 依序移動</span>
-          <span><span class="kbd-chip">↑↓</span> 清單內移動</span>
-          <span><span class="kbd-chip">Enter</span> 展開或確認</span>
-          <span><span class="kbd-chip">Esc</span> 收合選單 / 關閉視窗</span>
-        </div>
-      </div>
-
-      <div class="profile-divider"></div>
-
-      <div class="dlg-scroll" id="dlg-scroll">
-        <section class="section" aria-labelledby="sec-auth-title">
-          <div class="section-head" id="auth-head">
-            <span class="section-kicker" id="sec-auth-title">登入</span>
-            <span class="section-desc" id="sec-auth-hint"></span>
-          </div>
-          <div id="auth-area"></div>
-        </section>
-
-        <section class="section" aria-labelledby="sec-trust-title">
-          <div id="trust-area"></div>
-        </section>
-
-        <section class="section" aria-labelledby="sec-roles-title">
-          <div class="section-head roles-head">
-            <span class="section-kicker" id="sec-roles-title">職位</span>
-            <span class="section-desc">這只是預設，任何代理都能擔任任何職位。</span>
-            <button class="pill-btn compact outline" id="btn-refresh-catalog">重新整理清單</button>
-          </div>
-          <div id="catalog-banner"></div>
-          <div class="role-list" id="role-list"></div>
-        </section>
-
-        <div class="other-flags-note">
-          <span>Auto-Ask 提醒</span>
-          <span style="font-size:11px;">繼承全域設定</span>
-        </div>
-      </div>
-
-      <div class="dlg-footer">
-        <div class="dlg-note" id="dlg-note">變更即時儲存，只影響新分頁</div>
-        <span>
-          <button class="pill-btn outline" id="btn-close">關閉</button>
-        </span>
-      </div>
-
-      <div id="confirm-host"></div>
-    </div>
-  </div>
+  <div class="modal-backdrop"><div class="profile-dialog" id="profile-dialog" role="dialog" aria-labelledby="dlg-title" lang="en"></div></div>
 </div>
 
-<p class="stage-hint">設計註記（不在產品畫面內）：對話框寬 528 px，支援 420 / 570 / 720 px 高度；下拉長清單限高 152 px 捲動，資料來源為 docs/agent-catalog.md 真實查詢結果（agy 共 8 個合併後模型、Codex 共 9 個可見模型、Claude 內建 4 個別名）。</p>
+<p class="stage-hint">設計註記（不在產品畫面內）：對話框寬 528 px。現在 app 的高度上限是 530 px；570 px 是規劃者的建議，擁有者尚未決定。模型資料來自真實清單：agy 8 個、Codex 9 個、Claude 4 個別名（docs/agent-catalog.md）。鍵盤：Tab／Shift+Tab 依編號移動，分段按鈕整組算一站、組內用方向鍵，Enter 確認，Esc 收合選單或關閉。</p>
 
-<section class="en-table-card" id="en-table-card" aria-label="繁體中文與英文介面文字對照表">
-  <h2>介面文字英文對照表（App 介面以英文為主）</h2>
-  <table class="en-table">
-    <thead>
-      <tr><th style="width:30%;">台灣繁體中文（設計稿）</th><th style="width:34%;">English (App UI)</th><th>用途說明</th></tr>
-    </thead>
-    <tbody>
-      <tr><td>Profile 設定</td><td><code>Profile settings</code></td><td>對話框標題</td></tr>
-      <tr><td>登入 · 3 個都已登入 / 展開詳情 / 收合</td><td><code>Sign-in · All 3 signed in / Show details / Hide</code></td><td>全部正常時的精簡摘要列（讓 420 高看得到職位）</td></tr>
-      <tr><td>詳情</td><td><code>Details</code></td><td>展開該代理的登入資料夾路徑</td></tr>
-      <tr><td>已登入 / 未登入 / 找不到程式 / 這個代理分不開帳號</td><td><code>Signed in / Not signed in / Program not found / Cannot separate accounts for this agent</code></td><td>登入狀態</td></tr>
-      <tr><td>確定要登出「Work」的 agy 嗎？</td><td><code>Sign out of agy for "Work"?</code></td><td>自訂 Profile 登出二次確認</td></tr>
-      <tr><td>主控 · 統籌與問題回覆</td><td><code>Console · Coordinates and answers questions</code></td><td>預設 Claude Code、Opus、low</td></tr>
-      <tr><td>規劃者 · 看需求能否開工、寫 issue 和畫面設計</td><td><code>Planner · Checks if an issue is ready, writes issues and screen designs</code></td><td>預設 Claude Code、Opus、high</td></tr>
-      <tr><td>執行者 · 實作、測試，交出 PR／MR</td><td><code>Worker · Builds, tests and delivers a PR/MR</code></td><td>不再撰寫 issue</td></tr>
-      <tr><td>審查者 · 檢查別人的變更</td><td><code>Reviewer · Checks others' changes</code></td><td>副標（不提前宣稱唯讀）</td></tr>
-      <tr><td>目前仍可寫檔</td><td><code>Can still write files for now</code></td><td>審查者權限現況小字</td></tr>
-      <tr><td>變更即時儲存，只影響新分頁</td><td><code>Saved automatically · new tabs only</code></td><td>底列常駐說明（無「儲存變更」按鈕）</td></tr>
-      <tr><td>關閉</td><td><code>Close</code></td><td>底列唯一按鈕</td></tr>
-      <tr><td>自動信任</td><td><code>Auto-trust folders</code></td><td>位於「登入」與「職位」之間，預設關閉</td></tr>
-      <tr><td>只管「信任資料夾」，不會自動同意指令、檔案或登入。</td><td><code>Folder trust only — never approves commands, files, or sign-in.</code></td><td>白話範圍說明</td></tr>
-      <tr><td>Claude Code 和 Codex 會在它們自己的設定各加一筆該專案；agy 不用改設定。</td><td><code>Adds this project to Claude Code and Codex settings; agy needs no setting change.</code></td><td>透明寫明設定異動</td></tr>
-      <tr><td>收回 / 確定要收回「rusterm」嗎？</td><td><code>Revoke / Revoke trust for "rusterm"?</code></td><td>收回信任並移除對應設定項目</td></tr>
-      <tr><td>此專案曾在 Codex 被拒絕，維持詢問</td><td><code>Refused in Codex — will keep asking</code></td><td>尊重單一代理的拒絕紀錄</td></tr>
-      <tr><td>persistent 會維持長時間忙碌，訊息會先排隊等這輪結束。</td><td><code>persistent can stay busy for hours; messages wait in the queue.</code></td><td>Codex <code>persistent</code> 平靜說明</td></tr>
-    </tbody>
-  </table>
+<section class="zh-table-card" id="zh-table-card">
+  <h2>畫面英文的中文說明（只給閱讀設計稿的人）</h2>
+  <table class="zh-table"><thead><tr><th style="width:46%">畫面文字</th><th>意思與來源</th></tr></thead><tbody>
+    <tr><td>Console · Hands out work and answers questions</td><td>主控：分派工作、回覆問題</td></tr>
+    <tr><td>Planner · Checks if an issue is ready, writes issues and screen designs</td><td>規劃者：看需求能否開工、寫 issue 和畫面設計</td></tr>
+    <tr><td>Worker · Builds, tests and delivers a PR or MR</td><td>執行者：實作、測試，交出 PR／MR</td></tr>
+    <tr><td>Reviewer · Checks the changes of others · can still write files</td><td>審查者：檢查別人的變更，目前仍可寫檔（到 #515 為止）</td></tr>
+    <tr><td>Defaults for new tabs. Any agent can take any role.</td><td>這只是新分頁的預設，任何代理都能擔任任何職位</td></tr>
+    <tr><td>persistent: messages wait in the queue</td><td>這個強度會忙很久，訊息先排隊（#510）</td></tr>
+    <tr><td>Auto-Ask Nudge · Inherits App Settings (On) · Inherit / On / Off</td><td>現在 app 的文字與選項，沒有改</td></tr>
+    <tr><td>Auto-trust folders</td><td>自動信任資料夾（#493，之後才做）</td></tr>
+    <tr><td>Sign in / Check login / Sign out / Add or replace… / Remove key / New tab with… / Applies to new tabs only.</td><td>現在 app 的文字，沒有改</td></tr>
+    <tr><td>Cannot keep accounts apart</td><td>這個代理分不開帳號，所以不啟動，也不改用別的帳號</td></tr>
+  </tbody></table>
 </section>
 
 <script>
@@ -646,7 +310,7 @@
       mark: "◈",
       cls: "agy",
       pathCustom: "~/.rusterm/profiles/<id>/agy-home",
-      pathDefault: "~/.gemini（系統預設 HOME）",
+      pathDefault: "~/.gemini",
       models: [
         { id: "gemini-helium", label: "Gemini Helium", efforts: ["low", "medium", "high", "xhigh"] },
         { id: "gemini-4-neon", label: "Gemini Neon", efforts: ["low", "medium", "high", "xhigh"] },
@@ -663,7 +327,7 @@
       mark: "⬢",
       cls: "codex",
       pathCustom: "~/.rusterm/profiles/<id>/codex",
-      pathDefault: "~/.codex（系統預設 CODEX_HOME）",
+      pathDefault: "~/.codex",
       models: [
         { id: "gpt-6.3-astra", label: "GPT-6.3-Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] },
         { id: "gpt-6.2-astra", label: "GPT-6.2-Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] },
@@ -679,656 +343,245 @@
   };
 
   const ROLE_META = [
-    { key: "console", title: "主控", sub: "統籌與問題回覆" },
-    { key: "planner", title: "規劃者", sub: "看需求能否開工、寫 issue 和畫面設計" },
-    { key: "worker", title: "執行者", sub: "實作、測試，交出 PR／MR" },
-    { key: "reviewer", title: "審查者", sub: "檢查別人的變更", note: "目前仍可寫檔" }
+    { key: "console", title: "Console", sub: "Hands out work and answers questions" },
+    { key: "planner", title: "Planner", sub: "Checks if an issue is ready, writes issues and screen designs" },
+    { key: "worker", title: "Worker", sub: "Builds, tests and delivers a PR or MR" },
+    { key: "reviewer", title: "Reviewer", sub: "Checks the changes of others · can still write files" }
   ];
+  const KEYS = ["claude", "agy", "codex"];
 
+  // Notes for the reader, in Chinese. Not part of the product screen.
   const STATE_INFO = {
-    "default": { title: "正常已登入（精簡摘要）", desc: "三個代理都正常時，登入區預設收成一行「3 個都已登入」，四個職位在 570 與 720 px 都完整看得到，420 px 看得到前兩個，其餘捲動。點「展開詳情」可查看個別帳號操作。" },
-    "auth-expanded": { title: "展開登入詳情與路徑", desc: "點開「展開詳情」與單列「詳情」後，才顯示各代理的資料夾路徑與登入／檢查／登出按鈕；主畫面維持乾淨。" },
-    "signout-confirm": { title: "登出確認（自訂 Profile）", desc: "自訂 Profile 點「登出」前須二次確認，並明確寫出只影響哪一個 Profile，不會更動其他 Profile 與系統預設帳號。Default Profile 不放 agy／Codex 的登出按鈕。" },
-    "signed-out": { title: "未登入", desc: "有問題的代理會自動展開並顯示「登入」按鈕；其他已登入代理維持收合或正常顯示。" },
-    "missing-cli": { title: "找不到程式", desc: "只有找不到程式的那列（Codex）自動展開並停用登入／檢查按鈕，其他正常代理不佔空間。" },
-    "cannot-separate": { title: "分不開帳號", desc: "無法隔離此代理帳號時自動展開警告，絕不改用其他 Profile 的帳號混用啟動。" },
-    "stale-offline": { title: "清單過期或離線", desc: "模型清單過期或離線時顯示快取日期與「重試」，僅提醒不阻擋使用。" },
-    "custom-unverified": { title: "清單外模型", desc: "允許保留手動輸入或不在清單內的模型名稱，並清楚標記「未驗證」。" },
-    "unsupported-combo": { title: "不支援的已存組合", desc: "保留原值（GPT-6.2-Sol + persistent），不靜默替換，並列出目前模型支援的強度。" },
-    "role-signed-out": { title: "職位選到未登入代理", desc: "職位卡片直接提示尚未登入並附「去登入」按鈕。" },
-    "dropdown-open": { title: "展開長清單選單", desc: "示範真實 `agy models` 合併強度後的 8 個模型清單，支援搜尋、自訂輸入與捲動。" },
-    "kbd-order": { title: "鍵盤導覽順序", desc: "編號由畫面上實際可按的控制項依序產生，包含自動信任與四個職位（登入區收合時路徑更短）。" },
-    "trust-on-empty": { title: "自動信任：開啟（沒有專案）", desc: "開啟後若尚未在任一代理信任過專案，顯示空狀態說明；只管信任資料夾，不自動同意指令、檔案或登入。" },
-    "trust-on-projects": { title: "自動信任：開啟（數個專案）", desc: "列出涵蓋的專案、信任來自哪個代理與「收回」按鈕，並清楚說明 Claude Code 與 Codex 會在各自設定各加一筆該專案、agy 不用改設定。" },
-    "trust-refused": { title: "自動信任：曾被拒絕", desc: "某個專案若在任一代理被拒絕過，會維持詢問、不會自動信任。" },
-    "trust-revoke-confirm": { title: "自動信任：收回前確認", desc: "收回前明確告知將從 Claude Code 與 Codex 設定移除該專案，三個代理下次都會重新詢問。" }
+    "first-step": ["第一步（第一個 PR）", "只加「ROLES」。上面的 Claude Code 登入與 Auto-Ask Nudge 和現在的 app 一樣，還沒有 agy／Codex 登入，也沒有自動信任。這一步只知道 Claude Code 有沒有登入，所以其他代理的職位不會提醒「未登入」。"],
+    "default": ["全部完成", "#427、#536、#493 都做完之後的樣子。三個代理都已登入時收成一行；自動信任與 Auto-Ask Nudge 各一行，都在 FEATURE FLAGS 底下。"],
+    "kbd-order": ["鍵盤順序", "編號由畫面上可按的控制項依序產生。分段按鈕整組算一站。和現在一樣，打開時焦點在 Close。"],
+    "dropdown-open": ["展開模型選單", "可搜尋，也可輸入清單外的名稱。「Refresh list」放在選單底部。"],
+    "custom-unverified": ["清單外模型", "保留手動輸入的名稱，標明尚未驗證。"],
+    "unsupported-combo": ["不支援的已存組合", "保留原值，不自動替換，並列出可用的強度。"],
+    "stale-offline": ["清單過期或離線", "顯示清單日期與 Retry，只提醒，不阻擋。"],
+    "missing-cli": ["找不到程式", "使用該程式的職位會標示。全部完成後，登入區也會標示。"],
+    "auth-expanded": ["展開登入詳情", "每個代理一列，按鈕與現在的 Claude Code 相同，下方是資料夾。API key 與「New tab with…」也在這裡。"],
+    "signed-out": ["三個都未登入", "有問題的代理會自動展開。四個職位都會提醒，並可直接登入。"],
+    "role-signed-out": ["職位選到未登入代理", "Codex 未登入：登入區只展開 Codex，Reviewer 那列也有「Sign in」。"],
+    "cannot-separate": ["分不開帳號", "不啟動，也不改用其他 Profile 的帳號。"],
+    "signout-confirm": ["登出確認", "沿用現在的確認頁。Default 沒有 agy／Codex 的 Sign out。"],
+    "trust-on-empty": ["自動信任：開啟，沒有專案", "只管「是否信任資料夾」，不會同意指令、檔案或登入。"],
+    "trust-on-projects": ["自動信任：開啟，數個專案", "列出專案、信任來源與 Revoke。"],
+    "trust-refused": ["自動信任：曾被拒絕", "任一代理拒絕過的專案維持詢問。"],
+    "trust-revoke-confirm": ["自動信任：收回確認", "收回前說明會改哪些設定。"]
   };
+  const FULL_ONLY = ["default", "auth-expanded", "signed-out", "role-signed-out", "cannot-separate", "signout-confirm", "trust-on-empty", "trust-on-projects", "trust-refused", "trust-revoke-confirm"];
+  const CALM = { kind: "calm", text: "Defaults for new tabs. Any agent can take any role." };
+  const SAVED = { kind: "", text: "Applies to new tabs only." };
+  const LOWER = { signed_out: "not signed in", missing_cli: "program not found", cannot_separate: "cannot keep accounts apart" };
 
-  let state = {
-    view: "default",
-    height: 570,
-    profileKind: "custom",
-    authExpanded: false,
-    trustOn: false,
-    trustExpanded: false,
-    trustProjects: [],
-    confirmRevoke: null,
-    pathOpen: { claude: false, agy: false, codex: false },
-    confirmSignOut: null, // agentKey
-    showKbd: false,
-    showEn: false,
-    claudeMethod: "oauth",
-    auth: {},
-    roles: {},
-    catalogBanner: null,
-    openDropdown: null,
-    footerNote: { kind: "", text: "變更即時儲存，只影響新分頁" }
-  };
-
-  function cloneDefaults() {
-    return {
-      console: { agent: "claude", model: "opus", effort: "low" },
-      planner: { agent: "claude", model: "opus", effort: "high" },
-      worker: { agent: "agy", model: "gemini-helium", effort: "high" },
-      reviewer: { agent: "codex", model: "gpt-6.3-astra", effort: "persistent" }
-    };
-  }
+  const state = { view: "default", phase: "full", height: 570, profileKind: "custom", showKbd: false, showZh: false, compact: false };
 
   function applyPreset(view) {
-    state.view = view;
-    state.openDropdown = null;
-    state.catalogBanner = null;
-    state.confirmSignOut = null;
-    state.showKbd = (view === "kbd-order");
-    state.authExpanded = false;
-    state.trustOn = false;
-    state.trustExpanded = false;
-    state.trustProjects = [];
-    state.confirmRevoke = null;
-    state.pathOpen = { claude: false, agy: false, codex: false };
-    state.footerNote = { kind: "", text: "變更即時儲存，只影響新分頁" };
-
-    state.auth = {
-      claude: { status: "signed_in", detail: "OAuth · 已登入", apiKey: "verified" },
-      agy: { status: "signed_in", detail: "已登入" },
-      codex: { status: "signed_in", detail: "已登入" }
-    };
-    state.roles = cloneDefaults();
-
-    if (view === "auth-expanded") {
-      state.authExpanded = true;
-      state.pathOpen = { claude: true, agy: true, codex: true };
-    } else if (view === "signout-confirm") {
-      state.profileKind = "custom";
-      state.authExpanded = true;
-      state.confirmSignOut = "agy";
-    } else if (view === "signed-out") {
-      state.auth.claude = { status: "signed_out", detail: "OAuth · 未登入", apiKey: "none" };
-      state.auth.agy = { status: "signed_out", detail: "未登入" };
-      state.auth.codex = { status: "signed_out", detail: "未登入" };
-      state.footerNote = { kind: "warn", text: "3 個代理尚未登入；開新分頁前請先登入" };
-    } else if (view === "missing-cli") {
-      state.auth.codex = { status: "missing_cli", detail: "找不到程式（codex）" };
-      state.footerNote = { kind: "err", text: "找不到 codex，請確認已安裝並在 PATH 中" };
-    } else if (view === "cannot-separate") {
-      state.auth.agy = { status: "cannot_separate", detail: "這個代理分不開帳號" };
-      state.footerNote = { kind: "warn", text: "無法隔離 agy 帳號，已停用啟動" };
-    } else if (view === "stale-offline") {
-      state.catalogBanner = {
-        kind: "warn",
-        text: "離線或清單已過期（agy、Codex 快取日期：2026-12-28）。僅提醒，仍可正常選擇。"
-      };
-    } else if (view === "custom-unverified") {
-      state.roles.worker = { agent: "claude", model: "claude-sonnet-4-9-custom", effort: "high" };
-      state.footerNote = { kind: "warn", text: "執行者使用清單外的自訂模型（未驗證）" };
-    } else if (view === "unsupported-combo") {
-      state.roles.reviewer = { agent: "codex", model: "gpt-6.2-sol", effort: "persistent" };
-      state.footerNote = { kind: "err", text: "已保留原本儲存的組合，未自動替換" };
-    } else if (view === "role-signed-out") {
-      state.auth.codex = { status: "signed_out", detail: "未登入" };
-      state.footerNote = { kind: "warn", text: "審查者選到尚未登入的代理（Codex）" };
-    } else if (view === "dropdown-open") {
-      state.openDropdown = { roleKey: "worker", field: "model", filter: "" };
-    } else if (view === "trust-on-empty") {
-      state.trustOn = true;
-      state.trustExpanded = true;
-      state.trustProjects = [];
-    } else if (view === "trust-on-projects") {
-      state.trustOn = true;
-      state.trustExpanded = true;
-      state.trustProjects = [
-        { name: "rusterm", from: "Claude Code" },
-        { name: "docs-site", from: "agy" },
-        { name: "checkout-platform", from: "Codex" }
-      ];
-    } else if (view === "trust-refused") {
-      state.trustOn = true;
-      state.trustExpanded = true;
-      state.trustProjects = [
-        { name: "rusterm", from: "Claude Code" },
-        { name: "billing-core", from: "Codex", refused: true }
-      ];
-    } else if (view === "trust-revoke-confirm") {
-      state.trustOn = true;
-      state.trustExpanded = true;
-      state.trustProjects = [
-        { name: "rusterm", from: "Claude Code" },
-        { name: "docs-site", from: "agy" }
-      ];
-      state.confirmRevoke = "rusterm";
-    }
+    if (view === "first-step") state.phase = "first";
+    else if (FULL_ONLY.includes(view)) state.phase = "full";
+    Object.assign(state, {
+      view, menu: null, banner: false, confirm: null, showKbd: view === "kbd-order", expanded: view === "auth-expanded",
+      ask: "inherit", source: "oauth", trustOn: view.startsWith("trust-"), trustOpen: view.startsWith("trust-"), projects: [], note: CALM,
+      auth: { claude: "signed_in", agy: "signed_in", codex: "signed_in" }, key: true,
+      roles: {
+        console: { agent: "claude", model: "opus", effort: "low" },
+        planner: { agent: "claude", model: "opus", effort: "high" },
+        worker: { agent: "agy", model: "gemini-helium", effort: "high" },
+        reviewer: { agent: "codex", model: "gpt-6.3-astra", effort: "persistent" }
+      }
+    });
+    if (view === "signed-out") { state.auth = { claude: "signed_out", agy: "signed_out", codex: "signed_out" }; state.key = false; }
+    if (view === "role-signed-out") state.auth.codex = "signed_out";
+    if (view === "missing-cli") state.auth.codex = "missing_cli";
+    if (view === "cannot-separate") state.auth.agy = "cannot_separate";
+    if (view === "signout-confirm") { state.profileKind = "custom"; state.confirm = { kind: "signout", agent: "agy" }; }
+    if (view === "stale-offline") state.banner = true;
+    if (view === "custom-unverified") state.roles.worker = { agent: "claude", model: "claude-sonnet-4-9-custom", effort: "high" };
+    if (view === "unsupported-combo") state.roles.reviewer = { agent: "codex", model: "gpt-6.2-sol", effort: "persistent" };
+    if (view === "dropdown-open") state.menu = { role: "worker", field: "model", filter: "" };
+    if (view === "trust-on-projects") state.projects = [["rusterm", "Claude Code"], ["docs-site", "agy"], ["checkout-platform", "Codex"]];
+    if (view === "trust-refused") state.projects = [["rusterm", "Claude Code"], ["billing-core", "Codex", true]];
+    if (view === "trust-revoke-confirm") { state.projects = [["rusterm", "Claude Code"], ["docs-site", "agy"]]; state.confirm = { kind: "revoke", name: "rusterm" }; }
     render();
   }
 
-  function findModel(agentKey, modelId) {
-    return (CATALOG[agentKey]?.models || []).find(m => m.id === modelId) || null;
-  }
-  function esc(str) {
-    return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-  }
+  const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const isDefault = () => state.profileKind === "default";
+  const btn = (label, act, cls = "", off = false, data = "") => `<button class="btn ${cls}" data-act="${act}" ${data} ${off ? "disabled" : ""}>${label}</button>`;
+  const dot = kind => `<span class="dot ${kind}"></span>`;
+  const seg = (name, act, width, slim, options, chosen) => `<div class="seg ${slim ? "slim" : ""}" role="radiogroup" aria-label="${name}" style="width:${width}px">${options.map(([k, l]) => `<button role="radio" aria-checked="${k === chosen}" class="${k === chosen ? "on" : ""}" data-act="${act}" data-val="${k}">${l}</button>`).join("")}</div>`;
+  const ASK = [["inherit", "Inherit"], ["on", "On"], ["off", "Off"]];
+  const SOURCE = [["oauth", "OAuth"], ["key", "API Key"]];
+  const askSub = () => state.ask === "inherit" ? "Inherits App Settings (On)" : state.ask === "on" ? "On for this profile" : "Off for this profile";
 
-  function renderAuthCard(key, kbdNum) {
-    const cat = CATALOG[key];
-    const a = state.auth[key];
-    const isDefault = state.profileKind === "default";
-    const path = isDefault ? cat.pathDefault : cat.pathCustom;
-    const allowSignOut = !isDefault || key === "claude"; // Default hides agy/codex sign-out!
-    const pathShown = !!state.pathOpen[key];
-
-    let dotCls = "done", statusCls = "done", cardCls = "", extra = "", buttons = "";
-
-    if (a.status === "signed_in") {
-      dotCls = "done"; statusCls = "done";
-      buttons = `
-        <button class="pill-btn compact outline" data-act="toggle-path" data-agent="${key}">${pathShown ? "隱藏詳情" : "詳情"}</button>
-        <button class="pill-btn compact outline" data-act="check" data-agent="${key}">檢查</button>
-        ${allowSignOut ? `<button class="pill-btn compact outline" data-act="ask-logout" data-agent="${key}">登出</button>` : ""}
-      `;
-    } else if (a.status === "signed_out") {
-      dotCls = "waiting"; statusCls = "waiting"; cardCls = "is-warn";
-      buttons = `
-        <button class="pill-btn compact primary" data-act="login" data-agent="${key}">登入</button>
-        <button class="pill-btn compact outline" data-act="check" data-agent="${key}">檢查</button>
-      `;
-    } else if (a.status === "missing_cli") {
-      dotCls = "error"; statusCls = "error"; cardCls = "is-err";
-      buttons = `<button class="pill-btn compact" disabled>登入</button><button class="pill-btn compact" disabled>檢查</button>`;
-      extra = `<div class="inline-callout err"><span class="callout-icon">!</span><span>系統 PATH 找不到 <code>${esc(key)}</code>。請安裝後再回來檢查或登入。</span></div>`;
-    } else if (a.status === "cannot_separate") {
-      dotCls = "waiting"; statusCls = "waiting"; cardCls = "is-warn";
-      buttons = `<button class="pill-btn compact" disabled>登入</button><button class="pill-btn compact outline" data-act="check" data-agent="${key}">重新偵測</button>`;
-      extra = `<div class="inline-callout warn"><span class="callout-icon">!</span><span>無法為此代理分隔帳號，不會改用其他 Profile 的帳號啟動，以防混用。</span></div>`;
-    }
-
-    if (pathShown) {
-      extra += `<div class="auth-detail-line"><span>路徑</span><span style="color:var(--on-surface);">${esc(path)}</span></div>`;
-    }
-    if (key === "claude" && !isDefault) {
-      extra += `<div class="auth-subrow">
-        <span>新分頁預設</span>
-        <div class="seg-ctrl" role="radiogroup">
-          <button class="seg-btn ${state.claudeMethod === "oauth" ? "active" : ""}" data-act="method" data-val="oauth">OAuth</button>
-          <button class="seg-btn ${state.claudeMethod === "apikey" ? "active" : ""}" data-act="method" data-val="apikey">API Key</button>
-        </div>
-        <span class="dlg-spacer"></span>
-        <span style="font-size:11px;color:${a.apiKey === "verified" ? "var(--done)" : "var(--on-surface-variant)"};">
-          ${a.apiKey === "verified" ? "● API Key 已驗證" : "○ 未設定 API Key"}
-        </span>
-      </div>`;
-    }
-
-    return `
-      <div class="auth-card ${cardCls}" id="auth-card-${key}">
-        <div class="auth-row">
-          <div class="agent-icon ${cat.cls}">${cat.mark}</div>
-          <div class="auth-meta">
-            <div class="auth-name-line">
-              <span class="auth-name">${esc(cat.name)}</span>
-              <span class="status-text ${statusCls}"><span class="status-dot ${dotCls}"></span>${esc(a.detail)}</span>
-            </div>
-          </div>
-          <div class="auth-actions">${buttons}</div>
-        </div>
-        ${extra}
-      </div>
-    `;
+  function nameRows() {
+    let out = `<div class="row"><span class="prof-name">${isDefault() ? "Default" : "Work"}</span><span class="spacer"></span>${btn("Add profile…", "none")}${btn(state.compact ? "✓ Compact" : "Compact", "compact")}</div>`;
+    if (!isDefault()) out += `<div class="row">${btn("Rename", "none")}${btn("Copy workspaces…", "none")}${btn("Remove profile", "none", "danger")}</div>`;
+    return out;
   }
 
-  function renderAuth() {
-    const area = document.getElementById("auth-area");
-    const isDefault = state.profileKind === "default";
-    const keys = ["claude", "agy", "codex"];
-    const badKeys = keys.filter(k => state.auth[k].status !== "signed_in");
-    const okCount = keys.length - badKeys.length;
-
-    document.getElementById("sec-auth-hint").textContent = isDefault
-      ? "沿用系統原本的登入帳號"
-      : "與其他 Profile 帳號獨立分開";
-
-    let html = "";
-    const quiet = !state.authExpanded && badKeys.length === 0;
-    document.getElementById("auth-head").style.display = quiet ? "none" : "";
-    if (quiet) {
-      // All healthy -> compact single summary row (keeps Roles visible even at 420 px!)
-      html = `
-        <div class="auth-summary-bar">
-          <span class="trust-title">登入</span>
-          <span class="status-dot done"></span>
-          <span class="auth-summary-sub">3 個都已登入 · Claude Code · agy · Codex</span>
-          <span class="dlg-spacer"></span>
-          <button class="pill-btn compact outline" data-act="toggle-auth-exp">展開詳情</button>
-        </div>
-      `;
-    } else if (!state.authExpanded && badKeys.length > 0 && okCount > 0) {
-      // Collapse healthy agents into one quiet line, expand ONLY problematic ones!
-      const okNames = keys.filter(k => state.auth[k].status === "signed_in").map(k => CATALOG[k].name).join(" · ");
-      html = `
-        <div class="auth-list">
-          ${badKeys.map(k => renderAuthCard(k)).join("")}
-          <div class="auth-summary-bar">
-            <span class="status-dot done"></span>
-            <span class="auth-summary-sub">${okCount} 個已登入（${esc(okNames)}）</span>
-            <span class="dlg-spacer"></span>
-            <button class="pill-btn compact outline" data-act="toggle-auth-exp">展開全部</button>
-          </div>
-        </div>
-      `;
-    } else {
-      html = `
-        <div class="auth-list">
-          ${keys.map(k => renderAuthCard(k)).join("")}
-          ${badKeys.length === 0 ? `<div style="display:flex;justify-content:flex-end;"><button class="pill-btn compact outline" data-act="toggle-auth-exp">收合</button></div>` : ""}
-        </div>
-      `;
+  // The rows of today, unchanged: src/profile_view.rs `settings`.
+  function signInToday() {
+    const out = [`<span class="kicker">CLAUDE CODE</span>`, `<p class="hint">${isDefault() ? "Default uses your existing ~/.claude settings and login." : "For enterprise sign-in, choose OAuth and follow Claude Code in your browser."}</p>`];
+    const ok = state.auth.claude === "signed_in";
+    out.push(`<div class="row">${dot(ok ? "done" : "waiting")}<span class="med">OAuth · ${ok ? "Signed in" : "Not signed in"}</span><span class="spacer"></span>${btn("Sign in", "signin", "primary", false, 'data-agent="claude"')}${btn("Check login", "none")}${btn("Sign out", "ask-signout", "", !ok, 'data-agent="claude"')}</div>`);
+    if (!isDefault()) {
+      out.push(`<div class="row">${dot("done")}<span class="med">API key · Verified</span><span class="spacer"></span>${btn("Add or replace…", "none")}${btn("Remove key", "none")}</div>`);
+      out.push(`<div class="row"><span class="med" style="font-size:12px">New tabs</span><span class="spacer"></span>${seg("Default Claude authentication", "source", 206, false, SOURCE, state.source)}</div>`);
+      out.push(`<div class="row"><span class="hint">Both methods share Claude history.</span><span class="spacer"></span>${btn("New tab with…", "none", "primary")}</div>`);
     }
-    area.innerHTML = html;
+    return out.join("");
+  }
+  const askToday = () => `<div class="stack" id="ask-row" style="gap:8px"><div class="stack" style="gap:2px"><span class="med">Auto-Ask Nudge</span><span class="small">${askSub()}</span></div>${seg("Auto-Ask Nudge", "ask", 300, false, ASK, state.ask)}</div>`;
+
+  function agentRow(k) {
+    const c = CATALOG[k], a = state.auth[k], ok = a === "signed_in";
+    const words = { signed_in: "Signed in", signed_out: "Not signed in", missing_cli: "Program not found", cannot_separate: "Cannot keep accounts apart" }[a];
+    const color = { signed_in: "done", signed_out: "waiting", missing_cli: "error", cannot_separate: "waiting" }[a];
+    const data = `data-agent="${k}"`, blocked = a === "missing_cli" || a === "cannot_separate";
+    let out = `<div class="row" data-agent-row="${k}">${dot(color)}<div class="stack"><span class="med">${c.name} · ${words}</span><span class="path">${esc(isDefault() ? c.pathDefault : c.pathCustom)}</span></div><span class="spacer"></span>`;
+    if (blocked) out += btn("Check again", "none") + "</div>";
+    else out += btn("Sign in", "signin", "primary", false, data) + btn("Check login", "none") + (isDefault() && k !== "claude" ? "" : btn("Sign out", "ask-signout", "", !ok, data)) + "</div>";
+    if (a === "missing_cli") out += `<p class="hint err">Install ${k} or add it to PATH, then check again.</p>`;
+    if (a === "cannot_separate") out += `<p class="hint warn">New ${c.name} tabs of this profile do not start. No other account is used.</p>`;
+    if (k === "claude" && !isDefault()) {
+      out += `<div class="row">${dot(state.key ? "done" : "")}<span class="med">API key${state.key ? " · Verified" : ""}</span><span class="spacer"></span>${btn("Add or replace…", "none")}${btn("Remove key", "none", "", !state.key)}</div>`;
+      out += `<div class="row"><span class="med" style="font-size:12px">New Claude Code tabs</span><span class="spacer"></span>${seg("Default Claude authentication", "source", 190, true, SOURCE, state.source)}${btn("New tab with…", "none")}</div>`;
+    }
+    return out;
+  }
+  function signInFull() {
+    const bad = KEYS.filter(k => state.auth[k] !== "signed_in"), good = KEYS.filter(k => !bad.includes(k));
+    const names = l => l.map(k => CATALOG[k].name).join(", ");
+    let out = `<span class="kicker">SIGN-IN</span>`;
+    if (state.expanded || !good.length) return out + KEYS.map(agentRow).join("") + (good.length ? `<div class="row"><span class="hint">${isDefault() ? "Default uses the logins you already have." : "Each profile has its own logins."}</span><span class="spacer"></span>${btn("Hide details", "expand")}</div>` : "");
+    return out + bad.map(agentRow).join("") + `<div class="row">${dot("done")}<span class="med">${names(good)} · Signed in</span><span class="spacer"></span>${btn("Show details", "expand")}</div>`;
+  }
+  function flagsFull() {
+    const n = state.projects.filter(p => !p[2]).length;
+    const sub = !state.trustOn ? "Off. Each agent asks by itself." : n ? `On for ${n} ${n === 1 ? "project" : "projects"}` : "On. No project yet.";
+    let out = `<span class="kicker">FEATURE FLAGS</span><div class="row" id="trust-row"><div class="stack"><span class="med">Auto-trust folders</span><span class="small">${sub}</span></div><span class="spacer"></span>${btn(state.trustOpen ? "Hide" : "Manage", "trust-open")}${seg("Auto-trust folders", "trust", 140, true, [["on", "On"], ["off", "Off"]], state.trustOn ? "on" : "off")}</div>`;
+    if (state.trustOpen) {
+      out += `<div class="trust-list"><span class="small">When one agent trusts a project, all three do. Only this question is answered: never commands, files or sign-ins. Claude Code and Codex get an entry in their settings; agy needs none.</span>`;
+      if (state.trustOn && !state.projects.length) out += `<span class="small" style="color:var(--on-surface)">Trust a folder once in any agent, and the project appears here.</span>`;
+      if (state.trustOn) out += state.projects.map(([name, from, refused]) => `<div class="row">${dot(refused ? "waiting" : "done")}<span class="med">${name}</span><span class="small">${refused ? `Refused in ${from}. Every agent keeps asking.` : `Trusted in ${from}`}</span><span class="spacer"></span>${refused ? "" : btn("Revoke", "ask-revoke", "", false, `data-name="${name}"`)}</div>`).join("");
+      out += `</div>`;
+    }
+    return out + `<div class="row" id="ask-row"><div class="stack"><span class="med">Auto-Ask Nudge</span><span class="small">${askSub()}</span></div><span class="spacer"></span>${seg("Auto-Ask Nudge", "ask", 226, true, ASK, state.ask)}</div>`;
   }
 
-  function renderCatalogBanner() {
-    const el = document.getElementById("catalog-banner");
-    if (!state.catalogBanner) { el.innerHTML = ""; return; }
-    el.innerHTML = `
-      <div class="cache-bar">
-        <span>⚠ ${esc(state.catalogBanner.text)}</span>
-        <button class="pill-btn compact outline" data-act="refresh-cat">重試</button>
-      </div>
-    `;
+  function roles() {
+    let out = `<div class="stack" style="gap:4px" id="roles"><div class="role-grid"><span class="kicker">ROLES</span><span class="small">Agent</span><span class="small">Model</span><span class="small">Effort</span></div>`;
+    if (state.banner) out += `<div class="row">${dot("waiting")}<span class="hint warn">Offline. Model lists of agy and Codex are from 2026-12-28.</span><span class="spacer"></span>${btn("Retry", "refresh")}</div>`;
+    return out + `<div class="role-list">` + ROLE_META.map(m => {
+      const r = state.roles[m.key], c = CATALOG[r.agent], model = c.models.find(x => x.id === r.model);
+      const noEffort = model && !model.efforts.length, bad = model && !noEffort && !model.efforts.includes(r.effort);
+      // The first step knows the sign-in of Claude Code only.
+      let a = state.auth[r.agent];
+      if (state.phase === "first" && r.agent !== "claude" && a !== "missing_cli") a = "signed_in";
+      const queue = r.agent === "codex" && r.effort === "persistent" && !bad ? "persistent: messages wait in the queue" : "";
+      const issues = [];
+      if (a !== "signed_in") issues.push(`<div class="role-foot">${dot(a === "missing_cli" ? "error" : "waiting")}<span class="small" style="color:var(${a === "missing_cli" ? "--error" : "--waiting"})">${c.name}: ${LOWER[a]}</span>${a === "signed_out" ? btn("Sign in", "signin", "mini", false, `data-agent="${r.agent}"`) : ""}</div>`);
+      if (!model) issues.push(`<div class="role-foot">${dot("waiting")}<span class="small" style="color:var(--waiting)">Not in the list of ${c.name}. Kept as it is, unverified.</span></div>`);
+      if (bad) issues.push(`<div class="role-foot">${dot("error")}<span class="small" style="color:var(--error)">Kept as it is, but ${model.label} has only ${model.efforts.join(", ")}.</span></div>`);
+      const open = state.menu && state.menu.role === m.key ? state.menu.field : "";
+      const pick = (f, v, cls = "", off = false) => `<button class="select ${open === f ? "is-open" : ""} ${cls}" aria-label="${m.title} ${f}" data-dd="${m.key}:${f}" ${off ? "disabled" : ""}><span class="select-val">${esc(v)}</span><span class="caret">▼</span></button>`;
+      return `<div class="role" data-role="${m.key}"><div class="role-grid"><span class="med">${m.title}</span>${pick("agent", c.name, a === "signed_in" ? "" : a === "missing_cli" ? "is-err" : "is-warn")}${pick("model", model ? model.label : r.model, model ? "" : "is-warn")}${pick("effort", noEffort ? "Default" : r.effort, bad ? "is-err" : "", noEffort)}</div>
+        <div class="role-foot"><span class="small">${m.sub}</span><span class="spacer"></span><span class="small" style="white-space:nowrap">${queue}</span></div>${issues.join("")}${open ? menu(m.key, r, c, model) : ""}</div>`;
+    }).join("") + `</div></div>`;
   }
 
-  function renderRoles() {
-    const list = document.getElementById("role-list");
-    const cols = `<div class="role-grid role-cols" aria-hidden="true"><span></span><span class="field-label">代理</span><span class="field-label">模型</span><span class="field-label">強度</span></div>`;
-    list.innerHTML = cols + ROLE_META.map(meta => {
-      const r = state.roles[meta.key];
-      const cat = CATALOG[r.agent];
-      const authState = state.auth[r.agent];
-      const modelObj = findModel(r.agent, r.model);
-      const isCustomModel = !modelObj;
-      const effortsUnknown = modelObj && modelObj.efforts.length === 0;
-      const unsupportedEffort = modelObj && modelObj.efforts.length > 0 && !modelObj.efforts.includes(r.effort);
-      const isSignedOutRole = authState.status === "signed_out";
-      const isMissingCliRole = authState.status === "missing_cli";
-      const isCannotSepRole = authState.status === "cannot_separate";
-      const isPersistentCodex = r.agent === "codex" && r.effort === "persistent" && !unsupportedEffort;
-
-      let cardCls = "", badges = [], callouts = [];
-      if (isMissingCliRole) {
-        cardCls = "is-err"; badges.push(`<span class="tag-chip err">找不到程式</span>`);
-        callouts.push(`<div class="inline-callout err"><span class="callout-icon">!</span><span>目前找不到 <code>${esc(r.agent)}</code>，開新分頁前請先安裝或改選其他代理。</span></div>`);
-      } else if (isCannotSepRole) {
-        cardCls = "is-warn"; badges.push(`<span class="tag-chip warn">分不開帳號</span>`);
-        callouts.push(`<div class="inline-callout warn"><span class="callout-icon">!</span><span>無法為 ${esc(cat.name)} 分隔帳號，不會改用其他帳號。</span></div>`);
-      } else if (isSignedOutRole) {
-        cardCls = "is-warn";
-        badges.push(`<button class="tag-chip warn" data-act="jump-login" data-agent="${r.agent}">${esc(cat.name)} 尚未登入 · 去登入</button>`);
-      }
-      if (isCustomModel) {
-        if (!cardCls) cardCls = "is-warn";
-        badges.push(`<span class="tag-chip warn">未驗證</span>`);
-        callouts.push(`<div class="inline-callout warn"><span class="callout-icon">?</span><span>「<code>${esc(r.model)}</code>」不在目前 ${esc(cat.name)} 清單內，已保留並標記未驗證。</span></div>`);
-      }
-      if (unsupportedEffort) {
-        cardCls = "is-err"; badges.push(`<span class="tag-chip err">組合不再支援</span>`);
-        callouts.push(`<div class="inline-callout err"><span class="callout-icon">!</span><span>已存的組合不再支援：<code>${esc(modelObj.label)}</code> 不支援 <code>${esc(r.effort)}</code>（支援：${esc(modelObj.efforts.join(" / "))}）。已保留原值。</span></div>`);
-      }
-      if (isPersistentCodex) {
-        callouts.push(`<div class="role-calm"><code>persistent</code> 會維持長時間忙碌，新訊息會先排隊等這輪結束。</div>`);
-      }
-
-      const openHere = state.openDropdown && state.openDropdown.roleKey === meta.key ? state.openDropdown : null;
-      const modelLabel = modelObj ? modelObj.label : r.model;
-      const effortDisplay = effortsUnknown ? "預設" : r.effort;
-
-      return `
-        <div class="role-card ${cardCls}" data-role="${meta.key}">
-          <div class="role-grid">
-            <span class="role-title">${meta.title}</span>
-            <div class="field-wrap">
-              <button class="select-btn ${openHere?.field === "agent" ? "is-open" : ""} ${isSignedOutRole || isMissingCliRole ? "is-warn" : ""}" aria-label="${meta.title}的代理" data-dd="${meta.key}:agent">
-                <span class="select-val">${esc(cat.name)}</span><span class="select-caret">▾</span>
-              </button>
-            </div>
-            <div class="field-wrap">
-              <button class="select-btn ${openHere?.field === "model" ? "is-open" : ""} ${isCustomModel ? "is-warn" : ""}" aria-label="${meta.title}的模型" data-dd="${meta.key}:model">
-                <span class="select-val">${esc(modelLabel)}</span><span class="select-caret">▾</span>
-              </button>
-            </div>
-            <div class="field-wrap">
-              <button class="select-btn ${openHere?.field === "effort" ? "is-open" : ""} ${unsupportedEffort ? "is-err" : ""}" aria-label="${meta.title}的強度" data-dd="${meta.key}:effort" ${effortsUnknown ? "disabled" : ""}>
-                <span class="select-val">${esc(effortDisplay)}</span><span class="select-caret">▾</span>
-              </button>
-            </div>
-          </div>
-          <div class="role-foot">
-            <span class="role-sub">${meta.sub}${meta.note ? ` · ${esc(meta.note)}` : ""}</span>
-            <span class="role-badges">${badges.join("")}</span>
-          </div>
-          ${openHere ? renderInlineDropdown(meta.key, openHere, r, cat, modelObj) : ""}
-          ${callouts.join("")}
-        </div>
-      `;
-    }).join("");
+  function menu(role, r, c, model) {
+    const item = (field, id, label, sub, sel) => `<button class="menu-item ${sel ? "sel" : ""}" data-pick="${role}|${field}|${esc(id)}"><span>${esc(label)}</span><span class="path">${esc(sub)}</span></button>`;
+    const f = state.menu.field;
+    if (f === "agent") return `<div class="menu"><div class="menu-list">${KEYS.map(k => item("agent", k, CATALOG[k].name, state.phase === "first" && k !== "claude" ? "" : state.auth[k] === "signed_in" ? "signed in" : LOWER[state.auth[k]], k === r.agent)).join("")}</div></div>`;
+    if (f === "effort") return `<div class="menu"><div class="menu-list">${(model ? model.efforts : ["low", "medium", "high", "xhigh", "max"]).map(e => item("effort", e, e, e === "persistent" ? "messages wait in the queue" : "", e === r.effort)).join("")}</div></div>`;
+    const q = state.menu.filter.trim().toLowerCase(), hits = c.models.filter(m => (m.id + m.label).toLowerCase().includes(q));
+    const own = q && !c.models.some(m => m.id === q) ? item("model", state.menu.filter.trim(), `Use “${state.menu.filter.trim()}”`, "unverified", false) : "";
+    return `<div class="menu"><div class="menu-head"><input class="menu-search" id="menu-search" placeholder="Search or type a model name" value="${esc(state.menu.filter)}"></div><div class="menu-list">${own}${hits.map(m => item("model", m.id, m.label, m.id, m.id === r.model)).join("")}</div><div class="menu-foot"><span class="small">${hits.length} of ${c.models.length} models</span>${btn("Refresh list", "refresh", "mini")}</div></div>`;
   }
 
-  function renderInlineDropdown(roleKey, dd, roleVal, cat, modelObj) {
-    if (dd.field === "agent") {
-      return `<div class="dropdown-inline" role="listbox">
-        <div class="dd-list">${Object.entries(CATALOG).map(([k, v]) => {
-          const a = state.auth[k];
-          const sub = a.status === "signed_in" ? "已登入" : (a.status === "missing_cli" ? "找不到程式" : (a.status === "cannot_separate" ? "分不開帳號" : "未登入"));
-          return `<button class="dd-item ${k === roleVal.agent ? "selected" : ""}" data-pick="${roleKey}:agent:${k}"><span>${esc(v.mark)} ${esc(v.name)}</span><span class="dd-item-sub">${esc(sub)}</span></button>`;
-        }).join("")}</div>
-      </div>`;
-    }
-    if (dd.field === "model") {
-      const f = (dd.filter || "").trim().toLowerCase();
-      const filtered = cat.models.filter(m => !f || m.id.toLowerCase().includes(f) || m.label.toLowerCase().includes(f));
-      const exact = f && cat.models.some(m => m.id.toLowerCase() === f);
-      const custom = f && !exact
-        ? `<button class="dd-item" data-pick="${roleKey}:model:${esc(dd.filter.trim())}"><span>使用自訂「${esc(dd.filter.trim())}」</span><span class="dd-item-sub" style="color:var(--waiting);">未驗證</span></button>`
-        : "";
-      return `<div class="dropdown-inline" role="listbox">
-        <div class="dd-head">
-          <div class="dd-head-meta"><span>${esc(cat.name)} 模型（共 ${cat.models.length} 個）</span><span>↑↓ 移動 · Esc 收合</span></div>
-          <input class="dd-search" id="dd-filter-input" type="text" placeholder="搜尋或輸入自訂模型名稱…" value="${esc(dd.filter || "")}">
-        </div>
-        <div class="dd-list">${custom}${filtered.map(m => `
-          <button class="dd-item ${m.id === roleVal.model ? "selected" : ""}" data-pick="${roleKey}:model:${esc(m.id)}">
-            <span>${esc(m.label)}</span>
-            <span class="dd-item-sub">${esc(m.id)}</span>
-          </button>`).join("") || `<div style="padding:10px;font-size:12px;color:var(--on-surface-variant);">找不到符合項目</div>`}</div>
-        <div class="dd-foot"><span>向下捲動查看更多</span><span>顯示 ${filtered.length} / ${cat.models.length}</span></div>
-      </div>`;
-    }
-    const efforts = modelObj ? modelObj.efforts : ["low", "medium", "high", "xhigh", "max"];
-    return `<div class="dropdown-inline" role="listbox">
-      <div class="dd-list">${efforts.map(e => `
-        <button class="dd-item ${e === roleVal.effort ? "selected" : ""}" data-pick="${roleKey}:effort:${esc(e)}">
-          <span>${esc(e)}</span>
-          <span class="dd-item-sub">${e === "persistent" ? "長任務 · 訊息排隊" : ""}</span>
-        </button>`).join("")}</div>
-    </div>`;
-  }
-
-  function renderTrust() {
-    const area = document.getElementById("trust-area");
-    if (!area) return;
-    if (!state.trustExpanded) {
-      const status = state.trustOn
-        ? (state.trustProjects.length ? `已開啟 · ${state.trustProjects.length} 個專案` : "已開啟 · 尚無專案")
-        : "已關閉";
-      area.innerHTML = `
-        <div class="trust-bar ${state.trustOn ? "is-on" : ""}">
-          <span class="trust-title">自動信任</span>
-          <span class="trust-sub">${esc(status)}</span>
-          <span class="dlg-spacer"></span>
-          <button class="pill-btn compact outline" data-act="toggle-trust-exp">管理</button>
-          <button class="switch-btn ${state.trustOn ? "on" : ""}" role="switch" aria-checked="${state.trustOn ? "true" : "false"}" aria-label="自動信任資料夾" data-act="toggle-trust"></button>
-        </div>
-      `;
-      return;
-    }
-    const listHtml = !state.trustOn
-      ? `<p class="trust-explain">關閉時，每個代理都會照原本方式詢問是否信任資料夾。</p>`
-      : (state.trustProjects.length === 0
-        ? `<div class="trust-row"><span class="trust-proj-src">尚未涵蓋任何專案。只要在 Claude Code、agy 或 Codex 任一個信任過，就會自動出現在這裡。</span></div>`
-        : state.trustProjects.map(p => `
-          <div class="trust-row ${p.refused ? "is-refused" : ""}">
-            <div class="trust-proj-meta">
-              <span class="trust-proj-name">${esc(p.name)}</span>
-              <span class="trust-proj-src ${p.refused ? "warn" : ""}">${p.refused ? `此專案曾在 ${esc(p.from)} 被拒絕，維持詢問，不會自動信任` : `信任來自 ${esc(p.from)}`}</span>
-            </div>
-            ${p.refused ? "" : `<button class="pill-btn compact outline" data-act="ask-revoke" data-proj="${esc(p.name)}">收回</button>`}
-          </div>
-        `).join(""));
-
-    area.innerHTML = `
-      <div class="trust-panel">
-        <div style="display:flex;align-items:center;gap:8px;">
-          <span class="trust-title">自動信任</span>
-          <span class="dlg-spacer"></span>
-          <button class="pill-btn compact outline" data-act="toggle-trust-exp">收合</button>
-          <button class="switch-btn ${state.trustOn ? "on" : ""}" role="switch" aria-checked="${state.trustOn ? "true" : "false"}" aria-label="自動信任資料夾" data-act="toggle-trust"></button>
-        </div>
-        <p class="trust-explain">只管「信任資料夾」，不會自動同意指令、檔案或登入。同一個專案在任一個代理信任過，三個都信任。</p>
-        <p class="trust-explain">Claude Code 和 Codex 會在它們自己的設定各加一筆該專案；agy 不用改設定。</p>
-        ${listHtml}
-      </div>
-    `;
-  }
-
-  function renderConfirmModal() {
-    const host = document.getElementById("confirm-host");
-    if (state.confirmRevoke) {
-      const pName = state.confirmRevoke;
-      host.innerHTML = `
-        <div class="confirm-scrim" role="alertdialog" aria-labelledby="rv-title">
-          <div class="confirm-box">
-            <h3 class="confirm-title" id="rv-title">確定要收回「${esc(pName)}」嗎？</h3>
-            <p class="confirm-text">收回後將從 Claude Code 與 Codex 的設定移除此專案，三個代理下次開啟都會重新詢問是否信任資料夾。</p>
-            <div class="confirm-actions">
-              <button class="pill-btn outline" data-act="cancel-revoke">取消</button>
-              <button class="pill-btn danger-solid" data-act="confirm-revoke" data-proj="${esc(pName)}">收回</button>
-            </div>
-          </div>
-        </div>
-      `;
-      return;
-    }
-    if (!state.confirmSignOut) { host.innerHTML = ""; return; }
-    const ag = state.confirmSignOut;
-    const profName = state.profileKind === "default" ? "Default" : "Work";
-    const warnExtra = state.profileKind === "default" && ag === "claude"
-      ? "這也會影響其他共用 ~/.claude 目錄的終端機。"
-      : `只影響「${profName}」，不會更動其他 Profile 與系統預設帳號。`;
-    host.innerHTML = `
-      <div class="confirm-scrim" role="alertdialog" aria-labelledby="co-title">
-        <div class="confirm-box">
-          <h3 class="confirm-title" id="co-title">確定要登出「${esc(profName)}」的 ${esc(CATALOG[ag].name)} 嗎？</h3>
-          <p class="confirm-text">${esc(warnExtra)}</p>
-          <p class="confirm-sub">正在執行的分頁不受影響，之後開啟的新分頁需要重新登入。</p>
-          <div class="confirm-actions">
-            <button class="pill-btn outline" data-act="cancel-logout">取消</button>
-            <button class="pill-btn danger-solid" data-act="confirm-logout" data-agent="${ag}">登出</button>
-          </div>
-        </div>
-      </div>
-    `;
+  function page() {
+    const c = state.confirm, revoke = c.kind === "revoke";
+    const title = revoke ? `Revoke trust for “${c.name}”?` : "Disconnect credentials?";
+    const text = revoke ? "Removes the project from the settings of Claude Code and Codex. All three agents ask again the next time."
+      : c.agent === "claude" ? "Sign out of Claude Code for this profile? This also affects terminals using the same Claude directory."
+      : `Sign out of ${CATALOG[c.agent].name} for this profile? Other profiles and running tabs are not affected.`;
+    return `<h2 class="dlg-title" id="dlg-title">${title}</h2><div class="dlg-scroll"><span>${text}</span></div><div class="dlg-footer"><span class="spacer"></span>${btn("Cancel", "cancel")}${revoke ? btn("Revoke", "revoke", "red") : btn("Sign out", "signout", "primary")}</div>`;
   }
 
   function render() {
-    const dlg = document.getElementById("profile-dialog");
-    dlg.classList.remove("h-420", "h-570", "h-720");
-    dlg.classList.add(`h-${state.height}`);
-    dlg.classList.toggle("show-kbd", state.showKbd);
-    document.body.classList.remove("h-420", "h-570", "h-720");
-    document.body.classList.add(`h-${state.height}`);
+    const dlg = document.getElementById("profile-dialog"), first = state.phase === "first";
+    const at = dlg.querySelector(".dlg-scroll")?.scrollTop || 0;
+    dlg.className = `profile-dialog h-${state.height} phase-${state.phase} ${state.confirm ? "is-page" : ""} ${state.showKbd ? "show-kbd" : ""}`;
+    document.body.classList.remove("h-420", "h-570", "h-720"); document.body.classList.add(`h-${state.height}`);
+    dlg.innerHTML = state.confirm ? page() : `<h2 class="dlg-title" id="dlg-title">Profile settings</h2><div class="dlg-scroll" id="dlg-scroll">${nameRows()}${first ? signInToday() + `<span class="kicker">FEATURE FLAGS</span>` + askToday() : signInFull() + flagsFull()}${roles()}</div><div class="dlg-footer"><span class="dlg-note ${state.note.kind}">${esc(state.note.text)}</span>${btn("Close", "none")}</div>`;
+    const sc = dlg.querySelector(".dlg-scroll"); sc.scrollTop = at;
+    if (state.showKbd && !state.confirm) [...dlg.querySelectorAll("button:not(:disabled), input")].filter(b => !b.closest(".seg") || b.classList.contains("on")).forEach((b, i) => { b.classList.add("kbd-host"); if (b.tagName === "BUTTON") b.insertAdjacentHTML("beforeend", `<span class="kbd-badge">${i + 1}</span>`); });
 
-    const isDefault = state.profileKind === "default";
-    const badge = document.getElementById("dlg-profile-badge");
-    badge.textContent = isDefault ? "Default" : "Work";
-    badge.classList.toggle("is-default", isDefault);
-    document.getElementById("btn-rename").style.display = isDefault ? "none" : "";
-    document.getElementById("btn-remove").style.display = isDefault ? "none" : "";
-
-    const info = STATE_INFO[state.view] || STATE_INFO.default;
-    document.getElementById("state-summary").innerHTML = `<strong>${esc(info.title)}：</strong>${esc(info.desc)}`;
-
-    document.querySelectorAll("[data-state]").forEach(b => b.classList.toggle("active", b.dataset.state === state.view));
-    document.querySelectorAll("[data-height]").forEach(b => b.classList.toggle("active", Number(b.dataset.height) === state.height));
-    document.querySelectorAll("[data-profile]").forEach(b => b.classList.toggle("active", b.dataset.profile === state.profileKind));
+    const info = STATE_INFO[state.view];
+    document.getElementById("state-summary").innerHTML = `<strong>${info[0]}：</strong>${info[1]}`;
+    for (const [attr, value] of [["state", state.view], ["phase", state.phase], ["height", String(state.height)], ["profile", state.profileKind]]) document.querySelectorAll(`[data-${attr}]`).forEach(b => b.classList.toggle("active", b.dataset[attr] === value));
     document.getElementById("toggle-kbd").classList.toggle("active", state.showKbd);
-    document.getElementById("toggle-en").classList.toggle("active", state.showEn);
-    document.getElementById("en-table-card").classList.toggle("open", state.showEn);
-
-    renderAuth();
-    renderTrust();
-    renderCatalogBanner();
-    renderRoles();
-    renderConfirmModal();
-
-    // Numbers follow the real Tab order: every enabled control of the dialog.
-    dlg.querySelectorAll(".kbd-badge").forEach(b => b.remove());
-    dlg.querySelectorAll(".kbd-host").forEach(b => b.classList.remove("kbd-host"));
-    if (state.showKbd) {
-      const controls = [...dlg.querySelectorAll("button:not(:disabled), input")].filter(c => c.offsetParent);
-      controls.forEach((c, i) => {
-        c.classList.add("kbd-host");
-        if (c.tagName === "BUTTON") c.insertAdjacentHTML("beforeend", `<span class="kbd-badge">${i + 1}</span>`);
-      });
-    }
-
-    const noteEl = document.getElementById("dlg-note");
-    noteEl.className = "dlg-note" + (state.footerNote.kind ? ` ${state.footerNote.kind}` : "");
-    noteEl.textContent = state.footerNote.text;
-
-    if (state.openDropdown && state.openDropdown.field === "model") {
-      const inp = document.getElementById("dd-filter-input");
-      if (inp) {
-        inp.addEventListener("input", e => {
-          state.openDropdown.filter = e.target.value;
-          const pos = e.target.selectionStart;
-          render();
-          const inp2 = document.getElementById("dd-filter-input");
-          if (inp2) { inp2.focus(); inp2.setSelectionRange(pos, pos); }
-        });
-      }
-      document.querySelector(`[data-role="${state.openDropdown.roleKey}"]`)?.scrollIntoView({ block: "start" });
-    }
+    document.getElementById("toggle-zh").classList.toggle("active", state.showZh);
+    document.getElementById("zh-table-card").classList.toggle("open", state.showZh);
+    const input = document.getElementById("menu-search");
+    if (input) input.addEventListener("input", e => { state.menu.filter = e.target.value; render(); const i = document.getElementById("menu-search"); i.focus(); i.setSelectionRange(99, 99); });
   }
 
   document.addEventListener("click", e => {
-    const t = e.target.closest("button");
-    if (!t) return;
-    if (t.dataset.state) { applyPreset(t.dataset.state); return; }
-    if (t.dataset.height) { state.height = Number(t.dataset.height); render(); return; }
-    if (t.dataset.profile) { state.profileKind = t.dataset.profile; render(); return; }
-    if (t.id === "toggle-kbd") { state.showKbd = !state.showKbd; render(); return; }
-    if (t.id === "toggle-en") { state.showEn = !state.showEn; render(); return; }
-
-    if (t.dataset.dd) {
-      const [roleKey, field] = t.dataset.dd.split(":");
-      state.openDropdown = (state.openDropdown && state.openDropdown.roleKey === roleKey && state.openDropdown.field === field)
-        ? null : { roleKey, field, filter: "" };
-      render();
-      return;
+    const b = e.target.closest("button"); if (!b) return;
+    const d = b.dataset;
+    if (d.state) { applyPreset(d.state); reveal(); return; }
+    if (d.phase) { state.phase = d.phase; if (d.phase === "first" && FULL_ONLY.includes(state.view)) applyPreset("first-step"); else if (d.phase === "full" && state.view === "first-step") applyPreset("default"); else render(); return; }
+    if (d.height) state.height = Number(d.height);
+    else if (d.profile) state.profileKind = d.profile;
+    else if (b.id === "toggle-kbd") state.showKbd = !state.showKbd;
+    else if (b.id === "toggle-zh") state.showZh = !state.showZh;
+    else if (d.dd) { const [role, field] = d.dd.split(":"); state.menu = state.menu && state.menu.role === role && state.menu.field === field ? null : { role, field, filter: "" }; }
+    else if (d.pick) {
+      const [role, field, value] = d.pick.split("|"), r = state.roles[role];
+      if (field === "agent" && value !== r.agent) { const m = CATALOG[value].models[0]; state.roles[role] = { agent: value, model: m.id, effort: "high" }; }
+      else r[field] = value;
+      state.menu = null; state.note = SAVED;
     }
-    if (t.dataset.pick) {
-      const [roleKey, field, ...rest] = t.dataset.pick.split(":");
-      const val = rest.join(":");
-      if (field === "agent") {
-        const nextCat = CATALOG[val];
-        const first = nextCat.models[0];
-        state.roles[roleKey] = { agent: val, model: first.id, effort: first.efforts.includes("high") ? "high" : (first.efforts[0] || "default") };
-        state.footerNote = { kind: "ok", text: `已儲存（切換為 ${nextCat.name}，只影響新分頁）` };
-      } else if (field === "model") {
-        const cur = state.roles[roleKey];
-        cur.model = val;
-        const mObj = findModel(cur.agent, val);
-        if (mObj && mObj.efforts.length > 0 && !mObj.efforts.includes(cur.effort)) cur.effort = mObj.efforts[0];
-        state.footerNote = mObj
-          ? { kind: "ok", text: `已儲存（${mObj.label}，只影響新分頁）` }
-          : { kind: "warn", text: `已儲存自訂模型「${val}」（未驗證）` };
-      } else if (field === "effort") {
-        state.roles[roleKey].effort = val;
-        state.footerNote = { kind: "ok", text: `已儲存（強度：${val}，只影響新分頁）` };
-      }
-      state.openDropdown = null;
-      render();
-      return;
+    else switch (d.act) {
+      case "compact": state.compact = !state.compact; break;
+      case "ask": state.ask = d.val; state.note = SAVED; break;
+      case "source": state.source = d.val; state.note = SAVED; break;
+      case "expand": state.expanded = !state.expanded; break;
+      case "signin": state.auth[d.agent] = "signed_in"; state.note = { kind: "", text: `${CATALOG[d.agent].name} is signed in.` }; break;
+      case "ask-signout": state.confirm = { kind: "signout", agent: d.agent }; break;
+      case "signout": state.auth[state.confirm.agent] = "signed_out"; state.confirm = null; break;
+      case "ask-revoke": state.confirm = { kind: "revoke", name: d.name }; break;
+      case "revoke": state.projects = state.projects.filter(p => p[0] !== state.confirm.name); state.confirm = null; break;
+      case "cancel": state.confirm = null; break;
+      case "trust": state.trustOn = d.val === "on"; state.trustOpen = state.trustOn; break;
+      case "trust-open": state.trustOpen = !state.trustOpen; break;
+      case "refresh": state.banner = false; state.note = { kind: "", text: "Model lists updated." }; break;
+      default: return;
     }
-
-    const act = t.dataset.act;
-    if (act === "toggle-auth-exp") { state.authExpanded = !state.authExpanded; render(); }
-    else if (act === "toggle-trust") { state.trustOn = !state.trustOn; state.trustExpanded = true; state.footerNote = { kind: "ok", text: state.trustOn ? "已開啟自動信任（只管信任資料夾）" : "已關閉自動信任" }; render(); }
-    else if (act === "toggle-trust-exp") { state.trustExpanded = !state.trustExpanded; render(); }
-    else if (act === "ask-revoke") { state.confirmRevoke = t.dataset.proj; render(); }
-    else if (act === "cancel-revoke") { state.confirmRevoke = null; render(); }
-    else if (act === "confirm-revoke") {
-      const pn = t.dataset.proj;
-      state.trustProjects = state.trustProjects.filter(p => p.name !== pn);
-      state.confirmRevoke = null;
-      state.footerNote = { kind: "ok", text: `已收回「${pn}」的自動信任` };
-      render();
-    }
-    else if (act === "toggle-path") { state.pathOpen[t.dataset.agent] = !state.pathOpen[t.dataset.agent]; render(); }
-    else if (act === "method") { state.claudeMethod = t.dataset.val; state.footerNote = { kind: "ok", text: "已儲存（只影響新分頁）" }; render(); }
-    else if (act === "login" || act === "jump-login") {
-      const ag = t.dataset.agent;
-      state.auth[ag] = { status: "signed_in", detail: ag === "claude" ? "OAuth · 已登入" : "已登入" };
-      state.footerNote = { kind: "ok", text: `${CATALOG[ag].name} 已登入` };
-      render();
-    } else if (act === "ask-logout") {
-      state.confirmSignOut = t.dataset.agent;
-      render();
-    } else if (act === "cancel-logout") {
-      state.confirmSignOut = null;
-      render();
-    } else if (act === "confirm-logout") {
-      const ag = t.dataset.agent;
-      state.confirmSignOut = null;
-      state.auth[ag] = { status: "signed_out", detail: ag === "claude" ? "OAuth · 未登入" : "未登入" };
-      state.footerNote = { kind: "warn", text: `已登出 ${CATALOG[ag].name}` };
-      render();
-    } else if (act === "check") {
-      state.footerNote = { kind: "ok", text: `已檢查 ${CATALOG[t.dataset.agent].name} 狀態` };
-      render();
-    } else if (act === "refresh-cat" || t.id === "btn-refresh-catalog") {
-      state.catalogBanner = null;
-      state.footerNote = { kind: "ok", text: "模型清單已更新" };
-      render();
-    } else if (t.id === "btn-close") {
-      state.openDropdown = null;
-      state.footerNote = { kind: "", text: "變更即時儲存，只影響新分頁" };
-      render();
-    }
+    render();
   });
+  document.addEventListener("keydown", e => { if (e.key === "Escape") { state.menu = null; state.confirm = null; render(); } });
 
-  document.addEventListener("keydown", e => {
-    if (e.key === "Escape") {
-      if (state.confirmRevoke) { state.confirmRevoke = null; render(); }
-      else if (state.confirmSignOut) { state.confirmSignOut = null; render(); }
-      else if (state.openDropdown) { state.openDropdown = null; render(); }
-    }
-  });
-
-  const params = new URLSearchParams(location.search);
-  const initState = params.get("state") || "default";
-  const initHeight = Number(params.get("height") || "570");
-  const initProfile = params.get("profile") || "custom";
-  if ([420, 570, 720].includes(initHeight)) state.height = initHeight;
-  if (["custom", "default"].includes(initProfile)) state.profileKind = initProfile;
-  if (params.get("capture") === "1") document.body.classList.add("is-capture");
-  if (params.get("en") === "1") state.showEn = true;
-  if (params.get("kbd") === "1") state.showKbd = true;
-
-  applyPreset(STATE_INFO[initState] ? initState : "default");
-  if (params.get("kbd") === "1") { state.showKbd = true; render(); }
-  if (initState === "custom-unverified") {
-    document.querySelector('[data-role="worker"]')?.scrollIntoView({ block: "center" });
-  } else if (initState === "unsupported-combo" || initState === "role-signed-out") {
-    document.querySelector('[data-role="reviewer"]')?.scrollIntoView({ block: "center" });
+  // Scroll to the role that a state is about.
+  function reveal() {
+    const role = { "dropdown-open": "worker", "custom-unverified": "worker", "unsupported-combo": "reviewer", "role-signed-out": "reviewer", "missing-cli": "reviewer", "cannot-separate": "worker" }[state.view];
+    const el = role && document.querySelector(`[data-role="${role}"]`);
+    if (el) el.scrollIntoView({ block: "nearest" });
   }
+
+  const q = new URLSearchParams(location.search);
+  if (["420", "570", "720"].includes(q.get("height"))) state.height = Number(q.get("height"));
+  if (q.get("profile") === "default") state.profileKind = "default";
+  if (q.get("capture") === "1") document.body.classList.add("is-capture");
+  if (q.get("zh") === "1") state.showZh = true;
+  if (q.get("phase") === "first") state.phase = "first";
+  applyPreset(STATE_INFO[q.get("state")] ? q.get("state") : "first-step");
+  if (q.get("kbd") === "1") { state.showKbd = true; render(); }
+  if (q.get("top") !== "1") reveal();
 })();
 </script>
 </body>
