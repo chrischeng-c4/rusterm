@@ -40,7 +40,7 @@ For a new isolated worktree and branch from `origin/main`, use `rusterm wt new` 
 rusterm wt new fix-login --model sonnet --effort medium --prompt-file task.md --bg --json
 ```
 
-`--effort` is `low`, `medium`, `high`, `xhigh` or `max` (for `claude` and `agy`; `codex` refuses `--effort`). For example: Haiku 5.5 `medium` for most work, Sonnet 5.6 `medium` for work that needs judgment, Opus 5.6 `low` for the few hard tasks.
+`--effort` is `low`, `medium`, `high`, `xhigh` or `max` for `claude` and `agy`. For `codex`, `--effort <level>` accepts lowercase letters and maps to `-c model_reasoning_effort=<level>`; it is refused only when a fresh catalog knows the model and excludes that effort, otherwise allowed with a warning. Inspect available models and efforts with `rusterm agent models [--agent claude|agy|codex] [--refresh] [--json]` (see [agent-catalog.md](agent-catalog.md)). For example: Haiku 5.5 `medium` for most work, Sonnet 5.6 `medium` for work that needs judgment, Opus 5.6 `low` for the few hard tasks.
 
 Write a task that stands on its own: the goal, the files, and what "done" means. Afterwards check the tab with `rusterm tab read <id>`.
 
@@ -124,6 +124,6 @@ Use `rusterm tab focus 12` or `rusterm ws select platform` only to bring the req
 
 ## Profiles and new tabs
 
-Use `rusterm profile current --json` for the current profile and its new-tab default. Use `rusterm tab status "$RUSTERM_SESSION_ID" --json` for the actual tab binding. Calls from a managed terminal follow its original profile even when the GUI switches. External clients can list profiles and use `rusterm profile select Work`. Changing profile changes the visible GUI.
+Use `rusterm profile current --json` for the current profile, its new-tab default, and its role defaults (`console`, `worker`, `reviewer`). Pass `--role console|worker|reviewer` to `rusterm wt new` or `rusterm tab open --cwd <dir>` (or MCP `role`) when a role is requested; flags override profile defaults, and changing `--agent` drops the role's model and effort. Until #515 lands, `--role reviewer` opens a writable tab and reports `read_only: false`. Agents do not change profile role defaults on their own. Use `rusterm tab status "$RUSTERM_SESSION_ID" --json` for the actual tab binding. Calls from a managed terminal follow its original profile even when the GUI switches. External clients can list profiles and use `rusterm profile select Work`. Changing profile changes the visible GUI.
 
 With an explicit user choice, pass `--auth-source oauth` or `--auth-source api_key` to `rusterm tab open` in a custom profile. Keep keys out of commands, prompts and session messages. The user can add credentials in Profile settings. New worktrees follow the workspace's `worktree_layout`. Use `rusterm ws update --worktree-layout alongside` to put the next checkout beside the main checkout.

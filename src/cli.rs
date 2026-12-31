@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use crate::caller::{as_json, Failed, Outcome, Patience};
+use crate::caller::{Failed, Outcome, Patience};
 use crate::sort::SortOrder;
 use crate::tab_id::TabRef;
 
@@ -99,8 +99,8 @@ fn failed(
 ) -> i32 {
     let text = failed.to_string();
     let _ = writeln!(stderr, "{who}: {text}");
-    if json && failed.outcome == Outcome::Unknown {
-        write_pretty_fallback(&as_json(failed.outcome, &text), stdout);
+    if json && (failed.outcome == Outcome::Unknown || failed.meta.is_some()) {
+        write_pretty_fallback(&failed.as_json(&text), stdout);
     }
     failed.outcome.exit_code()
 }
@@ -166,6 +166,18 @@ pub enum Command {
     /// The line of the new tab: becomes the agent.
     StartAgent(PathBuf),
     Rpc(RpcCall),
+    /// Query or inspect cached agent model and effort lists (#516).
+    AgentModels {
+        agent: Option<crate::agent_catalog::AgentKind>,
+        refresh: bool,
+        json: bool,
+    },
+    /// Inspect or (on explicit user command) update Profile role defaults (#519).
+    ProfileRoles {
+        profile: Option<String>,
+        action: ProfileRolesAction,
+        json: bool,
+    },
     /// Move again from the old installation (docs/rename.md, 4.10).
     MoveIn {
         yes: bool,
@@ -206,6 +218,21 @@ pub fn run_with_io<W: Write, E: Write>(
 ) -> Option<i32> {
     let parsed = parse_command(args, default_workspace)?;
     Some(execute_parsed(parsed, socket, stdout, stderr))
+}
+
+/// Action for `rusterm profile roles`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProfileRolesAction {
+    List,
+    Set {
+        role: crate::roles::AgentRole,
+        agent: String,
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    Reset {
+        role: crate::roles::AgentRole,
+    },
 }
 
 fn execute_parsed<W: Write, E: Write>(
@@ -291,6 +318,92 @@ fn execute_parsed<W: Write, E: Write>(
             stdout,
             stderr,
         ),
+        Ok(Command::AgentModels {
+            agent,
+            refresh,
+            json,
+        }) => {
+            let env = crate::agent_catalog::Env::current();
+            let agents: Vec<_> = match agent {
+                Some(kind) => vec![kind],
+                None => crate::agent_catalog::AgentKind::ALL.to_vec(),
+            };
+            let catalogs: Vec<_> = agents
+                .into_iter()
+                .map(|kind| crate::agent_catalog::load(kind, &env, refresh))
+                .collect();
+            if json {
+                let value = json!({
+                    "agents": catalogs.iter().map(crate::agent_catalog::AgentCatalog::json).collect::<Vec<_>>()
+                });
+                write_pretty_fallback(&value, stdout);
+            } else {
+                for catalog in &catalogs {
+                    let _ = write!(stdout, "{}", catalog.text());
+                }
+            }
+            0
+        }
+        Ok(Command::ProfileRoles {
+            profile,
+            action,
+            json,
+        }) => {
+            let mut warnings = Vec::new();
+            let mut params = Map::new();
+            if let Some(p) = profile {
+                params.insert("profile".into(), Value::String(p));
+            }
+            match action {
+                ProfileRolesAction::List => {}
+                ProfileRolesAction::Set {
+                    role,
+                    agent,
+                    model,
+                    effort,
+                } => {
+                    let catalog_env = crate::agent_catalog::Env::current();
+                    let validation = match crate::agent_catalog::validate(
+                        &agent,
+                        model.as_deref(),
+                        effort.as_deref(),
+                        &catalog_env,
+                    ) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = writeln!(stderr, "error: {err}");
+                            return 1;
+                        }
+                    };
+                    warnings.extend(validation.warnings);
+                    if let Some(w) = crate::roles::persistent_warning(&agent, effort.as_deref()) {
+                        warnings.push(w);
+                    }
+                    params.insert("action".into(), json!("set"));
+                    params.insert("role".into(), json!(role.as_str()));
+                    params.insert("agent".into(), json!(agent));
+                    if let Some(m) = model {
+                        params.insert("model".into(), json!(m));
+                    }
+                    if let Some(e) = effort {
+                        params.insert("effort".into(), json!(e));
+                    }
+                }
+                ProfileRolesAction::Reset { role } => {
+                    params.insert("action".into(), json!("reset"));
+                    params.insert("role".into(), json!(role.as_str()));
+                }
+            }
+            for w in &warnings {
+                let _ = writeln!(stderr, "warning: {w}");
+            }
+            let call = RpcCall {
+                method: "profile.roles",
+                params: Value::Object(params),
+                json,
+            };
+            execute_rpc(&call, socket, stdout, stderr)
+        }
         Ok(Command::NewWork { request, json }) => new_work(&request, json, socket, stdout, stderr),
         Ok(Command::OpenAgentTab { request, json }) => {
             open_agent_tab(&request, json, socket, stdout, stderr)
@@ -343,10 +456,16 @@ fn new_work<W: Write, E: Write>(
     });
     match done {
         Ok(done) if json => {
+            for warning in &done.warnings {
+                let _ = writeln!(stderr, "warning: {warning}");
+            }
             write_pretty_fallback(&done.json(), stdout);
             0
         }
         Ok(done) => {
+            for warning in &done.warnings {
+                let _ = writeln!(stderr, "warning: {warning}");
+            }
             let _ = write!(stdout, "{}", done.text());
             0
         }
@@ -368,10 +487,16 @@ fn open_agent_tab<W: Write, E: Write>(
     });
     match done {
         Ok(done) if json => {
+            for warning in &done.warnings {
+                let _ = writeln!(stderr, "warning: {warning}");
+            }
             write_pretty_fallback(&done.json(), stdout);
             0
         }
         Ok(done) => {
+            for warning in &done.warnings {
+                let _ = writeln!(stderr, "warning: {warning}");
+            }
             let _ = write!(stdout, "{}", done.text());
             0
         }
@@ -420,6 +545,7 @@ fn parse_new_work(args: &[String], default_ws: Option<&str>) -> Result<Command, 
             "--ws" | "--workspace" => &mut request.workspace,
             "--branch" => &mut request.branch,
             "--base" => &mut request.base,
+            "--role" => &mut request.role,
             "--agent" => &mut request.agent,
             "--model" => &mut request.model,
             "--effort" => &mut request.effort,
@@ -676,6 +802,7 @@ pub fn parse_command(
         "ask" => Some(parse_ask(rest)),
         "ask-hook" => Some(Ok(Command::AskHook(rest.to_vec()))),
         "profile" => Some(parse_profile(rest)),
+        "agent" => Some(parse_agent(rest)),
         "config" => Some(parse_config(rest)),
         "msg" => Some(parse_msg(rest, default_ws)),
         "ws" | "workspace" => Some(parse_ws(rest, default_ws)),
@@ -685,7 +812,67 @@ pub fn parse_command(
     }
 }
 
+fn parse_agent(args: &[String]) -> Result<Command, String> {
+    let usage =
+        || format!("Usage: {CLI} agent models [--agent claude|agy|codex] [--refresh] [--json]");
+    match args.first().map(String::as_str) {
+        Some("help" | "--help" | "-h") if args.len() == 1 => {
+            return Ok(Command::Help(HelpTopic::Agent));
+        }
+        Some("models") => {}
+        _ => return Err(usage()),
+    }
+    let mut agent = None;
+    let mut refresh = false;
+    let mut json = false;
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--help" | "-h" => return Err(usage()),
+            "--refresh" => {
+                refresh = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--agent" => {
+                let raw = take_value(args, &mut i, "--agent")?;
+                let kind = crate::agent_catalog::AgentKind::parse(&raw).ok_or_else(|| {
+                    format!(
+                        "unknown agent {raw:?}. Supported: {}.",
+                        crate::new_work::AGENTS.join(", ")
+                    )
+                })?;
+                agent = Some(kind);
+            }
+            _ if arg.starts_with("--agent=") => {
+                let raw = &arg["--agent=".len()..];
+                let kind = crate::agent_catalog::AgentKind::parse(raw).ok_or_else(|| {
+                    format!(
+                        "unknown agent {raw:?}. Supported: {}.",
+                        crate::new_work::AGENTS.join(", ")
+                    )
+                })?;
+                agent = Some(kind);
+                i += 1;
+            }
+            _ => return Err(usage()),
+        }
+    }
+    Ok(Command::AgentModels {
+        agent,
+        refresh,
+        json,
+    })
+}
+
 fn parse_profile(args: &[String]) -> Result<Command, String> {
+    if args.first().map(String::as_str) == Some("roles") {
+        return parse_profile_roles(&args[1..]);
+    }
     let words: Vec<_> = args
         .iter()
         .map(String::as_str)
@@ -699,7 +886,7 @@ fn parse_profile(args: &[String]) -> Result<Command, String> {
             return Err(concat!(
                 "Usage: ",
                 crate::names::cli!(),
-                " profile list | current | select <name-or-id> [--json]"
+                " profile list | current | select <name-or-id> | roles [set|reset ...] [--json]"
             )
             .into())
         }
@@ -709,6 +896,130 @@ fn parse_profile(args: &[String]) -> Result<Command, String> {
         params,
         json: args.iter().any(|v| v == "--json"),
     }))
+}
+
+fn parse_profile_roles(args: &[String]) -> Result<Command, String> {
+    let usage = || {
+        format!(
+            "Usage:\n  {CLI} profile roles [--profile <name-or-id>] [--json]\n  \
+             {CLI} profile roles set <console|worker|reviewer> --agent <claude|agy|codex> [--model <model>] [--effort <level>] [--profile <name-or-id>] [--json]\n  \
+             {CLI} profile roles reset <console|worker|reviewer> [--profile <name-or-id>] [--json]"
+        )
+    };
+    let mut profile: Option<String> = None;
+    let mut json = false;
+    match args.first().map(String::as_str) {
+        Some("set") => {
+            let Some(raw_role) = args.get(1) else {
+                return Err(usage());
+            };
+            let role = crate::roles::AgentRole::parse(raw_role).ok_or_else(|| {
+                format!("unknown role {raw_role:?}. Supported: console, worker, reviewer.")
+            })?;
+            let mut agent: Option<String> = None;
+            let mut model: Option<String> = None;
+            let mut effort: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                match arg {
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    "--profile" => profile = Some(take_value(args, &mut i, arg)?),
+                    _ if arg.starts_with("--profile=") => {
+                        profile = Some(arg["--profile=".len()..].to_owned());
+                        i += 1;
+                    }
+                    "--agent" => agent = Some(take_value(args, &mut i, arg)?),
+                    _ if arg.starts_with("--agent=") => {
+                        agent = Some(arg["--agent=".len()..].to_owned());
+                        i += 1;
+                    }
+                    "--model" => model = Some(take_value(args, &mut i, arg)?),
+                    _ if arg.starts_with("--model=") => {
+                        model = Some(arg["--model=".len()..].to_owned());
+                        i += 1;
+                    }
+                    "--effort" => effort = Some(take_value(args, &mut i, arg)?),
+                    _ if arg.starts_with("--effort=") => {
+                        effort = Some(arg["--effort=".len()..].to_owned());
+                        i += 1;
+                    }
+                    _ => return Err(usage()),
+                }
+            }
+            let Some(agent) = agent else {
+                return Err(format!(
+                    "missing required --agent <claude|agy|codex>.\n{}",
+                    usage()
+                ));
+            };
+            Ok(Command::ProfileRoles {
+                profile,
+                action: ProfileRolesAction::Set {
+                    role,
+                    agent,
+                    model,
+                    effort,
+                },
+                json,
+            })
+        }
+        Some("reset") => {
+            let Some(raw_role) = args.get(1) else {
+                return Err(usage());
+            };
+            let role = crate::roles::AgentRole::parse(raw_role).ok_or_else(|| {
+                format!("unknown role {raw_role:?}. Supported: console, worker, reviewer.")
+            })?;
+            let mut i = 2;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                match arg {
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    "--profile" => profile = Some(take_value(args, &mut i, arg)?),
+                    _ if arg.starts_with("--profile=") => {
+                        profile = Some(arg["--profile=".len()..].to_owned());
+                        i += 1;
+                    }
+                    _ => return Err(usage()),
+                }
+            }
+            Ok(Command::ProfileRoles {
+                profile,
+                action: ProfileRolesAction::Reset { role },
+                json,
+            })
+        }
+        _ => {
+            let mut i = 0;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                match arg {
+                    "--json" => {
+                        json = true;
+                        i += 1;
+                    }
+                    "--profile" => profile = Some(take_value(args, &mut i, arg)?),
+                    _ if arg.starts_with("--profile=") => {
+                        profile = Some(arg["--profile=".len()..].to_owned());
+                        i += 1;
+                    }
+                    _ => return Err(usage()),
+                }
+            }
+            Ok(Command::ProfileRoles {
+                profile,
+                action: ProfileRolesAction::List,
+                json,
+            })
+        }
+    }
 }
 
 fn parse_version(args: &[String]) -> Result<Command, String> {
@@ -1575,6 +1886,7 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
     let mut base: Option<String> = None;
     let mut cmd: Option<String> = None;
     let mut name: Option<String> = None;
+    let mut role: Option<String> = None;
     let mut agent: Option<String> = None;
     let mut model: Option<String> = None;
     let mut effort: Option<String> = None;
@@ -1630,6 +1942,9 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
             "--cmd" => {
                 cmd = Some(take_value(args, &mut i, "--cmd")?);
             }
+            "--role" => {
+                role = Some(take_value(args, &mut i, "--role")?);
+            }
             "--agent" => {
                 agent = Some(take_value(args, &mut i, "--agent")?);
             }
@@ -1681,6 +1996,10 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
                 cmd = Some(arg["--cmd=".len()..].to_owned());
                 i += 1;
             }
+            _ if arg.starts_with("--role=") => {
+                role = Some(arg["--role=".len()..].to_owned());
+                i += 1;
+            }
             _ if arg.starts_with("--agent=") => {
                 agent = Some(arg["--agent=".len()..].to_owned());
                 i += 1;
@@ -1708,35 +2027,36 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
             }
             other => {
                 return Err(format!(
-                    "unexpected argument '{other}' for '{CLI} tab open'. Usage: {CLI} tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--agent claude|agy|codex] [--model <model>] [--effort <level>] [--prompt <text> | --prompt-file <file>] [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>] [--session-name <name>] [--reuse] [--bg] [--json]"
+                    "unexpected argument '{other}' for '{CLI} tab open'. Usage: {CLI} tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--role console|worker|reviewer] [--agent claude|agy|codex] [--model <model>] [--effort <level>] [--prompt <text> | --prompt-file <file>] [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>] [--session-name <name>] [--reuse] [--bg] [--json]"
                 ));
             }
         }
     }
 
     let resolved_ws = workspace.or_else(|| default_ws.map(str::to_owned));
-    if let Some(agent) = agent {
+    if agent.is_some() || role.is_some() {
         if cmd.is_some() {
-            return Err("--cmd cannot be combined with --agent.".into());
+            return Err("--cmd cannot be combined with --agent or --role.".into());
         }
         if reuse {
-            return Err("--reuse cannot be combined with --agent.".into());
+            return Err("--reuse cannot be combined with --agent or --role.".into());
         }
         if worktree.is_some() {
-            return Err("--worktree cannot be combined with --agent.".into());
+            return Err("--worktree cannot be combined with --agent or --role.".into());
         }
         if branch.is_some() {
-            return Err("--branch cannot be combined with --agent.".into());
+            return Err("--branch cannot be combined with --agent or --role.".into());
         }
         if base.is_some() {
-            return Err("--base cannot be combined with --agent.".into());
+            return Err("--base cannot be combined with --agent or --role.".into());
         }
         let cwd = cwd
             .filter(|dir| !dir.trim().is_empty())
-            .ok_or_else(|| "missing required --cwd <dir> for --agent.".to_owned())?;
+            .ok_or_else(|| "missing required --cwd <dir> for --agent or --role.".to_owned())?;
         return Ok(Command::OpenAgentTab {
             request: crate::new_work::TabOpenRequest {
                 cwd,
+                role,
                 agent,
                 workspace: resolved_ws.map(|ws| workspace_param(&ws)),
                 auth_source,
@@ -1751,7 +2071,9 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
         });
     }
     if model.is_some() || effort.is_some() || prompt.is_some() || prompt_file.is_some() {
-        return Err("--model, --effort, --prompt and --prompt-file require --agent.".into());
+        return Err(
+            "--model, --effort, --prompt and --prompt-file require --agent or --role.".into(),
+        );
     }
 
     let mut params = Map::new();
@@ -2777,6 +3099,7 @@ fn execute_rpc<W: Write, E: Write>(
 fn format_human_result<W: Write>(method: &str, result: &Value, out: &mut W) {
     match method {
         "profile.current" | "profile.select" => format_profile(result, true, out),
+        "profile.roles" => format_profile_roles(result, out),
         "profile.list" => {
             if let Some(profiles) = result["profiles"].as_array() {
                 for profile in profiles {
@@ -2891,6 +3214,45 @@ fn format_profile<W: Write>(profile: &Value, selected: bool, out: &mut W) {
         out,
         "{marker} {name} ({id})  {source}  workspaces={count}  waiting={waiting}"
     );
+}
+
+fn format_profile_roles<W: Write>(result: &Value, out: &mut W) {
+    let name = result["name"].as_str().unwrap_or("?");
+    let id = result["profile_id"].as_str().unwrap_or("?");
+    let _ = writeln!(out, "{name} ({id})");
+    if let Some(roles) = result["roles"].as_object() {
+        for key in ["console", "worker", "reviewer"] {
+            let Some(entry) = roles.get(key) else {
+                continue;
+            };
+            let source = entry["source"].as_str().unwrap_or("default");
+            if entry["invalid"].as_bool() == Some(true) {
+                let warn = entry["warning"].as_str().unwrap_or("invalid");
+                let _ = writeln!(out, "  {key:<9} (invalid, {source}): {warn}");
+                continue;
+            }
+            let agent = entry["agent"].as_str().unwrap_or("?");
+            let model = entry["model"].as_str().unwrap_or("-");
+            let effort = entry["effort"].as_str().unwrap_or("-");
+            let ro = if entry["read_only"].as_bool() == Some(false) {
+                "  read_only: false"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "  {key:<9} {agent:<7} model={model}  effort={effort}  ({source}){ro}"
+            );
+            if let Some(warn) = entry["warning"].as_str() {
+                let _ = writeln!(out, "            warning: {warn}");
+            }
+        }
+    }
+    if let Some(warnings) = result["warnings"].as_array() {
+        for w in warnings.iter().filter_map(Value::as_str) {
+            let _ = writeln!(out, "  warning: {w}");
+        }
+    }
 }
 
 fn format_workspace_list<W: Write>(result: &Value, out: &mut W) {
@@ -3506,8 +3868,10 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::cli!(), " inside [--json]          Ends with 0 in a tab, else with 1\n"),
             concat!("  ", crate::names::cli!(), " mcp                      Run MCP JSON-RPC 2.0 server over stdio\n"),
             concat!("  ", crate::names::cli!(), " help agent               Coordinate workspaces, tabs, and agents\n"),
+            concat!("  ", crate::names::cli!(), " agent models [--agent <name>] [--refresh] [--json]\n"),
             concat!("  ", crate::names::cli!(), " help [ws|tab|mcp]        Show help\n\n"),
             concat!("  ", crate::names::cli!(), " profile list | current | select <name-or-id> [--json]\n"),
+            concat!("  ", crate::names::cli!(), " profile roles [set|reset ...] [--profile <name-or-id>] [--json]\n"),
             "WORKSPACE COMMANDS:\n",
             concat!("  ", crate::names::cli!(), " ws list [--json]\n"),
             concat!("  ", crate::names::cli!(), " ws create <folder> [--name <name>] [--worktree-layout grouped|alongside] [--bg] [--json]\n"),
@@ -3521,6 +3885,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "TAB COMMANDS:\n",
             concat!("  ", crate::names::cli!(), " tab list [--ws <ws>] [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key]\n"),
+            "                  [--role console|worker|reviewer]\n",
             "                  [--agent claude|agy|codex] [--model <model>] [--effort <level>]\n",
             "                  [--prompt <text> | --prompt-file <file>]\n",
             "                  [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>]\n",
@@ -3607,6 +3972,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "USAGE:\n",
             concat!("  ", crate::names::cli!(), " tab list [--ws <ws>] [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key]\n"),
+            "                  [--role console|worker|reviewer]\n",
             "                  [--agent claude|agy|codex] [--model <model>] [--effort <level>]\n",
             "                  [--prompt <text> | --prompt-file <file>]\n",
             "                  [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>]\n",

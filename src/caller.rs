@@ -63,6 +63,10 @@ pub struct Failed {
     pub outcome: Outcome,
     why: String,
     look: &'static [Look],
+    /// Optional structured metadata attached to an error (for example
+    /// `role: "reviewer", read_only: false` when a writable tab opened before
+    /// failing).
+    pub(crate) meta: Option<Value>,
 }
 
 /// Where to look before a second try.
@@ -81,6 +85,26 @@ impl Failed {
             why: more(self.why),
             ..self
         }
+    }
+
+    /// Attaches structured fields (such as `role` and `read_only`) emitted in
+    /// `--json` error output and MCP `structuredContent`.
+    pub(crate) fn with_meta(self, meta: Value) -> Self {
+        Self {
+            meta: Some(meta),
+            ..self
+        }
+    }
+
+    /// Serializes this error with `outcome`, `error`, and any attached `meta`.
+    pub(crate) fn as_json(&self, error: &str) -> Value {
+        let mut obj = as_json(self.outcome, error);
+        if let (Some(dst), Some(Value::Object(extra))) = (obj.as_object_mut(), &self.meta) {
+            for (k, v) in extra {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        obj
     }
 
     /// The text for an agent that has the MCP tools.
@@ -126,6 +150,7 @@ impl From<String> for Failed {
             outcome: Outcome::NotDone,
             why,
             look: &[],
+            meta: None,
         }
     }
 }
@@ -150,6 +175,7 @@ pub(crate) fn only_reads(method: &str, params: &Value) -> bool {
             true
         }
         "config.auto_nudge" => params["enabled"].is_null(),
+        "profile.roles" => params["action"].is_null(),
         _ => false,
     }
 }
@@ -165,6 +191,7 @@ fn where_to_look(method: &str, params: &Value) -> &'static [Look] {
         "tab.close" | "tab.reopen" => &[TABS, Look::At("tab closed", "rusterm_list_closed_tabs")],
         "tab.auto_nudge" => &[Look::At("tab status <id>", "rusterm_tab_status")],
         "profile.select" => &[Look::At("profile list", "rusterm_list_profiles")],
+        "profile.roles" => &[Look::At("profile roles", "rusterm_current_profile")],
         "config.auto_nudge" => &[Look::At("config auto-nudge", "rusterm_config_auto_nudge")],
         _ if method.starts_with("workspace.") => &[Look::At("ws list", "rusterm_list_workspaces")],
         _ => &[TABS],
@@ -188,6 +215,7 @@ impl Asked {
                 outcome,
                 why,
                 look: self.look,
+                meta: None,
             },
         }
     }

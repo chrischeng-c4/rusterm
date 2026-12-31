@@ -6,12 +6,13 @@ One command makes a new worktree on a new branch, opens a tab in it and starts a
 
 ```text
 rusterm wt new <name> [--ws <ws>] [--branch <br>] [--base <ref>]
+               [--role console|worker|reviewer]
                [--agent claude|agy|codex] [--model <model>] [--effort <level>]
                [--session-name <name>]
                [--prompt <text> | --prompt-file <file>] [--bg] [--json]
 ```
 
-The MCP tool `rusterm_new_worktree` does the same, with `name`, `workspace`, `branch`, `base`, `agent`, `model`, `effort`, `session_name`, `prompt`, `prompt_file` and `background`.
+The MCP tool `rusterm_new_worktree` does the same, with `name`, `workspace`, `branch`, `base`, `role`, `agent`, `model`, `effort`, `session_name`, `prompt`, `prompt_file` and `background`. See [profile-roles.md](profile-roles.md) for role defaults, precedence, and the writable `reviewer` note (`read_only: false` until #515).
 
 The name of the command and of the skill may still change. The words of the command are constants in `src/new_work.rs`; the name of the skill is its folder in `plugin/skills/`.
 
@@ -70,7 +71,7 @@ Limits, checked before anything is made:
 
 ## The agent
 
-`claude` (the default), `agy` (the [Antigravity CLI](#agy)), or `codex` (the [Codex CLI](#codex)). The arguments of `claude` are `--name=<session name>`, `--model=<model>` and `--effort=<level>` when given, `--append-system-prompt <brief>`, then `--` and the task.
+`claude` (the default without `--role`), `agy` (the [Antigravity CLI](#agy)), or `codex` (the [Codex CLI](#codex)). When `--role console|worker|reviewer` is given, the agent, model and effort resolve from CLI flags, then the Profile's saved role defaults, then built-in defaults ([profile-roles.md](profile-roles.md)). The arguments of `claude` are `--name=<session name>`, `--model=<model>` and `--effort=<level>` when given, `--append-system-prompt <brief>`, then `--` and the task.
 
 - **Effort** ([#383](https://github.com/chrischeng-c4/rusterm/issues/383)). `--effort <level>` says how much the new session thinks. The levels are those of Claude Code: `low`, `medium`, `high`, `xhigh`, `max` (one list, `src/effort.rs`). Another word is refused before anything is made. Without the option the line is as before, and Claude Code takes its own setting. A choice that works: Haiku 5.5 `medium` for most work, Sonnet 5.6 `medium` for work that needs judgment, Opus 5.6 `low` for the few hard tasks. The effort of a tab is [kept over a resume](restart-window.md#the-effort-of-a-resumed-conversation-384).
 - **Brief.** `wt exec` adds the [start text](agent-context.md) to the system prompt of this `claude`, once, and takes `RUSTERM_START_HOOK` away from it, so that the [start hook](start-hook.md) does not give it a second time. `RUSTERM_AGENT_CONTEXT=0` turns both off.
@@ -97,10 +98,10 @@ Its arguments are `--no-server`, `--model=<model>` and `--effort=<level>` when g
 
 ### `codex`
 
-Its arguments are `--no-daemon`, `--model=<model>` when given, and `-- <task>` when a task is given. See [agent-launch.md](agent-launch.md) for the shared launch rules and boundaries.
+Its arguments are `--no-daemon`, `--model=<model>` when given, `-c model_reasoning_effort=<level>` when `--effort` is given, and `-- <task>` when a task is given. See [agent-launch.md](agent-launch.md) for the shared launch rules and boundaries.
 
 - `--no-daemon` keeps hooks and shell commands in this tab's environment instead of the shared `app-server` ([codex.md](codex.md#the-shared-server)).
-- `--effort` is refused before anything is made: `codex` has no `--effort` command-line flag.
+- `--effort <level>` is validated against the cached or live model catalog ([agent-catalog.md](agent-catalog.md)) using the single unified rule (refused only when a fresh catalog knows the model and excludes that effort) and passed as `-c model_reasoning_effort=<level>`.
 - `--` separates options from the task, so a task that starts with `-` or is a subcommand word such as `resume` stays one prompt argument, delivered once through `wt exec`.
 - `--session-name` names the pane only; `codex` gets no `--name` flag.
 - Like `agy`, `codex` reports its state: `running` or `done` ends the wait, `failed` ends with an error leaving the worktree, branch and tab in place, and `waiting` (for example a folder trust or permission prompt) returns with `waits_for_user` in `--json`. Rusterm never answers user permissions or passes hook/approval bypass flags.

@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use serde_json::{json, Map, Value};
 
 use crate::ask::mcp as ask;
-use crate::caller::{as_json, Failed, Patience};
+use crate::caller::{Failed, Patience};
 use crate::cli::{request, socket_path};
 use crate::sort::SortOrder;
 use crate::tab_id::TabRef;
@@ -210,7 +210,7 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
     };
 
     if tool_name == "rusterm_open_tab"
-        && ["agent", "model", "effort", "prompt", "prompt_file"]
+        && ["agent", "role", "model", "effort", "prompt", "prompt_file"]
             .iter()
             .any(|key| args_obj.get(*key).is_some_and(|v| !v.is_null()))
     {
@@ -300,7 +300,7 @@ fn open_agent_tab(args: &Map<String, Value>, socket: &Path) -> Value {
 fn tool_error_result(failed: &Failed) -> Value {
     let message = failed.for_tools();
     let mut result = tool_error(&message);
-    result["structuredContent"] = as_json(failed.outcome, &message);
+    result["structuredContent"] = failed.as_json(&message);
     result
 }
 
@@ -589,14 +589,18 @@ fn open_tab_tool_schema() -> Value {
                     "enum": crate::new_work::AGENTS,
                     "description": "Start this interactive agent in an existing 'cwd' using the shared launch rules. Cannot be combined with 'cmd', 'reuse_existing', 'worktree', 'branch', or 'base'."
                 },
+                "role": {
+                    "type": "string",
+                    "enum": ["console", "worker", "reviewer"],
+                    "description": "Optional role default from the calling Profile (flags override profile defaults, which override built-in defaults; changing 'agent' drops prior model and effort). Note: 'reviewer' is currently writable (read_only: false until #515), and codex 'persistent' warns that messages queue (#510)."
+                },
                 "model": {
                     "type": "string",
                     "description": "Optional model when 'agent' is set."
                 },
                 "effort": {
                     "type": "string",
-                    "enum": crate::effort::LEVELS,
-                    "description": "Optional effort when 'agent' is claude or agy (refused for codex)."
+                    "description": "Optional reasoning effort when 'agent' is set (claude and agy: low, medium, high, xhigh, max; codex: lowercase letters mapped to -c model_reasoning_effort=<level>; checked against a fresh catalog when available, else allowed with a warning)."
                 },
                 "prompt": {
                     "type": "string",
@@ -643,7 +647,7 @@ fn open_tab_tool_schema() -> Value {
 /// Returns the JSON Schema definitions for Rusterm MCP tools.
 pub fn tool_definitions() -> Value {
     let mut tools = json!([
-        {"name":"rusterm_list_profiles","description":concat!("List ", crate::names::app!(), " profiles visible to the caller."),"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"rusterm_list_profiles","description":concat!("List ", crate::names::app!(), " profiles visible to the caller, including read-only role defaults."),"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {
             "name": crate::new_work::TOOL,
             "description": concat!("Start a separate piece of work: a new git worktree on a new branch from the latest origin/main, a new ", crate::names::app!(), " tab in it and Claude Code, Antigravity CLI (agent agy), or Codex CLI (agent codex), with a first task. Never reuses a folder or a branch. It returns when the agent runs."),
@@ -654,9 +658,10 @@ pub fn tool_definitions() -> Value {
                     "workspace": {"type": "string"},
                     "branch": {"type": "string"},
                     "base": {"type": "string", "description": "Start here instead; nothing is fetched."},
+                    "role": {"type": "string", "enum": ["console", "worker", "reviewer"], "description": "Optional role default from the calling Profile (flags override profile defaults, which override built-in defaults; changing 'agent' drops prior model and effort). Note: 'reviewer' is currently writable (read_only: false until #515), and codex 'persistent' warns that messages queue (#510)."},
                     "agent": {"type": "string", "enum": crate::new_work::AGENTS},
                     "model": {"type": "string"},
-                    "effort": {"type": "string", "enum": crate::effort::LEVELS, "description": "How much the agent thinks (claude and agy; refused for codex)."},
+                    "effort": {"type": "string", "description": "How much the agent thinks (claude and agy: low, medium, high, xhigh, max; codex: lowercase letters mapped to -c model_reasoning_effort=<level>; checked against a fresh catalog when available, else allowed with a warning)."},
                     "session_name": {"type": "string", "description": "Name of the new tab; claude gets it too."},
                     "prompt": {"type": "string", "description": "The first task: goal, files, what done means."},
                     "prompt_file": {"type": "string", "description": "Absolute path of a file with the first task, instead of 'prompt'."},
@@ -666,7 +671,7 @@ pub fn tool_definitions() -> Value {
                 "additionalProperties": false
             }
         },
-        {"name":"rusterm_current_profile","description":concat!("Show the calling ", crate::names::app!(), " profile and its default authentication source."),"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"rusterm_current_profile","description":concat!("Show the calling ", crate::names::app!(), " profile, its default authentication source, and read-only role defaults (console, worker, reviewer)."),"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"rusterm_select_profile","description":"Select a profile by name or ID from outside a tab.","inputSchema":{"type":"object","properties":{"profile":{"type":"string"}},"required":["profile"],"additionalProperties":false}},
         {
             "name": "rusterm_list_workspaces",
