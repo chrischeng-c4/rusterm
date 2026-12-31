@@ -4470,3 +4470,130 @@ fn round4_point_3_wt_new_without_role_reports_effort_before_empty_prompt() {
         "{reply}"
     );
 }
+
+#[test]
+fn wt_new_and_tab_open_role_planner_launch_claude_opus_high_and_report_read_only_false() {
+    // 1. wt new --role planner uses built-in default (claude, opus, high) and
+    // reports read_only: false in both text and JSON.
+    let wt_world = World::new();
+    wt_world.app.set(|s| {
+        s.program = "claude".into();
+        s.states = vec!["running"];
+    });
+    let wt_req = Request {
+        name: "role-planner".into(),
+        role: Some("planner".into()),
+        ..Request::default()
+    };
+    let started = wt_world.run(&wt_req).expect("role planner starts");
+    assert_eq!(started.agent, "claude");
+    assert_eq!(started.role, Some(rusterm::roles::AgentRole::Planner));
+    assert_eq!(started.json()["role"], "planner");
+    assert_eq!(started.json()["read_only"], false);
+    assert!(
+        started.text().contains("read_only: false"),
+        "{}",
+        started.text()
+    );
+    let wt_args = wt_world.args();
+    assert!(wt_args.iter().any(|a| a == "--model=opus"), "{wt_args:?}");
+    assert!(wt_args.iter().any(|a| a == "--effort=high"), "{wt_args:?}");
+
+    // 2. tab open --cwd --role planner uses the same default and reports read_only: false.
+    let tab_world = World::new();
+    let plain = tab_world.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    tab_world.app.set(|s| {
+        s.program = "claude".into();
+        s.states = vec!["running"];
+    });
+    let tab_req = new_work::TabOpenRequest {
+        cwd: plain.to_str().unwrap().into(),
+        role: Some("planner".into()),
+        ..new_work::TabOpenRequest::default()
+    };
+    let opened =
+        new_work::open_in_folder(&tab_req, &tab_world.env()).expect("tab open role planner");
+    assert_eq!(opened.agent, "claude");
+    assert_eq!(opened.role, Some(rusterm::roles::AgentRole::Planner));
+    assert_eq!(opened.json()["role"], "planner");
+    assert_eq!(opened.json()["read_only"], false);
+    assert!(
+        opened.text().contains("read_only: false"),
+        "{}",
+        opened.text()
+    );
+    let tab_args = tab_world.args();
+    assert!(tab_args.iter().any(|a| a == "--model=opus"), "{tab_args:?}");
+    assert!(tab_args.iter().any(|a| a == "--effort=high"), "{tab_args:?}");
+
+    // 3. Profile override and flag override apply in the same order as other roles.
+    let ov_world = World::new();
+    let ov_dir = ov_world.dir.join("ov");
+    fs::create_dir_all(&ov_dir).unwrap();
+    ov_world.app.set(|s| {
+        s.program = "claude".into();
+        s.states = vec!["running"];
+        s.profile = Some(json!({
+            "profile_id": "default",
+            "name": "Default",
+            "auth_source": "native",
+            "roles": {
+                "planner": {
+                    "agent": "claude",
+                    "model": "sonnet",
+                    "effort": "medium",
+                    "source": "profile"
+                }
+            }
+        }));
+    });
+    let ov_req = new_work::TabOpenRequest {
+        cwd: ov_dir.to_str().unwrap().into(),
+        role: Some("planner".into()),
+        effort: Some("low".into()),
+        ..new_work::TabOpenRequest::default()
+    };
+    let ov_opened = new_work::open_in_folder(&ov_req, &ov_world.env()).expect("override opens");
+    assert_eq!(ov_opened.json()["role"], "planner");
+    assert_eq!(ov_opened.json()["read_only"], false);
+    let ov_args = ov_world.args();
+    assert!(ov_args.iter().any(|a| a == "--model=sonnet"), "{ov_args:?}");
+    assert!(ov_args.iter().any(|a| a == "--effort=low"), "{ov_args:?}");
+
+    // 4. Failure after tab open reports read_only: false for planner too.
+    let fail_world = World::new();
+    let fail_dir = fail_world.dir.join("fail");
+    fs::create_dir_all(&fail_dir).unwrap();
+    fail_world.app.set(|s| {
+        s.program = "claude".into();
+        s.states = vec!["running"];
+    });
+    script(&fail_world.dir.join("bin/claude"), "exit 1");
+    let out = program(
+        &fail_world,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            fail_dir.to_str().unwrap(),
+            "--role",
+            "planner",
+            "--json",
+        ],
+    )
+    .env(
+        "PATH",
+        format!("{}:/usr/bin:/bin", fail_world.dir.join("bin").display()),
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stderr.contains("read_only: false"), "{stderr}");
+    let err_json: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("expected JSON on stdout for planner failure ({e}): {stdout}"));
+    assert_eq!(err_json["read_only"], false, "{err_json}");
+    assert_eq!(err_json["role"], "planner", "{err_json}");
+}

@@ -1097,7 +1097,7 @@ mod tests {
                 "roles": {
                     "console": { "agent": "claude", "model": "sonnet", "effort": "medium", "auth_slot": "x" },
                     "reviewer": { "agent": "codex", "model": "gpt-6.3-astra", "effort": "persistent" },
-                    "planner": { "agent": "agy" }
+                    "architect": { "agent": "agy" }
                 }
             },
             "selected": 0,
@@ -1116,6 +1116,44 @@ mod tests {
         let future_back: serde_json::Value =
             serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(future_back["profile"]["roles"], future["profile"]["roles"]);
+
+        // Three-role file (without `planner`) loads with no warnings, keeps
+        // console's saved effort, and does not insert `planner` on save.
+        let three_roles = serde_json::json!({
+            "version": 2,
+            "profile": {
+                "id": "default",
+                "name": "Default",
+                "roles": {
+                    "console": { "agent": "claude", "model": "opus", "effort": "high" },
+                    "worker": { "agent": "agy", "model": "gemini-helium", "effort": "high" },
+                    "reviewer": { "agent": "codex", "model": "gpt-6.3-astra", "effort": "persistent" }
+                }
+            },
+            "selected": 0,
+            "workspaces": [{
+                "name": "home",
+                "folder": "/tmp",
+                "selected": 0,
+                "tabs": [{ "folder": "/tmp" }]
+            }]
+        });
+        fs::write(&file, three_roles.to_string()).unwrap();
+        let Loaded::Saved(loaded_three) = load(&file) else {
+            panic!("three-role file must load cleanly");
+        };
+        assert!(
+            loaded_three.active.profile.roles.warnings().is_empty(),
+            "{:?}",
+            loaded_three.active.profile.roles.warnings()
+        );
+        write(&file, &loaded_three).unwrap();
+        let three_back: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            three_back["profile"]["roles"],
+            three_roles["profile"]["roles"]
+        );
 
         // Explicit `"roles": null` warns, never quarantines, and preserves `null` on save.
         let explicit_null = serde_json::json!({
