@@ -200,10 +200,12 @@ pub(super) fn has_box(agent: &Agent, now: &Now) -> bool {
 /// 2. Foreground is unknown or process exited -> `false`.
 /// 3. Reported job and foreground job both exist and differ -> `false`.
 /// 4. Foreground is a recognized agent -> `true` iff it matches `agent`.
-/// 5. Foreground is a non-shell unrecognized process -> `true` only when
-///    `status.job` exists and equals `front_job` (without `status.job` on an
-///    older `rustermd`, only a recognized agent is accepted).
-pub(super) fn same_front_agent(agent: &Agent, tab: &mut dyn Tab, now: &Now) -> bool {
+/// 5. Foreground is a non-shell unrecognized process (`Front::Other`):
+///    - when `strict` (held texts: `For::Agent` / `For::AgentKeys`), require
+///      `status.job` to exist and equal `front_job`;
+///    - when not `strict` (normal `For::Anyone`), keep `main`'s behavior and
+///      allow it as long as report and box are valid.
+pub(super) fn same_front_agent(agent: &Agent, tab: &mut dyn Tab, now: &Now, strict: bool) -> bool {
     if now.exit.is_some() || !agent.reports(now) || tab.at_prompt() {
         return false;
     }
@@ -215,7 +217,7 @@ pub(super) fn same_front_agent(agent: &Agent, tab: &mut dyn Tab, now: &Now) -> b
     match tab.front() {
         Front::Shell | Front::Unknown => false,
         Front::Agent(program) => program == agent.program,
-        Front::Other => matches!((other, job), (Some(of), Some(front)) if of == front),
+        Front::Other => !strict || matches!((other, job), (Some(of), Some(front)) if of == front),
     }
 }
 
@@ -250,7 +252,8 @@ pub(super) fn attempt(
     if first.screen.scroll_offset > 0 {
         tab.to_bottom();
     }
-    let (now, found) = match rests(agent, tab)? {
+    let strict = message.whom != For::Anyone;
+    let (now, found) = match rests(agent, tab, strict)? {
         Ok(rests) => rests,
         Err(why) => return Ok(Err(why)),
     };
@@ -263,7 +266,7 @@ pub(super) fn attempt(
     if !message.call.begin() {
         return Ok(Err(Why::Gone));
     }
-    if !same_front_agent(agent, tab, &now) {
+    if !same_front_agent(agent, tab, &now, strict) {
         return Ok(Err(Why::Ended));
     }
     course.typed = true;
@@ -299,7 +302,7 @@ pub(super) fn attempt(
     if !ready {
         return Ok(Err(Why::NotReady));
     }
-    if !same_front_agent(agent, tab, &now) {
+    if !same_front_agent(agent, tab, &now, strict) {
         return Ok(Err(Why::Ended));
     }
     note_work(message, &now);
@@ -367,7 +370,7 @@ pub(super) fn keys(
     if !message.call.begin() {
         return Ok(Err(Why::Gone));
     }
-    if !same_front_agent(agent, tab, &now) {
+    if !same_front_agent(agent, tab, &now, true) {
         return Ok(Err(Why::Ended));
     }
     note_work(message, &now);
@@ -376,7 +379,7 @@ pub(super) fn keys(
         tab.pause(pause)?;
         if index > 0 {
             let now = tab.look()?;
-            if !same_front_agent(agent, tab, &now) {
+            if !same_front_agent(agent, tab, &now, true) {
                 return Ok(Err(Why::Ended));
             }
             if asks(&now) {
@@ -391,13 +394,17 @@ pub(super) fn keys(
 
 /// Looks until nothing was typed and the box did not change for a while.
 #[allow(clippy::type_complexity)]
-fn rests(agent: &Agent, tab: &mut dyn Tab) -> io::Result<Result<(Now, Option<Content>), Why>> {
+fn rests(
+    agent: &Agent,
+    tab: &mut dyn Tab,
+    strict: bool,
+) -> io::Result<Result<(Now, Option<Content>), Why>> {
     let end = tab.now() + SHOWS;
     let mut before = tab.look()?;
     loop {
         tab.pause(QUIET)?;
         let (now, fresh) = look(tab)?;
-        if !same_front_agent(agent, tab, &now) {
+        if !same_front_agent(agent, tab, &now, strict) {
             return Ok(Err(Why::Ended));
         }
         if asks(&now) {

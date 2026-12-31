@@ -605,7 +605,7 @@ pub(crate) fn outlived(
                 else {
                     return Err(Why::Ended);
                 };
-                if !agent::same_front_agent(agent, tab, &now) {
+                if !agent::same_front_agent(agent, tab, &now, whom != For::Anyone) {
                     return Err(Why::Ended);
                 }
                 agent::has_box(agent, &now)
