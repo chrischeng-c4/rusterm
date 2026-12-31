@@ -64,7 +64,7 @@ on disk until the user removes them. Codex rules live in a dedicated
 | `rusterm` | Overridden by `ask` rules for `rusterm update` and `rusterm upgrade`. |
 | `cargo` | All Cargo subcommands except `cargo publish` (and `cargo +* publish` in Claude Code). |
 | `git` | Normal `git` including normal `git push`; overridden by `ask` rules below. |
-| `gh pr` | Overridden by `ask` rule for `gh pr merge`. |
+| `gh pr` | Overridden by `ask` rules for `gh pr merge` and `gh pr close`. |
 | `gh issue` | Overridden by `ask` rules for `gh issue close` and `gh issue delete`. |
 | `gh run view`, `gh run list`, `gh run watch` | Read/watch GitHub Actions runs only (`cancel`, `delete`, `rerun` are not allowed). |
 | `gh search` | Search GitHub. |
@@ -82,27 +82,30 @@ In all three agents, an `ask` (or Codex `prompt`) rule beats an `allow` rule.
 | Workflows | `gh workflow run` |
 | Publishing | `cargo publish` (plus Claude Code glob `cargo +* publish`) |
 | Installing the app | `rusterm update`, `rusterm upgrade`, `./scripts/bundle-app.sh`, `scripts/bundle-app.sh`, `./scripts/create-signing-identity.sh` |
-| Merging a pull request | `gh pr merge` |
+| Merging or closing a pull request | `gh pr merge`, `gh pr close` |
 | Closing or deleting an issue | `gh issue close`, `gh issue delete` |
 | Forced push, mirror, prune | `git push --mirror`, `git push --prune`, `git push --force`, `git push --force-with-lease`, `git push --force-if-includes`, `git push -f` (plus Claude Code globs for `--force-with-lease=*`) |
 | Deleting a remote branch | `git push --delete`, `git push -d` |
+| Local destructive cleanup | `git reset --hard`, `git clean` (including `git clean -n`), `git branch -D`, `git branch --delete --force`, `git branch --force --delete`, `git stash clear` |
 
 For Claude Code only, additional glob patterns (`Bash(git push * --force)`,
 `Bash(git push * --force *)`, and the same shape for `--force-with-lease`,
 `--force-with-lease=*`, `--force-if-includes`, `-f`, `--mirror`, `--prune`,
-`--delete`, `-d`, `--tags`, `--follow-tags`, `refs/tags/*`, `tag *`, and
-`cargo +* publish`) also match flags or refspecs placed after positional
-arguments such as `git push origin main --force`.
+`--delete`, `-d`, `--tags`, `--follow-tags`, `refs/tags/*`, `tag *`,
+`cargo +* publish`, `git reset * --hard`, `git branch * -D`,
+`git branch * --delete * --force`, and `git branch * --force * --delete`)
+also match flags or refspecs placed after positional arguments such as
+`git push origin main --force`.
 
 Because `agy` and Codex compare command prefixes only, we do not enumerate
-open-ended forms for them: trailing flags (`git push origin x --force`),
+open-ended forms for them: trailing flags (`git push origin x --force`,
+`git reset origin/main --hard`, `git branch topic --delete --force`),
 single-tag pushes (`git push origin refs/tags/...`, `git push origin tag ...`),
 `git push --force-with-lease=<value>`, and `cargo +<toolchain> publish` are
 documented as known limits in both this doc and the command output.
 
-Out of scope until the owner decides: local clean-up commands (`git branch -D`,
-`git worktree remove --force`, `git stash clear`, `git restore .`), `cargo yank`,
-`gh pr close`, and `rusterm tab close --force`.
+Out of scope (left as-is by owner decision): `cargo yank`, `rusterm tab close`,
+`git worktree remove --force`, and `git restore .`.
 
 ## Safety rules
 
