@@ -8,7 +8,7 @@ Rusterm stays agent-agnostic while giving all three interactive coding agents â€
 
 - **Tab environment isolation**: `agy` starts with `--no-server` and `codex` starts with `--no-daemon` so hooks and agent shell commands inherit this tab's `RUSTERM_SESSION_ID` instead of a shared background server ([codex.md](codex.md#the-shared-server), [agy.md](agy.md)).
 - **Once-only task and brief delivery**: prompts pass through a private `0700` launch folder and `rusterm wt exec` instead of being typed into a shell, so long text, newlines, quotes, leading `-`, and subcommand words arrive byte-for-byte once. Start briefs come through each agent's hook (or Claude's `wt exec` system prompt with `RUSTERM_START_HOOK` removed), never twice, and respect the integration switch (`RUSTERM_AGENT_CONTEXT=0`).
-- **Permission boundary**: Rusterm never answers folder-trust, hook-trust, sign-in, or tool-permission prompts, never writes trust hashes or approval settings into an agent's config, and never passes bypass flags (`--dangerously-bypass-hook-trust`, `--dangerously-bypass-approvals-and-sandbox`, `--dangerously-skip-permissions`).
+- **Permission boundary**: Rusterm never answers folder-trust, hook-trust, sign-in, or tool-permission prompts, never writes trust hashes or approval settings into an agent's config on launch, and never passes bypass flags (`--dangerously-bypass-hook-trust`, `--dangerously-bypass-approvals-and-sandbox`, `--dangerously-skip-permissions`). The one exception is the user-started `rusterm setup permission` command ([setup-permission.md](setup-permission.md)), which requires a terminal and confirmation and refuses calls from agents.
 
 ## Usage
 

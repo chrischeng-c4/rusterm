@@ -115,6 +115,7 @@ pub enum HelpTopic {
     Tty,
     Restart,
     Update,
+    Setup,
     Worktree,
     Workspace,
     Tab,
@@ -148,6 +149,8 @@ pub enum Command {
     Restart,
     /// `rusterm update` (docs/update.md).
     Update(crate::update::Options),
+    /// `rusterm setup permission` (docs/setup-permission.md).
+    SetupPermission(crate::setup_permission::Options),
     /// Whether the caller runs in a tab.
     Inside {
         json: bool,
@@ -281,6 +284,9 @@ fn execute_parsed<W: Write, E: Write>(
         }
         Ok(Command::Restart) => restart_from_cli(socket, stdout, stderr),
         Ok(Command::Update(options)) => crate::update_cli::run(&options, stdout, stderr),
+        Ok(Command::SetupPermission(options)) => {
+            crate::setup_permission::run_cli(&options, stdout, stderr)
+        }
         Ok(Command::Inside { json }) => say_inside(json, stdout),
         Ok(Command::Tty(argv)) => match crate::tty::run(socket, argv) {
             Ok((status, code)) => {
@@ -783,6 +789,20 @@ pub fn parse_command(
             _ => Err(format!("Usage: {CLI} move-in [--yes]")),
         }),
         "update" | "upgrade" => Some(parse_update(rest)),
+        "setup" => Some(
+            if rest.is_empty()
+                || matches!(
+                    rest.first().map(String::as_str),
+                    Some("help" | "--help" | "-h")
+                )
+                || (rest.first().map(String::as_str) == Some("permission")
+                    && rest.iter().any(|a| a == "--help" || a == "-h"))
+            {
+                Ok(Command::Help(HelpTopic::Setup))
+            } else {
+                crate::setup_permission::parse(rest).map(Command::SetupPermission)
+            },
+        ),
         "move-back" => Some(match rest {
             [] => Ok(Command::MoveBack),
             _ => Err(format!("Usage: {CLI} move-back")),
@@ -1056,6 +1076,7 @@ fn parse_help(args: &[String]) -> Result<Command, String> {
         Some("tab") if args.len() == 1 => Ok(Command::Help(HelpTopic::Tab)),
         Some("mcp") if args.len() == 1 => Ok(Command::Help(HelpTopic::Mcp)),
         Some("update") if args.len() == 1 => Ok(Command::Help(HelpTopic::Update)),
+        Some("setup") if args.len() == 1 => Ok(Command::Help(HelpTopic::Setup)),
         Some(crate::new_work::GROUP) if args.len() == 1 => Ok(Command::Help(HelpTopic::Worktree)),
         Some(other) => Err(format!(
             "unknown help topic '{other}'. Run '{CLI} --help' for usage."
@@ -3848,6 +3869,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "  --yes        do not ask whether to install the version\n",
             "  --version    install this version, from 0.8.0 on\n",
         ),
+        HelpTopic::Setup => crate::setup_permission::usage(),
         HelpTopic::Restart => concat!(
             "Usage: ", crate::names::cli!(), " restart\n\n",
             "Restarts the ", crate::names::app!(), " window and waits until its tabs are back. ",
@@ -3867,6 +3889,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::cli!(), " ask                      Show the user choices and wait for the answer\n"),
             concat!("  ", crate::names::cli!(), " restart                  Restart the window; the tabs keep running\n"),
             concat!("  ", crate::names::cli!(), " update [--check]         Install the newest release (help update)\n"),
+            concat!("  ", crate::names::cli!(), " setup permission         Configure agent permission policy (help setup)\n"),
             concat!("  ", crate::names::cli!(), " inside [--json]          Ends with 0 in a tab, else with 1\n"),
             concat!("  ", crate::names::cli!(), " mcp                      Run MCP JSON-RPC 2.0 server over stdio\n"),
             concat!("  ", crate::names::cli!(), " help agent               Coordinate workspaces, tabs, and agents\n"),

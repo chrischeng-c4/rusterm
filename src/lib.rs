@@ -142,6 +142,7 @@ pub mod rush_bridge;
 mod sample;
 pub mod seen;
 mod sessions;
+pub mod setup_permission;
 mod shell_commands;
 #[doc(hidden)]
 pub mod slow_record;
