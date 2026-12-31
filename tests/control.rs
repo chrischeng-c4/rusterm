@@ -2547,3 +2547,68 @@ fn without_rustermd_a_folder_that_is_gone_does_not_hide_the_older_closed_tabs() 
     assert!(next["shell_error"].is_null(), "{next}");
     assert_eq!(win.rpc_ok("tab.closed", json!({}))["closed"], json!([]));
 }
+
+// ---- Profile role defaults (#519) ----
+// Socket tests: compiled with `cargoq test --tests --no-run`, run outside sandbox.
+
+#[test]
+fn profile_roles_read_set_reset_and_running_tabs_stay_untouched() {
+    let mut win = ControlWindow::open("roles", None);
+    let before = win.rpc_ok("profile.current", json!({}));
+    assert_eq!(before["roles"]["console"]["agent"], "claude");
+    assert_eq!(before["roles"]["worker"]["agent"], "agy");
+    assert_eq!(before["roles"]["reviewer"]["agent"], "codex");
+    assert_eq!(before["roles"]["reviewer"]["read_only"], false);
+
+    let tabs_before = win.rpc_ok("tab.list", json!({}))["tabs"].clone();
+    let set = win.rpc_ok(
+        "profile.roles",
+        json!({
+            "action": "set",
+            "role": "worker",
+            "agent": "codex",
+            "model": "gpt-6.3-astra",
+            "effort": "high"
+        }),
+    );
+    assert_eq!(set["roles"]["worker"]["agent"], "codex");
+    assert_eq!(set["roles"]["worker"]["model"], "gpt-6.3-astra");
+    assert_eq!(set["roles"]["worker"]["effort"], "high");
+    assert_eq!(set["roles"]["worker"]["source"], "profile");
+
+    // Existing running tabs are completely untouched.
+    assert_eq!(win.rpc_ok("tab.list", json!({}))["tabs"], tabs_before);
+
+    // Reset returns to built-in default.
+    let reset = win.rpc_ok(
+        "profile.roles",
+        json!({
+            "action": "reset",
+            "role": "worker"
+        }),
+    );
+    assert_eq!(reset["roles"]["worker"]["agent"], "agy");
+    assert_eq!(reset["roles"]["worker"]["source"], "default");
+}
+
+#[test]
+fn profile_roles_managed_caller_cannot_edit_other_profile() {
+    let mut win = ControlWindow::open("roles-scope", None);
+    let default_id = win.rpc_ok("profile.current", json!({}))["profile_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let first_tab = win.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"].clone();
+    let caller = json!({"session_id": first_tab, "profile_id": default_id});
+
+    let err = win
+        .rpc(
+            "profile.roles",
+            json!({
+                "_caller": caller,
+                "profile": "other-profile"
+            }),
+        )
+        .unwrap_err();
+    assert!(err.contains("own profile"), "{err}");
+}
