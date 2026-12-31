@@ -122,7 +122,7 @@ A tab whose program reports nothing gets its text as before, and the answer come
 | A question came up, or something else typed into the tab, before the message was typed; a blank may be in the box | no |
 | `rustermd` answers too slowly; the message was not typed | yes, unless the draft was put aside already |
 | The input box has a draft; several lines without Enter were not typed | yes |
-| The input box does not hold exactly the message; Enter was not pressed | no |
+| The input box does not hold exactly the message; Enter was not pressed; the message can still be in the input box | no |
 | The input box could not be read after the message was typed; Enter was not pressed, and the message may have arrived | no |
 | The message is in the input box, but the program did not show that it still takes input; Enter was not pressed | no |
 | A question came up while the message was typed; Enter was not pressed | no |
@@ -228,15 +228,60 @@ starting with `● ` and a second full-width `─` line below the input box, wit
 checks (`>`, cursor position, draft, shell mode, question). Unrecognized rows in
 the task section or an unrecognized footer are still refused.
 
-When a pasted message is taller than the `agy` box (#512), `agy` keeps `>` on
-the first row inside the box and replaces that line with `↑ N more lines`.
+When a pasted message is taller than the `agy` box (#512, #540), `agy` keeps `>`
+on the first row inside the box and replaces that line with `↑ N more lines`.
 Before pasting, the box must still be empty. After pasting, Enter is pressed
-only when the visible lines below the indicator match the tail of the pasted
-message line by line and `N` matches the exact number of hidden lines (for the
-box's wrapped line width, including wrapped CJK lines). If either the visible
-lines or the hidden count does not match, Enter is not pressed. With the message
-queue ([message-queue.md](message-queue.md)), both cases deliver once after a
-turn ends without blocking later queued messages.
+without depending on `agy`'s exact soft-wrap break positions inside a paragraph:
+
+- The visible rows below the indicator must contain at least one non-whitespace,
+  non-symbol character and match the exact tail of the message paragraph by
+  paragraph. Every `\n` aligns with a row boundary (missing paragraphs, merged
+  paragraphs, and added or missing blank lines are refused). Within a paragraph,
+  ASCII spaces, tabs (`\t`), and fullwidth spaces (`\u{3000}`) may be omitted
+  only at soft-wrap boundaries between rows (matching what the screen reader
+  trims at each row end); internal spaces and `\u{3000}` must match. Tabs
+  (`\t`) may match zero to eight ASCII spaces on screen, and trailing whitespace
+  at the end of a paragraph is ignored. Symbols (such as emoji) must match
+  exactly in cut `agy` boxes: dropped or missing symbols are refused because
+  they have not been measured on real `agy`.
+- A mid-paragraph cut must hide at least one non-symbol character (or a
+  whitespace run whose display width in terminal columns is at least
+  `width_lo = max(cols - 4, max_visible_row_width)`, capped at `cols - 2`), and
+  the cut point must be a plausible soft wrap: the last hidden line of the cut
+  paragraph must not leave room at `cols - 4` (capped at `cols - 2`) for the
+  start of the first visible row (for a cut not at whitespace, the next
+  character; for a cut at whitespace, the whitespace plus the first visible row),
+  counting tabs either as width 0 or as advancing to the next 8-column stop so
+  mixed CJK/space/tab lines are not refused. Short prefixes such as `甲` before
+  `乙` on an 80-column screen are refused.
+- Because the hidden prefix cannot be seen on screen, Rusterm verifies `N`
+  against the tight line-count range `[min, max]` of the exact missing prefix
+  before the visible cut point (matching without a fixed character-count cap):
+  each empty hidden paragraph counts as 1 line, and each non-empty hidden
+  paragraph is bounded between greedy wrapping at `cols - 2` (dropping ASCII
+  space runs at wrap breaks, treating `\t` as width 0) and the larger of
+  character and word wrapping at `width_lo` (treating `\t` as advancing to the
+  next 8-column stop). A whitespace-only mid-paragraph prefix counts by its
+  column width instead of collapsing to 1 line. If nothing is missing from the
+  message or `N` is outside that range, Enter is not pressed.
+
+Limit: a few unseen characters typed on the same first line of a tall wrapped
+paragraph cannot be detected from the screen alone when the hidden line count
+stays inside `[min, max]`. The pre-paste quiet checks and `now.typed != writes`
+still guard against keys arriving in that window. A tab (`\t`) that falls
+exactly at a soft-wrap boundary can also cause a complete message to be refused
+when `agy` expands it to 8 columns on the next line (for example,
+`甲×32 + "  " + 乙×5 + "\t" + 丙×34` before `丁` at 80 columns and wrap width
+76): the character-wrap plausibility check drops `\t` at the break and the
+word-wrap check counts an extra line. That case has not been measured on real
+`agy`; if it occurs, Enter is not pressed, the message stays in the input box,
+the failure reports that it can still be there, and it is never sent wrongly.
+
+When either check fails, Enter is not pressed, the failure reason states that
+the message can still be in the input box, and the message queue
+([message-queue.md](message-queue.md)) enters an unclear-delivery hold instead
+of sending the next queued message behind it. When the check passes, both
+cases deliver once after a turn ends without blocking later queued messages.
 
 Ctrl+C does not empty the box of `agy`, so a text that is left there after it
 stops a message, because the box is read. When a question comes up after the

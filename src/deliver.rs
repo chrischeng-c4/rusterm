@@ -367,7 +367,8 @@ impl Why {
                  pressed; the message may have arrived"
             }
             Self::NotShown => {
-                "the input box does not hold exactly the message, so Enter was not pressed"
+                "the input box does not hold exactly the message, so Enter was not pressed; \
+                 the message can still be in the input box"
             }
             Self::OtherInput => "something else typed into the tab, so Enter was not pressed",
             Self::TypedBehind => {

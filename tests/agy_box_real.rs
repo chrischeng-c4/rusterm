@@ -225,3 +225,202 @@ fn background_task() {
     assert!(ok, "{text}");
     assert_eq!(text.matches("PAPAYA").count(), 1, "{text}");
 }
+
+/// Inspects only the current input box (between the last two full-width `─`
+/// edges) and classifies it as `cut`, `folded`, `whole`, or `none`.
+fn current_box(all: &str) -> (&'static str, String) {
+    let lines: Vec<&str> = all.lines().collect();
+    let is_edge = |line: &str| {
+        let trimmed = line.trim_end();
+        !trimmed.is_empty() && trimmed.chars().all(|c| c == '─')
+    };
+    let Some(low) = lines.iter().rposition(|l| is_edge(l)) else {
+        return ("none", String::new());
+    };
+    let Some(top) = lines[..low].iter().rposition(|l| is_edge(l)) else {
+        return ("none", String::new());
+    };
+    let body = lines[top + 1..low].join("\n");
+    let first = lines.get(top + 1).copied().unwrap_or("");
+    let kind = if first.starts_with("> ") && first.contains('↑') && first.contains("more line") {
+        "cut"
+    } else if body.contains("[Pasted text") {
+        "folded"
+    } else {
+        "whole"
+    };
+    (kind, lines[top..=low].join("\n"))
+}
+
+/// Sends one message and observes its actual rendered input box during the
+/// `msg.send` run itself (no separate probe paste). Returns `(ok, saw_cut)`.
+fn try_one_observing_box(app: &mut App, what: &str, body: &str, word: &str) -> (bool, bool) {
+    let text = format!(
+        "{body}\nUse no tools. Reply with only this word in lower case: {}",
+        word.to_uppercase()
+    );
+    let asked = app.begin(
+        "msg.send",
+        json!({"to": "1", "message": text, "from_label": "tester"}),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut saw_cut = false;
+    let mut saw_folded = false;
+    let mut captured_box = String::new();
+    let sent = loop {
+        app.harness.take_wake(Duration::from_millis(5));
+        let (kind, box_text) = current_box(&screen(app));
+        if kind == "cut" && !saw_cut {
+            saw_cut = true;
+            captured_box = box_text;
+        } else if kind == "folded" && !saw_folded {
+            saw_folded = true;
+            if captured_box.is_empty() {
+                captured_box = box_text;
+            }
+        }
+        if let Ok(answer) = asked.try_recv() {
+            break answer.expect("msg.send answer");
+        }
+        assert!(Instant::now() < deadline, "no answer for {what}");
+    };
+    let one = sent["deliveries"][0].clone();
+    let after = screen(app);
+    let kind = if saw_cut {
+        "cut"
+    } else if saw_folded {
+        "folded"
+    } else {
+        "whole"
+    };
+    let ok =
+        one["status"] == "delivered" && wait(app, 40, |now, text| rest(now) && text.contains(word));
+    eprintln!(
+        "{what}: {} chars, {kind}, {} -> {one}",
+        text.chars().count(),
+        if ok { "right" } else { "WRONG" }
+    );
+    if kind == "cut" && !captured_box.is_empty() {
+        eprintln!("{captured_box}\n---");
+    }
+    if !ok {
+        eprintln!(
+            "--- box observed during send\n{captured_box}\n--- after the send\n{after}\n--- at the end\n{}\n---",
+            screen(app)
+        );
+        app.direct.write_user(1, &[0x7f; 4000]).expect("delete");
+    }
+    app.serve(Duration::from_secs(2));
+    (ok, saw_cut)
+}
+
+/// Manual live verification for #540 across 60, 80, and 120 columns.
+/// Only writes into its own newly spawned `agy --no-server` conversation.
+/// Run by hand outside the sandbox with:
+/// `REAL_HOME=... REAL_USER=... REAL_PATH=... REAL_DIR=... cargo test --test agy_box_real issue_540_wrap_matrix_60_80_120 -- --ignored --test-threads=1 --nocapture`
+#[test]
+#[ignore = "starts the real Antigravity CLI"]
+fn issue_540_wrap_matrix_60_80_120() {
+    let mut app = start("ragy540");
+    // Sized below 1000 chars (including wrapper) and below 30 hard lines so
+    // `agy` 1.6.7 shows `↑ N more lines` instead of `[Pasted text …]` folding,
+    // while reaching >= 22 drawn rows at 60, 80, and 120 columns (at 40 rows
+    // terminal height, `agy` 1.6.7 shows ~20 rows before scrolling).
+    let cjk_para =
+        "這是一段沒有空格的純中文長訊息用來測量真實終端折行與捲動計數確認狀態。".repeat(2);
+    let pure_cjk = std::iter::repeat_n(cjk_para.as_str(), 11)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let en_para = "The quick brown fox jumps over the lazy dog again. ";
+    let pure_en = format!(
+        "{}\n{}\n{}",
+        en_para.repeat(7),
+        en_para.repeat(8),
+        (1..=11)
+            .map(|n| format!("e{n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let mix_para =
+        "請先確認本機服務 ready（例如沿用 ECHO）並驗證 shell 收到 0 個字與舊紀錄不變甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥";
+    let mixed = format!(
+        "{}\ns1\ns2",
+        std::iter::repeat_n(mix_para, 10)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let long_word = format!(
+        "URL:\nhttps://example.invalid/{}\n{}",
+        "abcdefghij0123456789".repeat(38),
+        (1..=11)
+            .map(|n| format!("t{n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let blank_lines = format!(
+        "開頭第一行\n\n{}\n\n\n{}\n\n{}",
+        "這是一段沒有空格的純中文長訊息，用來測量真實終端在各種寬度下的折行行為。".repeat(8),
+        "請先確認本機服務 ready（例如沿用 ECHO）。接著驗證 shell 收到 0 個字。".repeat(8),
+        (1..=6)
+            .map(|n| format!("空白段後第 {n} 行"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let punct_para =
+        "甲，乙。丙、丁；戊：己（「庚」『辛』）！壬？癸，子。丑、寅；卯：辰（「巳」『午』）！未？申，酉。戌、亥；甲，乙。丙、丁；戊：己。";
+    let fullwidth_punct = std::iter::repeat_n(punct_para, 12)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // Every (width, case) pair uses a unique reply word so `text.contains(word)`
+    // can never match an answer from an earlier turn.
+    let words: [[&str; 6]; 3] = [
+        ["apricot", "walnut", "cherry", "almond", "banana", "orange"],
+        [
+            "cashew", "figment", "ginger", "hazelnut", "indigo", "juniper",
+        ],
+        ["kumquat", "lychee", "mango", "nectar", "olive", "papaya"],
+    ];
+    let mut seen_words = std::collections::HashSet::new();
+    for row in &words {
+        for word in row {
+            assert!(seen_words.insert(*word), "duplicate reply word: {word}");
+        }
+    }
+
+    let cases: [(&str, &str); 6] = [
+        ("cjk", &pure_cjk),
+        ("english", &pure_en),
+        ("mixed", &mixed),
+        ("longword", &long_word),
+        ("blanks", &blank_lines),
+        ("punct", &fullwidth_punct),
+    ];
+
+    // At 120 columns (40 rows tall, ~20-row box cap), pure ASCII cannot safely
+    // exceed the box height while staying under `agy` 1.6.7's `>= 15` hard-line
+    // and `>= 1000`-char fold limits, so these two may render whole on purpose.
+    const WHOLE_ON_PURPOSE: &[&str] = &["english@120", "longword@120"];
+
+    let mut wrong = Vec::new();
+    let mut not_cut = Vec::new();
+    for (w_idx, cols) in [60u16, 80, 120].into_iter().enumerate() {
+        app.direct.resize(1, cols, 40, 8, 16).expect("resize");
+        app.serve(Duration::from_millis(500));
+        for (c_idx, (name, body)) in cases.into_iter().enumerate() {
+            let word = words[w_idx][c_idx];
+            let label = format!("{name}@{cols}");
+            let (ok, saw_cut) = try_one_observing_box(&mut app, &label, body, word);
+            if !ok {
+                wrong.push(label.clone());
+            }
+            if !saw_cut && !WHOLE_ON_PURPOSE.contains(&label.as_str()) {
+                not_cut.push(label);
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty() && not_cut.is_empty(),
+        "failed cases: {wrong:?}; did not show `↑ N more lines` during msg.send: {not_cut:?}"
+    );
+}
