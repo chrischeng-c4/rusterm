@@ -594,24 +594,15 @@ impl Rusterm {
         for (tab_id, now) in looks {
             match now {
                 Now::Waits => {}
-                Now::WillNotCome(why)
+                Now::WillNotCome(_)
                 | Now::AgentEnded(_)
                 | Now::AgentDoesNotReport(_)
-                | Now::NotResumed(why) => {
-                    let per_text: fn(Option<Program>) -> &'static str = match now {
-                        Now::AgentEnded(_) => ended,
-                        Now::AgentDoesNotReport(_) => does_not_report,
-                        _ => |_| why,
-                    };
-                    let fallback = match now {
-                        Now::AgentEnded(p) | Now::AgentDoesNotReport(p) => p,
-                        _ => None,
-                    };
+                | Now::NotResumed(_) => {
                     let refusal_why = match now {
                         Now::AgentEnded(p) => ended(p),
                         Now::AgentDoesNotReport(p) => does_not_report(p),
                         Now::WillNotCome(w) | Now::NotResumed(w) => w,
-                        _ => why,
+                        Now::Waits | Now::Ready | Now::Late => unreachable!(),
                     };
                     let dropped = self.awaited.remove(&tab_id);
                     let place = self.place_of(&tab_id);
@@ -641,9 +632,8 @@ impl Rusterm {
                     }
                     for held in dropped.into_iter().flat_map(|awaits| awaits.texts) {
                         let text_why = match now {
-                            Now::AgentEnded(_) | Now::AgentDoesNotReport(_) => {
-                                per_text(held.target.or(fallback))
-                            }
+                            Now::AgentEnded(p) => ended(held.target.or(p)),
+                            Now::AgentDoesNotReport(p) => does_not_report(held.target.or(p)),
                             _ => refusal_why,
                         };
                         self.text_is_done(&tab_id, held.history, Some(text_why));
