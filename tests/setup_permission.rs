@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use home::Alone;
 use rusterm::setup_permission::{
     agy_allow_rules, agy_ask_rules, caller_from_env, claude_allow_rules, claude_ask_rules,
-    codex_rules_text, parse, policy_rules, refusal_reason, run, Agent, Caller, Decision, Env,
-    Mode, Options, KNOWN_LIMITS,
+    codex_rules_text, parse, policy_rules, refusal_reason, run, Agent, Caller, Decision, Env, Mode,
+    Options, KNOWN_LIMITS,
 };
 use serde_json::Value;
 
@@ -118,7 +118,14 @@ fn cli_parsing_supports_documented_flags_and_rejects_yes_and_conflicts() {
         }
     );
     assert_eq!(
-        parse(&s(&["permission", "--agent", "codex", "--dry-run", "--json"])).unwrap(),
+        parse(&s(&[
+            "permission",
+            "--agent",
+            "codex",
+            "--dry-run",
+            "--json"
+        ]))
+        .unwrap(),
         Options {
             agent: Some(Agent::Codex),
             mode: Mode::Apply,
@@ -160,7 +167,9 @@ fn cli_has_no_mcp_tool_for_setup_permission() {
         .filter_map(|t| t["name"].as_str())
         .collect();
     assert!(
-        !names.iter().any(|n| n.contains("setup") || n.contains("permission")),
+        !names
+            .iter()
+            .any(|n| n.contains("setup") || n.contains("permission")),
         "setup permission must not be exposed as an MCP tool: {names:?}"
     );
 }
@@ -173,7 +182,10 @@ fn empty_home_writes_all_three_files_and_second_run_is_noop() {
     let (code, out, err) = run_cmd(&apply_opts(), &env, "y\n");
     assert_eq!(code, 0, "out={out}\nerr={err}");
     for limit in KNOWN_LIMITS {
-        assert!(out.contains(limit), "missing known limit {limit:?} in {out}");
+        assert!(
+            out.contains(limit),
+            "missing known limit {limit:?} in {out}"
+        );
     }
 
     assert!(claude_path(&env).is_file());
@@ -272,7 +284,11 @@ fn undo_removes_only_added_rules_when_user_edited_file_after_apply() {
         .as_array_mut()
         .unwrap()
         .push(Value::String("Bash(added-by-user *)".to_owned()));
-    fs::write(claude_path(&env), serde_json::to_string_pretty(&claude).unwrap()).unwrap();
+    fs::write(
+        claude_path(&env),
+        serde_json::to_string_pretty(&claude).unwrap(),
+    )
+    .unwrap();
 
     let mut codex = fs::read_to_string(codex_path(&env)).unwrap();
     codex.push_str("prefix_rule(pattern = [\"custom\"], decision = \"allow\")\n");
@@ -293,7 +309,10 @@ fn undo_removes_only_added_rules_when_user_edited_file_after_apply() {
     assert!(allow.contains(&"Bash(preexisting *)".to_owned()));
     assert!(allow.contains(&"Bash(added-by-user *)".to_owned()));
     for rule in claude_allow_rules() {
-        assert!(!allow.contains(&rule), "rule {rule} should have been removed");
+        assert!(
+            !allow.contains(&rule),
+            "rule {rule} should have been removed"
+        );
     }
 
     // agy did not exist before and was untouched afterward -> removed on undo.
@@ -334,7 +353,10 @@ fn dry_run_and_check_write_nothing_and_check_exits_1_when_missing() {
     let (dcode, dout, derr) = run_cmd(&dry, &no_tty, "");
     assert_eq!(dcode, 0, "err={derr}");
     let parsed: Value = serde_json::from_str(&dout).unwrap();
-    assert_eq!(parsed["known_limits"].as_array().unwrap().len(), KNOWN_LIMITS.len());
+    assert_eq!(
+        parsed["known_limits"].as_array().unwrap().len(),
+        KNOWN_LIMITS.len()
+    );
     assert!(!claude_path(&env).exists());
     assert!(!agy_path(&env).exists());
     assert!(!codex_path(&env).exists());
@@ -458,7 +480,10 @@ fn refuses_when_called_by_claude_agy_or_codex_and_writes_nothing() {
     ];
 
     for (label, caller) in cases {
-        assert!(refusal_reason(&caller).is_some(), "case {label} must refuse");
+        assert!(
+            refusal_reason(&caller).is_some(),
+            "case {label} must refuse"
+        );
         let mut env = base.clone();
         env.caller = caller;
         for mode in [Mode::Apply, Mode::Undo] {
@@ -519,7 +544,10 @@ fn broken_symlink_and_readonly_files_are_untouched_while_other_agents_succeed() 
     assert_eq!(code, 1, "partial failure should exit 1; err={err}");
     assert_eq!(fs::read_to_string(claude_path(&env)).unwrap(), "{not json");
     assert_eq!(fs::read_to_string(&outside).unwrap(), "{}\n");
-    assert!(fs::symlink_metadata(agy_path(&env)).unwrap().file_type().is_symlink());
+    assert!(fs::symlink_metadata(agy_path(&env))
+        .unwrap()
+        .file_type()
+        .is_symlink());
     assert!(codex_path(&env).is_file());
 
     // Now test read-only Codex file while Claude succeeds.
@@ -533,7 +561,10 @@ fn broken_symlink_and_readonly_files_are_untouched_while_other_agents_succeed() 
 
     let (code2, _out2, err2) = run_cmd(&apply_opts(), &env2, "y\n");
     assert_eq!(code2, 1, "readonly failure should exit 1; err={err2}");
-    assert_eq!(fs::read_to_string(codex_path(&env2)).unwrap(), "# readonly\n");
+    assert_eq!(
+        fs::read_to_string(codex_path(&env2)).unwrap(),
+        "# readonly\n"
+    );
     assert!(claude_path(&env2).is_file());
     assert!(agy_path(&env2).is_file());
 }
@@ -556,7 +587,9 @@ fn uninstalled_agent_is_named_and_skipped() {
 fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
     let rules = policy_rules();
     let has = |tokens: &[&str], decision: Decision| {
-        rules.iter().any(|r| r.tokens == tokens && r.decision == decision)
+        rules
+            .iter()
+            .any(|r| r.tokens == tokens && r.decision == decision)
     };
     for allow in [
         &["rusterm"][..],
@@ -624,7 +657,11 @@ fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
             .args(rule.tokens)
             .output()
             .unwrap();
-        assert!(out.status.success(), "execpolicy failed for {:?}", rule.tokens);
+        assert!(
+            out.status.success(),
+            "execpolicy failed for {:?}",
+            rule.tokens
+        );
         let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(
             parsed["decision"].as_str(),
@@ -632,6 +669,99 @@ fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
             "rule {:?}: got {}",
             rule.tokens,
             parsed
+        );
+    }
+
+    // Verify known prefix-matching behavior and ask-beats-allow precedence.
+    for (cmd, expected) in [
+        (&["cargo", "test"][..], "allow"),
+        (&["cargo", "publish"][..], "prompt"),
+        (&["git", "push", "origin", "main"][..], "allow"),
+        (&["git", "push", "--force", "origin", "main"][..], "prompt"),
+        (&["git", "push", "origin", "main", "--force"][..], "allow"),
+        (&["gh", "pr", "view", "1"][..], "allow"),
+        (&["gh", "pr", "merge", "1"][..], "prompt"),
+        (&["rusterm", "tab", "list"][..], "allow"),
+        (&["rusterm", "update"][..], "prompt"),
+    ] {
+        let out = Command::new(&codex_bin)
+            .alone()
+            .env("CODEX_HOME", &codex_home)
+            .args(["execpolicy", "check", "--rules"])
+            .arg(&rules_file)
+            .arg("--")
+            .args(cmd)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "execpolicy failed for {cmd:?}");
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            parsed["decision"].as_str(),
+            Some(expected),
+            "{cmd:?}: {parsed}"
+        );
+    }
+}
+
+#[test]
+fn real_claude_and_agy_accept_generated_settings_in_temp_home() {
+    let find_bin = |name: &str| {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join(name))
+                .find(|p| p.is_file())
+        })
+    };
+    let root = fresh_root("real-schema");
+    let env = make_env(&root, &["claude", "agy", "codex"]);
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+
+    if let Some(claude_bin) = find_bin("claude") {
+        let out = Command::new(claude_bin)
+            .alone()
+            .env("HOME", &env.home)
+            .env("CLAUDE_CONFIG_DIR", env.home.join(".claude"))
+            .args(["--settings"])
+            .arg(claude_path(&env))
+            .args(["-p", "hi"])
+            .output()
+            .unwrap();
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.contains("settings entries were skipped"),
+            "claude rejected settings: {combined}"
+        );
+        assert!(
+            !combined.contains("Invalid settings"),
+            "claude rejected settings: {combined}"
+        );
+    }
+
+    if let Some(agy_bin) = find_bin("agy") {
+        let out = Command::new(agy_bin)
+            .alone()
+            .env("HOME", &env.home)
+            .args(["--settings"])
+            .arg(agy_path(&env))
+            .args(["-p", "hi", "--print-timeout", "2s"])
+            .output()
+            .unwrap();
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.contains("invalid value for setting"),
+            "agy rejected settings: {combined}"
+        );
+        assert!(
+            !combined.contains("reading --settings"),
+            "agy could not read settings: {combined}"
         );
     }
 }

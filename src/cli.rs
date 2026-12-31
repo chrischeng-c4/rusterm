@@ -789,15 +789,20 @@ pub fn parse_command(
             _ => Err(format!("Usage: {CLI} move-in [--yes]")),
         }),
         "update" | "upgrade" => Some(parse_update(rest)),
-        "setup" => Some(if rest.is_empty()
-            || matches!(rest.first().map(String::as_str), Some("help" | "--help" | "-h"))
-            || (rest.first().map(String::as_str) == Some("permission")
-                && rest.iter().any(|a| a == "--help" || a == "-h"))
-        {
-            Ok(Command::Help(HelpTopic::Setup))
-        } else {
-            crate::setup_permission::parse(rest).map(Command::SetupPermission)
-        }),
+        "setup" => Some(
+            if rest.is_empty()
+                || matches!(
+                    rest.first().map(String::as_str),
+                    Some("help" | "--help" | "-h")
+                )
+                || (rest.first().map(String::as_str) == Some("permission")
+                    && rest.iter().any(|a| a == "--help" || a == "-h"))
+            {
+                Ok(Command::Help(HelpTopic::Setup))
+            } else {
+                crate::setup_permission::parse(rest).map(Command::SetupPermission)
+            },
+        ),
         "move-back" => Some(match rest {
             [] => Ok(Command::MoveBack),
             _ => Err(format!("Usage: {CLI} move-back")),
