@@ -22,6 +22,8 @@ pub const PROMPT: Duration = Duration::from_millis(100);
 pub const ECHO: &str = "stty -echo; echo ready; while read x; do \
     case $x in !*) echo \"$x\";; *) echo \"got-$x\";; esac; done";
 
+pub type Answer = mpsc::Receiver<Result<serde_json::Value, String>>;
+
 pub struct App {
     pub harness: Harness,
     pub daemon: SlowDaemon,
@@ -99,18 +101,37 @@ impl App {
     }
 
     pub fn call(&mut self, method: &'static str, params: serde_json::Value) -> serde_json::Value {
+        let answer = self.start(method, params);
+        self.answer(&answer).expect("an answer")
+    }
+
+    /// Asks and goes on. The answer comes only while the window is served.
+    pub fn start(&self, method: &'static str, params: serde_json::Value) -> Answer {
         let (send, answer) = mpsc::channel();
         let control = self.control.clone();
         std::thread::spawn(move || {
             let _ = send.send(rusterm::control::send_request(&control, method, params));
         });
+        answer
+    }
+
+    pub fn answer(&mut self, answer: &Answer) -> Result<serde_json::Value, String> {
         let deadline = Instant::now() + PATIENCE;
         loop {
             self.harness.take_wake(Duration::from_millis(5));
             if let Ok(answer) = answer.try_recv() {
-                return answer.expect("an answer");
+                return answer.map_err(|error| error.to_string());
             }
-            assert!(Instant::now() < deadline, "no answer to {method}");
+            assert!(Instant::now() < deadline, "no answer");
+        }
+    }
+
+    /// Serves the window until `rustermd` was asked for `op`.
+    pub fn until_asked(&mut self, op: &str) {
+        let deadline = Instant::now() + PATIENCE;
+        while self.daemon.asked(op, None) == 0 {
+            assert!(Instant::now() < deadline, "{op} was not asked");
+            self.harness.take_wake(Duration::from_millis(5));
         }
     }
 }
