@@ -226,6 +226,94 @@ fn background_task() {
     assert_eq!(text.matches("PAPAYA").count(), 1, "{text}");
 }
 
+/// Inspects only the current input box (between the last two full-width `─`
+/// edges) and classifies it as `cut`, `folded`, `whole`, or `none`.
+fn current_box(all: &str) -> (&'static str, String) {
+    let lines: Vec<&str> = all.lines().collect();
+    let is_edge = |line: &str| {
+        let trimmed = line.trim_end();
+        !trimmed.is_empty() && trimmed.chars().all(|c| c == '─')
+    };
+    let Some(low) = lines.iter().rposition(|l| is_edge(l)) else {
+        return ("none", String::new());
+    };
+    let Some(top) = lines[..low].iter().rposition(|l| is_edge(l)) else {
+        return ("none", String::new());
+    };
+    let body = lines[top + 1..low].join("\n");
+    let first = lines.get(top + 1).copied().unwrap_or("");
+    let kind = if first.starts_with("> ") && first.contains('↑') && first.contains("more line") {
+        "cut"
+    } else if body.contains("[Pasted text") {
+        "folded"
+    } else {
+        "whole"
+    };
+    (kind, lines[top..=low].join("\n"))
+}
+
+/// Sends one message and observes its actual rendered input box during the
+/// `msg.send` run itself (no separate probe paste). Returns `(ok, saw_cut)`.
+fn try_one_observing_box(app: &mut App, what: &str, body: &str, word: &str) -> (bool, bool) {
+    let text = format!(
+        "{body}\nUse no tools. Reply with only this word in lower case: {}",
+        word.to_uppercase()
+    );
+    let asked = app.begin(
+        "msg.send",
+        json!({"to": "1", "message": text, "from_label": "tester"}),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut saw_cut = false;
+    let mut saw_folded = false;
+    let mut captured_box = String::new();
+    let sent = loop {
+        app.harness.take_wake(Duration::from_millis(5));
+        let (kind, box_text) = current_box(&screen(app));
+        if kind == "cut" && !saw_cut {
+            saw_cut = true;
+            captured_box = box_text;
+        } else if kind == "folded" && !saw_folded {
+            saw_folded = true;
+            if captured_box.is_empty() {
+                captured_box = box_text;
+            }
+        }
+        if let Ok(answer) = asked.try_recv() {
+            break answer.expect("msg.send answer");
+        }
+        assert!(Instant::now() < deadline, "no answer for {what}");
+    };
+    let one = sent["deliveries"][0].clone();
+    let after = screen(app);
+    let kind = if saw_cut {
+        "cut"
+    } else if saw_folded {
+        "folded"
+    } else {
+        "whole"
+    };
+    let ok =
+        one["status"] == "delivered" && wait(app, 40, |now, text| rest(now) && text.contains(word));
+    eprintln!(
+        "{what}: {} chars, {kind}, {} -> {one}",
+        text.chars().count(),
+        if ok { "right" } else { "WRONG" }
+    );
+    if kind == "cut" && !captured_box.is_empty() {
+        eprintln!("{captured_box}\n---");
+    }
+    if !ok {
+        eprintln!(
+            "--- box observed during send\n{captured_box}\n--- after the send\n{after}\n--- at the end\n{}\n---",
+            screen(app)
+        );
+        app.direct.write_user(1, &[0x7f; 4000]).expect("delete");
+    }
+    app.serve(Duration::from_secs(2));
+    (ok, saw_cut)
+}
+
 /// Manual live verification for #540 across 60, 80, and 120 columns.
 /// Only writes into its own newly spawned `agy --no-server` conversation.
 /// Run by hand outside the sandbox with:
@@ -236,19 +324,28 @@ fn issue_540_wrap_matrix_60_80_120() {
     let mut app = start("ragy540");
     // Sized below 1000 chars (including wrapper) and below 30 hard lines so
     // `agy` exercises `↑ N more lines` instead of `[Pasted text …]` folding
-    // while still wrapping over a tall box even at 120 columns.
+    // while still wrapping over a tall box at 60, 80, and 120 columns.
     let pure_cjk =
         "這是一段沒有空格的純中文長訊息，用來測量真實終端在各種寬度下的折行行為與輸入框捲動計數。"
-            .repeat(18);
+            .repeat(19);
     let pure_en = format!(
         "{}\n{}",
-        "The quick brown fox jumps over the lazy dog while verifying paragraph wrapping across multiple widths. ".repeat(3),
+        "The quick brown fox jumps over the lazy dog while verifying wrapping across widths. "
+            .repeat(3),
         (1..=12)
             .map(|n| format!("English line {n}: check wrapping and count"))
             .collect::<Vec<_>>()
             .join("\n")
     );
-    let mixed = "請先確認本機服務 ready（例如沿用 ECHO）。接著驗證 shell 收到 0 個字、新檔案與舊紀錄都保持不變。".repeat(12);
+    let mixed = format!(
+        "{}\n{}",
+        "請先確認本機服務 ready（例如沿用 ECHO）。接著驗證 shell 收到 0 個字、新檔案與舊紀錄都保持不變。"
+            .repeat(10),
+        (1..=6)
+            .map(|n| format!("混合尾行 {n} check"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
     let long_word = format!(
         "URL:\nhttps://example.invalid/{}\n{}",
         "abcdefghij0123456789".repeat(25),
@@ -268,7 +365,7 @@ fn issue_540_wrap_matrix_60_80_120() {
     );
     let fullwidth_punct =
         "甲，乙。丙、丁；戊：己（「庚」『辛』）！壬？癸，子。丑、寅；卯：辰（「巳」『午』）！未？"
-            .repeat(16);
+            .repeat(18);
 
     // Every (width, case) pair uses a unique reply word so `text.contains(word)`
     // can never match an answer from an earlier turn.
@@ -296,49 +393,24 @@ fn issue_540_wrap_matrix_60_80_120() {
     ];
 
     let mut wrong = Vec::new();
+    let mut not_cut = Vec::new();
     for (w_idx, cols) in [60u16, 80, 120].into_iter().enumerate() {
         app.direct.resize(1, cols, 40, 8, 16).expect("resize");
         app.serve(Duration::from_millis(500));
-        let (mut cut, mut folded, mut whole) = (0usize, 0usize, 0usize);
         for (c_idx, (name, body)) in cases.into_iter().enumerate() {
             let word = words[w_idx][c_idx];
             let label = format!("{name}@{cols}");
-            let probe = format!(
-                "[Message from tester] {body}\nUse no tools. Reply with only this word in lower case: {}",
-                word.to_uppercase()
-            );
-            app.direct
-                .write_user(1, format!("\x1b[200~{probe}\x1b[201~").as_bytes())
-                .expect("paste probe");
-            app.serve(Duration::from_millis(1200));
-            let all = screen(&app);
-            let edge = all.rfind("\n>").unwrap_or(0);
-            let shown = all[edge..].trim().to_owned();
-            let kind = if shown.contains("more line") {
-                cut += 1;
-                "cut"
-            } else if shown.contains("[Pasted text") {
-                folded += 1;
-                "folded"
-            } else {
-                whole += 1;
-                "whole"
-            };
-            eprintln!("{label}: {} chars, {kind}", probe.chars().count());
-            if kind == "cut" {
-                eprintln!("{shown}\n---");
+            let (ok, saw_cut) = try_one_observing_box(&mut app, &label, body, word);
+            if !ok {
+                wrong.push(label.clone());
             }
-            app.direct.write_user(1, &[0x7f; 4000]).expect("delete");
-            app.serve(Duration::from_millis(1200));
-            if !try_one(&mut app, &label, body, word) {
-                wrong.push(label);
+            if !saw_cut {
+                not_cut.push(label);
             }
         }
-        eprintln!("cols={cols}: cut={cut} folded={folded} whole={whole}");
-        assert!(
-            cut >= 1,
-            "cols={cols} never exercised `↑ N more lines` (cut={cut}, folded={folded}, whole={whole})"
-        );
     }
-    assert!(wrong.is_empty(), "failed cases: {wrong:?}");
+    assert!(
+        wrong.is_empty() && not_cut.is_empty(),
+        "failed cases: {wrong:?}; did not show `↑ N more lines` during msg.send: {not_cut:?}"
+    );
 }

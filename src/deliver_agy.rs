@@ -305,9 +305,11 @@ fn is_plausible_cut(
     }
 
     for width in min_wrap..=width_hi {
-        let (c_lines, c_last) = wrap_char_drop_ws_metrics(prefix, width);
-        if (k_lo..=k_hi).contains(&c_lines) && c_last + sep_w + next_w > min_wrap {
-            return true;
+        for tab_stops in [false, true] {
+            let (c_lines, c_last) = wrap_char_drop_ws_metrics(prefix, width, tab_stops);
+            if (k_lo..=k_hi).contains(&c_lines) && c_last + sep_w + next_w > min_wrap {
+                return true;
+            }
         }
         let (w_lines, w_last) = wrap_word_metrics(prefix, width);
         if (k_lo..=k_hi).contains(&w_lines) && w_last + sep_w + next_w > min_wrap {
@@ -474,7 +476,7 @@ fn para_line_bounds(para: &[char], width_lo: usize, width_hi: usize) -> (usize, 
     if trimmed.is_empty() {
         return (1, 1);
     }
-    let (min_lines, _) = wrap_char_drop_ws_metrics(trimmed, width_hi);
+    let (min_lines, _) = wrap_char_drop_ws_metrics(trimmed, width_hi, false);
     let max_char = wrap_char_count(trimmed, width_lo);
     let (max_word, _) = wrap_word_metrics(trimmed, width_lo);
     let max_lines = max_char.max(max_word).max(min_lines);
@@ -482,15 +484,22 @@ fn para_line_bounds(para: &[char], width_lo: usize, width_hi: usize) -> (usize, 
 }
 
 /// Greedy character-wrap line count and last-line width that drops wrap
-/// whitespace runs (`' '`, `\t`, `\u{3000}`) at wrap breaks and treats `\t` as
-/// width 0, yielding a sound lower bound at `width`.
-fn wrap_char_drop_ws_metrics(para: &[char], width: usize) -> (usize, usize) {
+/// whitespace runs (`' '`, `\t`, `\u{3000}`) at wrap breaks. When `tab_stops`
+/// is `false`, `\t` counts as width 0 (a sound lower bound for `hidden`);
+/// when `true`, `\t` advances to the next 8-column tab stop.
+fn wrap_char_drop_ws_metrics(para: &[char], width: usize, tab_stops: bool) -> (usize, usize) {
     let mut lines = 1usize;
     let mut used = 0usize;
     let mut i = 0usize;
     while i < para.len() {
         let ch = para[i];
-        let cw = if ch == '\t' { 0 } else { char_width(ch) };
+        let cw = if tab_stops {
+            tab_or_char_width(ch, used)
+        } else if ch == '\t' {
+            0
+        } else {
+            char_width(ch)
+        };
         if used > 0 && used + cw > width {
             lines += 1;
             used = 0;
