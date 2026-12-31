@@ -1578,6 +1578,10 @@ impl SessionTransport for DaemonSessionTransport {
         written
     }
 
+    fn write_wheel(&self, bytes: &[u8]) -> io::Result<()> {
+        self.client.write_user(self.id, bytes)
+    }
+
     fn send_control_input(&self, text: &str, submit: bool) -> io::Result<()> {
         self.client.send_control_input(self.id, text, submit)
     }
