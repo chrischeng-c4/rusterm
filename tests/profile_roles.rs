@@ -778,3 +778,40 @@ fn review_point_6_null_and_string_roles_warn_preserve_and_reset_recovers() {
         .set(AgentRole::Console, "claude", Some("opus"), Some("high"))
         .expect("set must work after resetting null");
 }
+
+#[test]
+fn round2_point_1_lookup_program_resolves_bare_claude_name_on_path() {
+    let dir = Dir::new();
+    let named = dir.join("bin/my-claude");
+    script(&named, "exit 0");
+    let path = OsString::from(dir.join("bin"));
+
+    // Bare name without '/' is looked up on PATH.
+    assert_eq!(
+        agent_catalog::lookup_program(
+            "claude",
+            Some(&path),
+            Some("oauth"),
+            Some(Path::new("my-claude")),
+        ),
+        Some(named)
+    );
+    // Bare name absent from PATH returns None.
+    assert_eq!(
+        agent_catalog::lookup_program(
+            "claude",
+            Some(&path),
+            Some("oauth"),
+            Some(Path::new("no-such-claude")),
+        ),
+        None
+    );
+}
+
+#[test]
+fn round2_point_5_model_syntax_checked_without_agent() {
+    assert!(agent_catalog::check_model_syntax("-x").is_err());
+    assert!(agent_catalog::check_model_syntax("").is_err());
+    assert!(agent_catalog::check_model_syntax("opus").is_ok());
+    assert!(agent_catalog::check_model_syntax("gpt-6.3-astra").is_ok());
+}

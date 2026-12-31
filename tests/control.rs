@@ -2693,7 +2693,25 @@ fn review_point_10_cross_profile_role_write_is_refused_and_leaves_other_profile_
         json!({"profile": default_id, "action": "set", "role": "worker", "agent": "claude"}),
     );
     let pinned_ws = win.rpc_ok("workspace.list", json!({"profile_id": default_id}));
-    assert!(pinned_ws["workspaces"].is_array());
+    let work_ws = win.rpc_ok("workspace.list", json!({"profile_id": work_id}));
+    let default_names: Vec<_> = pinned_ws["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap_or(""))
+        .collect();
+    let work_names: Vec<_> = work_ws["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap_or(""))
+        .collect();
+    assert!(!default_names.is_empty(), "Default has a workspace");
+    assert!(
+        work_names.is_empty(),
+        "new Work profile has no workspaces: {work_names:?}"
+    );
+    assert_ne!(default_names, work_names);
     assert!(win
         .rpc("workspace.list", json!({"profile_id": 123}))
         .is_err());

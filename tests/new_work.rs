@@ -3975,3 +3975,206 @@ fn review_point_9_offline_checks_run_before_profile_current() {
         tab_world.app.methods()
     );
 }
+
+#[test]
+fn round2_point_1_without_role_bare_rusterm_claude_uses_path_like_main() {
+    let world = World::new();
+    let custom = world.dir.join("bin/my-claude");
+    script(&custom, STAYS);
+    world.app.set(|s| {
+        s.program = "claude".into();
+        s.states = vec!["running"];
+        s.tab_env = vec![
+            ("RUSTERM_AUTH_SOURCE".into(), "oauth".into()),
+            ("RUSTERM_CLAUDE".into(), "my-claude".into()),
+        ];
+    });
+    let req = Request {
+        name: "bare-claude".into(),
+        ..Request::default()
+    };
+    let started = world.run(&req).expect("bare RUSTERM_CLAUDE launches via PATH");
+    assert_eq!(started.agent, "claude");
+    let args = world.args();
+    assert!(!args.is_empty());
+    assert_eq!(
+        fs::read_to_string(world.dir.join("out/program")).unwrap(),
+        "my-claude"
+    );
+}
+
+#[test]
+fn round2_point_2_custom_profile_launcher_checks_real_claude_binary() {
+    // When launcher exists at RUSTERM_CLAUDE for a non-native profile, check
+    // the real Claude Code binary via `auth::binary()` before git/tab.open.
+    let system_has_claude = Path::new("/opt/homebrew/bin/claude").is_file()
+        || Path::new("/usr/local/bin/claude").is_file();
+    let world = World::new();
+    let launcher = world.dir.join("own/launcher");
+    script(&launcher, "exit 0");
+    world.app.set(|s| {
+        s.profile = Some(json!({
+            "profile_id": "profile-oauth",
+            "name": "Work",
+            "auth_source": "oauth"
+        }));
+    });
+    let spy_dir = world.dir.join("spy");
+    let git_log = world.dir.join("out/git.log");
+    let real_git = Command::new("/usr/bin/which")
+        .arg("git")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_else(|| "/usr/bin/git".to_owned());
+    script(
+        &spy_dir.join("git"),
+        &format!(
+            "printf '%s\\n' \"$*\" >> {}\nexec {} \"$@\"",
+            git_log.display(),
+            real_git
+        ),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .args(["wt", "new", "no-real-claude", "--role", "console"])
+        .current_dir(&world.main)
+        .alone()
+        .env("RUSTERM_SOCKET", &world.app.socket)
+        .env("PATH", format!("{}:/usr/bin:/bin", spy_dir.display()))
+        .env("HOME", world.dir.join("home"))
+        .env("RUSTERM_CLAUDE", &launcher)
+        .output()
+        .unwrap();
+    if !system_has_claude {
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("Install Claude Code"), "{stderr}");
+        assert!(!world.app.methods().iter().any(|m| m == "tab.open"));
+        assert!(!git_log.exists(), "git should not have been called");
+    }
+}
+
+#[test]
+fn round2_point_3_wait_for_agent_pins_profile_id_on_tab_status() {
+    let world = World::new();
+    world.app.set(|s| {
+        s.program = "agy".into();
+        s.states = vec!["running"];
+        s.profile = Some(json!({
+            "profile_id": "profile-pin-status",
+            "name": "Work",
+            "auth_source": "native"
+        }));
+    });
+    script(
+        &world.dir.join("bin/agy"),
+        &format!(
+            "if [ \"$1\" = \"models\" ]; then\n\
+               printf 'gemini-helium-high\\tGemini Helium (High)\\n'\n\
+               exit 0\n\
+             fi\n\
+             {STAYS}"
+        ),
+    );
+    let req = Request {
+        name: "pin-status".into(),
+        role: Some("worker".into()),
+        ..Request::default()
+    };
+    world.run(&req).expect("role worker starts");
+    let status_reqs: Vec<_> = world
+        .app
+        .state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|r| r["method"] == "tab.status")
+        .cloned()
+        .collect();
+    assert!(!status_reqs.is_empty(), "expected at least one tab.status");
+    for req in status_reqs {
+        assert_eq!(
+            req["params"]["profile_id"], "profile-pin-status",
+            "tab.status must pin profile_id: {req}"
+        );
+    }
+}
+
+#[test]
+fn round2_point_5_model_flag_checked_offline_and_no_role_preserves_error_order() {
+    // `--role worker --model=-x` rejects offline before calling `profile.current`.
+    let world = World::new();
+    let req = Request {
+        name: "bad-model".into(),
+        role: Some("worker".into()),
+        model: Some("-x".into()),
+        ..Request::default()
+    };
+    let err = world.run(&req).expect_err("bad --model must fail");
+    assert!(err.contains("not a valid model"), "{err}");
+    assert!(
+        !world.app.methods().iter().any(|m| m == "profile.current"),
+        "{:?}",
+        world.app.methods()
+    );
+
+    // Without `--role`, bad cwd + bad agent reports `unknown agent` first (matching main).
+    let tab_world = World::new();
+    let missing = tab_world.dir.join("does-not-exist");
+    let tab_req = new_work::TabOpenRequest {
+        cwd: missing.to_str().unwrap().into(),
+        agent: Some("bogus".into()),
+        ..new_work::TabOpenRequest::default()
+    };
+    let err = new_work::open_in_folder(&tab_req, &tab_world.env())
+        .expect_err("bad agent must fail before cwd");
+    assert!(err.contains("unknown agent"), "{err}");
+}
+
+#[test]
+fn round2_point_6_reviewer_lost_tab_open_reply_reports_read_only_false() {
+    let world = World::new();
+    let plain = world.dir.join("plain");
+    fs::create_dir_all(&plain).unwrap();
+    world.app.set(|s| {
+        s.lost = true;
+    });
+    script(
+        &world.dir.join("bin/codex"),
+        &format!(
+            "if [ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ]; then\n\
+               printf '%s' '{{\"models\":[{{\"slug\":\"gpt-6.3-astra\",\"display_name\":\"Astra\",\"supported_reasoning_levels\":[{{\"effort\":\"persistent\"}}]}}]}}'\n\
+               exit 0\n\
+             fi\n\
+             {STAYS}"
+        ),
+    );
+    let out = program(
+        &world,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            plain.to_str().unwrap(),
+            "--role",
+            "reviewer",
+            "--json",
+        ],
+    )
+    .env(
+        "PATH",
+        format!("{}:/usr/bin:/bin", world.dir.join("bin").display()),
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stderr.contains("read_only: false"), "{stderr}");
+    let err_json: Value = serde_json::from_str(&stdout).expect("JSON on stdout");
+    assert_eq!(err_json["outcome"], "unknown", "{err_json}");
+    assert_eq!(err_json["read_only"], false, "{err_json}");
+    assert_eq!(err_json["role"], "reviewer", "{err_json}");
+}
