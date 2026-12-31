@@ -1,0 +1,1026 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rusterm #539 互動設計稿 — Tab Inspector（甲：可收合區塊 vs 乙：五個頁籤）</title>
+<style>
+  /* Theme tokens: Dark = exact src/look.rs & design/v0.9.5 */
+  :root, [data-theme="dark"] {
+    --stage-bg: #070d11;
+    --surface-lowest: #091115;
+    --surface: #0f1d23;
+    --dialog: #14252c;
+    --surface-high: #1a2f38;
+    --surface-hover: #213a45;
+    --secondary-container: #1e3a4a;
+    --on-secondary-container: #cde7f5;
+    --on-surface: #e1e8ec;
+    --on-surface-variant: #8b9da7;
+    --outline: #52646e;
+    --outline-subtle: #253944;
+    --primary: #38bdf8;
+    --primary-bright: #7dd3fc;
+    --primary-container: #123548;
+    --on-primary: #091115;
+    --waiting: #ffb95f;
+    --warning-container: #3a2a12;
+    --running: #38bdf8;
+    --done: #4ee6aa;
+    --done-container: #12302a;
+    --error: #ffb4ab;
+    --error-container: #4a181c;
+    --scrim: rgba(4, 9, 12, 0.56);
+    --focus-ring: rgba(56, 189, 248, 0.34);
+    --term-dim: #8b9da7;
+    --term-prompt: #7fd8dc;
+    --shadow-panel: -12px 0 36px rgba(0, 0, 0, 0.60);
+    --shadow-win: 0 24px 60px rgba(0, 0, 0, 0.54);
+    --font-ui: "Roboto Flex", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", "Hiragino Sans CNS", "Microsoft JhengHei", system-ui, sans-serif;
+    --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+  }
+
+  [data-theme="light"] {
+    --stage-bg: #e2e9ed;
+    --surface-lowest: #f7fafb;
+    --surface: #edf2f5;
+    --dialog: #ffffff;
+    --surface-high: #eaf0f3;
+    --surface-hover: #dde7ec;
+    --secondary-container: #dcecf5;
+    --on-secondary-container: #0c4a6e;
+    --on-surface: #132229;
+    --on-surface-variant: #475c67;
+    --outline: #8ca0aa;
+    --outline-subtle: #d2dee4;
+    --primary: #0369a1;
+    --primary-bright: #075985;
+    --primary-container: #e0f2fe;
+    --on-primary: #ffffff;
+    --waiting: #8a4b00;
+    --warning-container: #fff1db;
+    --running: #0369a1;
+    --done: #0f6246;
+    --done-container: #dcf5ec;
+    --error: #9f1d24;
+    --error-container: #fde8e8;
+    --scrim: rgba(19, 34, 41, 0.28);
+    --focus-ring: rgba(3, 105, 161, 0.26);
+    --term-dim: #475c67;
+    --term-prompt: #0b6e75;
+    --shadow-panel: -10px 0 30px rgba(19, 34, 41, 0.18);
+    --shadow-win: 0 20px 52px rgba(19, 34, 41, 0.16);
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    background: var(--stage-bg); color: var(--on-surface);
+    font-family: var(--font-ui);
+    -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+  }
+  body {
+    display: flex; flex-direction: column; align-items: center;
+    padding: 16px 16px 36px; gap: 14px;
+  }
+  button {
+    font-family: inherit; color: inherit; border: 0; background: transparent;
+    padding: 0; cursor: pointer; text-align: inherit;
+  }
+  button:disabled { cursor: not-allowed; }
+
+  /* Review toolbar */
+  .review-bar {
+    width: 1240px; max-width: 100%;
+    background: var(--surface); border: 1px solid var(--outline-subtle);
+    border-radius: 12px; padding: 12px 14px;
+    display: flex; flex-direction: column; gap: 9px;
+  }
+  .review-top {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .review-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .review-title h1 { margin: 0; font-size: 14.5px; font-weight: 500; }
+  .rev-pill {
+    font-size: 11px; font-weight: 500; padding: 2px 8px; border-radius: 999px;
+    background: var(--secondary-container); color: var(--on-secondary-container);
+  }
+  .rev-pill.pri { background: var(--primary-container); color: var(--primary-bright); }
+  .rev-pill.amber { background: var(--warning-container); color: var(--waiting); }
+  .review-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .ctrl-group {
+    display: inline-flex; align-items: center;
+    background: var(--dialog); border: 1px solid var(--outline-subtle);
+    border-radius: 8px; padding: 2px; gap: 2px;
+  }
+  .rev-btn {
+    font-size: 11.5px; line-height: 16px; padding: 4px 9px; border-radius: 6px;
+    color: var(--on-surface-variant); border: 1px solid transparent; white-space: nowrap;
+  }
+  .rev-btn:hover { color: var(--on-surface); background: var(--surface-high); }
+  .rev-btn.active {
+    background: var(--primary-container); color: var(--primary-bright);
+    border-color: var(--primary); font-weight: 500;
+  }
+  .state-tabs { display: flex; flex-wrap: wrap; gap: 5px; }
+  .state-summary {
+    font-size: 12px; line-height: 17px; color: var(--on-surface-variant);
+    padding: 7px 10px; border-radius: 8px; background: var(--dialog);
+    border-left: 3px solid var(--primary);
+  }
+  .state-summary strong { color: var(--on-surface); font-weight: 500; }
+
+  body.is-capture { padding: 0; background: var(--surface); }
+  body.is-capture .review-bar,
+  body.is-capture .en-table-card,
+  body.is-capture .stage-hint { display: none !important; }
+  body.is-capture .rusterm-window { border: 0; border-radius: 0; box-shadow: none; }
+  body.is-capture .compare-wrap,
+  body.is-capture .triple-wrap {
+    padding: 16px; border-radius: 0; border: 0; width: 100%; min-height: 100vh; align-content: start;
+  }
+
+  /* Window */
+  .rusterm-window {
+    width: 1240px; max-width: 100%; height: 740px;
+    background: var(--surface); border: 1px solid var(--outline-subtle);
+    border-radius: 14px; box-shadow: var(--shadow-win);
+    display: flex; flex-direction: column; overflow: hidden; position: relative;
+  }
+  .rusterm-window.is-narrow { width: 680px; height: 680px; }
+  .top-bar {
+    height: 44px; flex-shrink: 0; display: flex; align-items: center; gap: 10px;
+    padding: 0 14px; border-bottom: 1px solid var(--outline-subtle);
+  }
+  .traffic-lights { display: flex; gap: 7px; flex-shrink: 0; }
+  .tl { width: 11px; height: 11px; border-radius: 999px; }
+  .tl.c { background: #ff5f56; } .tl.m { background: #ffbd2e; } .tl.x { background: #27c93f; }
+  .ws-title { font-size: 13px; font-weight: 500; white-space: nowrap; }
+  .top-spacer { flex: 1; }
+  .top-chip {
+    display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px;
+    border-radius: 13px; font-size: 11.5px; font-weight: 500; white-space: nowrap;
+    background: var(--secondary-container); color: var(--on-secondary-container);
+  }
+  .top-chip.wait { background: var(--warning-container); color: var(--waiting); }
+  .dot-sm { width: 7px; height: 7px; border-radius: 999px; display: inline-block; flex-shrink: 0; }
+  .dot-sm.wait { background: var(--waiting); }
+  .dot-sm.run { background: var(--running); }
+  .dot-sm.done { background: var(--done); }
+  .dot-sm.calm { background: var(--on-secondary-container); }
+
+  .window-body { flex: 1; min-height: 0; display: flex; overflow: hidden; position: relative; }
+  .sidebar {
+    width: 204px; flex-shrink: 0; padding: 10px;
+    border-right: 1px solid var(--outline-subtle);
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .is-narrow .sidebar { display: none; }
+  .sb-kicker { font-size: 10.5px; font-weight: 500; color: var(--on-surface-variant); padding: 4px 8px 2px; }
+  .ws-item { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 12px; }
+  .ws-item.active { background: var(--secondary-container); color: var(--on-secondary-container); }
+  .ws-item-meta { flex: 1; min-width: 0; }
+  .ws-item-name { font-size: 12.5px; font-weight: 500; }
+  .ws-item-sub { font-size: 10.5px; color: var(--on-surface-variant); }
+  .ws-item.active .ws-item-sub { color: var(--on-secondary-container); }
+
+  .main-area {
+    flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; padding: 0 8px 8px;
+  }
+  .tab-bar { height: 40px; flex-shrink: 0; display: flex; align-items: center; gap: 4px; padding: 0 2px; }
+  .tab-chip {
+    position: relative; height: 32px; padding: 0 10px; border-radius: 8px;
+    display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500;
+    color: var(--on-surface-variant); white-space: nowrap;
+  }
+  .tab-chip.active { background: var(--surface-high); color: var(--on-surface); }
+  .tab-chip.active::after {
+    content: ""; position: absolute; left: 10px; right: 10px; bottom: 0; height: 3px;
+    border-radius: 1.5px; background: var(--primary);
+  }
+  .q-pill {
+    font-size: 10.5px; line-height: 15px; font-weight: 500; padding: 1px 6px; border-radius: 999px;
+    background: var(--secondary-container); color: var(--on-secondary-container);
+    font-variant-numeric: tabular-nums;
+  }
+  .q-pill.wait { background: var(--warning-container); color: var(--waiting); font-weight: 600; }
+
+  .workspace-split { flex: 1; min-height: 0; display: flex; gap: 8px; position: relative; }
+  .left-col { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  .context-row { height: 34px; flex-shrink: 0; display: flex; align-items: center; gap: 6px; padding: 0 4px; }
+  .ctx-path { font-family: var(--font-mono); font-size: 11px; color: var(--on-surface-variant); }
+  .ctx-chip { font-size: 10.5px; padding: 2px 7px; border-radius: 6px; background: var(--surface-high); }
+  .ctx-spacer { flex: 1; }
+  .ctx-insp-btn {
+    height: 26px; padding: 0 9px; border-radius: 13px;
+    background: var(--secondary-container); color: var(--on-secondary-container);
+    font-size: 11px; font-weight: 500; display: inline-flex; align-items: center; gap: 5px;
+  }
+  .terminal-pane {
+    flex: 1; min-height: 0; background: var(--surface-lowest);
+    border: 1px solid var(--outline-subtle); border-radius: 14px;
+    padding: 12px 14px; font-family: var(--font-mono); font-size: 12px; line-height: 18px;
+    display: flex; flex-direction: column;
+  }
+  .term-meta {
+    display: flex; justify-content: space-between; font-family: var(--font-ui); font-size: 11px;
+    color: var(--term-dim); padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--outline-subtle);
+  }
+  .t-dim { color: var(--term-dim); } .t-prompt { color: var(--term-prompt); } .t-done { color: var(--done); }
+  .t-wait { color: var(--waiting); }
+  .term-foot {
+    margin-top: auto; padding-top: 8px; border-top: 1px solid var(--outline-subtle);
+    font-family: var(--font-ui); font-size: 11px; color: var(--term-dim);
+    display: flex; justify-content: space-between;
+  }
+
+  .overlay-scrim { display: none; position: absolute; inset: 0; background: var(--scrim); border-radius: 12px; z-index: 15; }
+  .is-narrow .overlay-scrim { display: block; }
+
+  /* 320 px Inspector */
+  .inspector-pane {
+    width: 320px; max-width: calc(100% - 24px); flex-shrink: 0; min-height: 0;
+    background: var(--dialog); border: 1px solid var(--outline-subtle);
+    border-radius: 16px; display: flex; flex-direction: column; overflow: hidden;
+  }
+  .is-narrow .inspector-pane {
+    position: absolute; top: 0; right: 0; bottom: 0; z-index: 25;
+    box-shadow: var(--shadow-panel); border-color: var(--outline);
+  }
+  .insp-head { padding: 12px 12px 8px 14px; display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .insp-avatar {
+    width: 30px; height: 30px; border-radius: 15px; background: var(--surface-high);
+    display: inline-flex; align-items: center; justify-content: center; font-size: 13px; flex-shrink: 0;
+  }
+  .insp-title-col { flex: 1; min-width: 0; }
+  .insp-title { font-size: 13.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .insp-sub { font-size: 11px; color: var(--on-surface-variant); }
+  .insp-ret-btn {
+    display: none; height: 26px; padding: 0 9px; border-radius: 13px;
+    background: var(--secondary-container); color: var(--on-secondary-container);
+    font-size: 11px; font-weight: 500; flex-shrink: 0;
+  }
+  .is-narrow .insp-ret-btn { display: inline-flex; align-items: center; }
+  .insp-close-btn {
+    width: 28px; height: 28px; border-radius: 14px; color: var(--on-surface-variant);
+    display: inline-flex; align-items: center; justify-content: center; font-size: 15px; flex-shrink: 0;
+  }
+  .insp-status {
+    margin: 0 14px 10px; padding: 8px 11px; border-radius: 12px;
+    display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 500; flex-shrink: 0;
+    background: var(--secondary-container); color: var(--on-secondary-container);
+  }
+  .insp-status.wait { background: var(--warning-container); color: var(--waiting); }
+  .insp-status.muted { background: var(--surface-high); color: var(--on-surface-variant); }
+  .insp-status .st-time { margin-left: auto; font-size: 11px; font-weight: 400; }
+
+  /* Version B: 5-tab bar inside 320px */
+  .page-bar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 10px; gap: 2px; border-bottom: 1px solid var(--outline-subtle); flex-shrink: 0;
+  }
+  .page-bar.is-en { padding: 0 6px; gap: 1px; }
+  .page-tab {
+    position: relative; height: 32px; padding: 0 5px;
+    display: inline-flex; align-items: center; gap: 3px;
+    font-size: 11.5px; color: var(--on-surface-variant); white-space: nowrap;
+  }
+  .page-bar.is-en .page-tab { font-size: 10.5px; padding: 0 4px; gap: 2px; letter-spacing: -0.01em; }
+  .page-tab.active { color: var(--on-surface); font-weight: 500; }
+  .page-tab.active::after {
+    content: ""; position: absolute; left: 2px; right: 2px; bottom: 0; height: 3px;
+    border-radius: 1.5px; background: var(--primary);
+  }
+
+  .cnt-pill {
+    min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px;
+    font-size: 10px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center;
+    background: var(--secondary-container); color: var(--on-secondary-container);
+    font-variant-numeric: tabular-nums;
+  }
+  .cnt-pill.wait { background: var(--warning-container); color: var(--waiting); }
+
+  /* Scrollable body */
+  .insp-body {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px 12px;
+    display: flex; flex-direction: column; gap: 8px;
+    scrollbar-width: thin; scrollbar-color: rgba(139, 157, 167, 0.45) transparent;
+  }
+  .insp-body::-webkit-scrollbar { width: 6px; }
+  .insp-body::-webkit-scrollbar-thumb { background: rgba(139, 157, 167, 0.45); border-radius: 3px; }
+
+  /* Version A: Collapsible reorderable large sections */
+  .acc-sec {
+    background: var(--surface-high); border: 1px solid var(--outline-subtle);
+    border-radius: 12px; overflow: hidden; flex-shrink: 0;
+  }
+  .acc-sec.is-pinned { border-color: rgba(255, 185, 95, 0.55); }
+  .acc-sec.is-dragging {
+    border-color: var(--primary);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42), 0 0 0 2px var(--focus-ring);
+    opacity: 0.96;
+  }
+  .acc-sec.is-kbd-grabbed {
+    border-color: var(--primary-bright);
+    box-shadow: 0 0 0 2px var(--primary);
+  }
+  .acc-sec.is-empty {
+    background: transparent; border-style: dashed; border-color: var(--outline-subtle);
+  }
+  .drop-indicator {
+    height: 3px; border-radius: 2px; background: var(--primary);
+    box-shadow: 0 0 8px rgba(56, 189, 248, 0.65); flex-shrink: 0; margin: -2px 4px;
+  }
+  .acc-head {
+    width: 100%; display: flex; align-items: center; gap: 5px;
+    padding: 8px 10px; font-size: 12px; font-weight: 500; color: var(--on-surface);
+    background: var(--surface-high);
+  }
+  .acc-sec.is-empty .acc-head { background: transparent; color: var(--on-surface-variant); padding: 7px 10px; }
+  .acc-head.sticky { position: sticky; top: 0; z-index: 4; border-bottom: 1px solid var(--outline-subtle); }
+  .acc-drag {
+    color: var(--on-surface-variant); font-size: 11px; letter-spacing: -1px;
+    padding: 0 2px; cursor: grab;
+  }
+  .acc-drag.active { color: var(--primary); }
+  .acc-title-btn {
+    font-size: 12px; font-weight: 500; color: inherit;
+    display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+  }
+  .acc-meta {
+    margin-left: auto; display: inline-flex; align-items: center; gap: 4px;
+    font-size: 10.5px; color: var(--on-surface-variant); font-weight: 400; white-space: nowrap;
+  }
+  .acc-move {
+    width: 18px; height: 18px; border-radius: 4px; font-size: 10px; color: var(--on-surface-variant);
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .acc-move:hover:not(:disabled) { background: var(--dialog); color: var(--on-surface); }
+  .acc-body { padding: 2px 9px 9px; display: flex; flex-direction: column; gap: 6px; }
+  .acc-body.capped { max-height: 210px; overflow-y: auto; }
+  .acc-show-all {
+    padding: 5px 10px 8px; border-top: 1px solid var(--outline-subtle);
+    display: flex; align-items: center; justify-content: space-between; font-size: 11px;
+  }
+
+  /* Inner cards inside sections */
+  .inner-card {
+    background: var(--dialog); border: 1px solid var(--outline-subtle);
+    border-radius: 10px; padding: 8px 9px; display: flex; flex-direction: column; gap: 5px;
+  }
+  .inner-card.must { border-color: rgba(255, 185, 95, 0.45); }
+  .msg-head { display: flex; align-items: center; gap: 5px; font-size: 10.5px; }
+  .order-badge {
+    font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+    padding: 1px 5px; border-radius: 4px;
+    background: var(--secondary-container); color: var(--on-secondary-container);
+  }
+  .mono-sm { font-family: var(--font-mono); font-size: 11px; color: var(--on-surface); }
+  .muted-sm { font-size: 11px; line-height: 15px; color: var(--on-surface-variant); }
+  .body-sm { font-size: 12px; line-height: 17px; color: var(--on-surface); word-break: break-word; }
+  .body-sm.clamped {
+    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .calm-strip {
+    font-size: 11px; line-height: 15px; padding: 5px 7px; border-radius: 7px;
+    background: var(--secondary-container); color: var(--on-secondary-container);
+  }
+  .err-strip {
+    font-size: 11px; line-height: 15px; padding: 5px 7px; border-radius: 7px;
+    background: var(--error-container); color: var(--error);
+  }
+  .row-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .btn-pill {
+    height: 26px; padding: 0 10px; border-radius: 13px; font-size: 11px; font-weight: 500;
+    background: var(--secondary-container); color: var(--on-secondary-container);
+    display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+  }
+  .btn-pill.primary { background: var(--primary); color: var(--on-primary); }
+  .btn-pill.outline { background: transparent; border: 1px solid var(--outline); color: var(--on-surface); }
+  .link-btn { font-size: 11px; font-weight: 500; color: var(--primary); }
+
+  .st-badge {
+    font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px; white-space: nowrap;
+  }
+  .st-badge.delivered { background: var(--done-container); color: var(--done); }
+  .st-badge.taken { background: var(--primary-container); color: var(--primary-bright); }
+  .st-badge.withdrawn { background: var(--surface-high); color: var(--on-surface-variant); border: 1px solid var(--outline-subtle); }
+  .st-badge.failed { background: var(--error-container); color: var(--error); }
+
+  .kbd-tip {
+    padding: 7px 9px; border-radius: 9px;
+    background: var(--primary-container); border: 1px solid rgba(56, 189, 248, 0.4);
+    color: var(--on-secondary-container); font-size: 11px; line-height: 15px;
+  }
+  .kbd-chip {
+    font-family: var(--font-mono); font-size: 10px; padding: 1px 4px; border-radius: 4px;
+    background: var(--dialog); color: var(--primary-bright); border: 1px solid rgba(56, 189, 248, 0.35);
+  }
+  .filter-chips { display: flex; gap: 5px; flex-wrap: wrap; }
+  .f-chip {
+    font-size: 11px; padding: 2px 9px; border-radius: 999px;
+    background: var(--dialog); color: var(--on-surface-variant); border: 1px solid var(--outline-subtle);
+  }
+  .f-chip.active {
+    background: var(--secondary-container); color: var(--on-secondary-container); border-color: var(--primary);
+  }
+  .stat-row {
+    display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--on-surface);
+  }
+  .insp-foot {
+    padding: 8px 12px 10px; border-top: 1px solid var(--outline-subtle);
+    font-size: 10.5px; line-height: 15px; color: var(--on-surface-variant); flex-shrink: 0;
+  }
+
+  /* Comparison grids */
+  .compare-wrap {
+    width: 1240px; max-width: 100%;
+    background: var(--surface); border: 1px solid var(--outline-subtle);
+    border-radius: 14px; padding: 18px;
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px;
+  }
+  .triple-wrap {
+    width: 1240px; max-width: 100%;
+    background: var(--surface); border: 1px solid var(--outline-subtle);
+    border-radius: 14px; padding: 18px;
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px;
+  }
+  .compare-col {
+    background: var(--dialog); border: 1px solid var(--outline-subtle);
+    border-radius: 14px; padding: 13px; display: flex; flex-direction: column; gap: 9px;
+  }
+  .compare-col.rec { border-color: var(--primary); }
+  .compare-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .compare-head h3 { margin: 0; font-size: 13.5px; font-weight: 500; }
+  .mock-320 {
+    width: 320px; max-width: 100%; background: var(--surface);
+    border: 1px solid var(--outline); border-radius: 14px; overflow: hidden;
+  }
+  .compare-pros {
+    margin: 0; padding-left: 17px; font-size: 11.5px; line-height: 17px; color: var(--on-surface-variant);
+  }
+  .compare-pros strong { color: var(--on-surface); font-weight: 500; }
+
+  /* English Mapping Table */
+  .en-table-card {
+    width: 1240px; max-width: 100%;
+    background: var(--surface); border: 1px solid var(--outline-subtle);
+    border-radius: 12px; padding: 14px 16px; display: none;
+  }
+  .en-table-card.open { display: block; }
+  .en-table-card h2 { margin: 0 0 10px; font-size: 14px; font-weight: 500; }
+  .en-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .en-table th, .en-table td {
+    text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--outline-subtle); vertical-align: top;
+  }
+  .en-table th { color: var(--on-surface-variant); background: var(--dialog); font-weight: 500; }
+  .en-table code { font-family: var(--font-mono); font-size: 11.5px; color: var(--primary-bright); }
+  .stage-hint { font-size: 11.5px; color: var(--on-surface-variant); text-align: center; }
+</style>
+</head>
+<body data-theme="dark">
+
+<div class="review-bar" role="region" aria-label="設計稿狀態切換列">
+  <div class="review-top">
+    <div class="review-title">
+      <h1>#539 Tab Inspector — 甲：可收合區塊（主提案）vs 乙：五個頁籤（對照）</h1>
+      <span class="rev-pill">Rusterm 0.10.0 設計稿</span>
+      <span class="rev-pill pri">甲為主要提案</span>
+      <span class="rev-pill amber">待擁有者核准</span>
+    </div>
+    <div class="review-controls">
+      <div class="ctrl-group" role="group" aria-label="語言">
+        <button class="rev-btn active" data-lang="zh">中文</button>
+        <button class="rev-btn" data-lang="en">EN</button>
+      </div>
+      <div class="ctrl-group" role="group" aria-label="視窗寬度">
+        <button class="rev-btn active" data-layout="wide">一般寬度</button>
+        <button class="rev-btn" data-layout="narrow">窄視窗浮層</button>
+      </div>
+      <div class="ctrl-group" role="group" aria-label="外觀主題">
+        <button class="rev-btn active" data-theme-btn="dark">深色</button>
+        <button class="rev-btn" data-theme-btn="light">淺色</button>
+      </div>
+      <button class="rev-btn" id="toggle-en">英文對照表</button>
+    </div>
+  </div>
+  <div class="state-tabs" role="tablist" aria-label="切換狀態">
+    <button class="rev-btn active" data-state="all-expanded">甲：全部展開</button>
+    <button class="rev-btn" data-state="all-collapsed">甲：全部收合</button>
+    <button class="rev-btn" data-state="reorder-drag-kbd">甲：拖曳與鍵盤排序</button>
+    <button class="rev-btn" data-state="long-section">甲：某一段很長（1a vs 1b）</button>
+    <button class="rev-btn" data-state="must-pin-and-restore">甲：必須回答置頂與歸位</button>
+    <button class="rev-btn" data-state="messages-detail">甲：訊息區塊細節</button>
+    <button class="rev-btn" data-state="shell-tab">甲：Shell 分頁</button>
+    <button class="rev-btn" data-state="version-b-tabs">乙：五個頁籤（對照）</button>
+    <button class="rev-btn" data-state="compare-a-vs-b">甲 vs 乙 並列比較</button>
+  </div>
+  <div class="state-summary" id="state-summary"></div>
+</div>
+
+<div id="stage-host"></div>
+
+<p class="stage-hint">提示：甲版可直接點擊區塊標頭收合／展開，或按右側 ↑↓ 模擬鍵盤改順序；所有區塊順序與收合狀態為全域設定（跨分頁一致、重開後保留）。只有「必須回答」等待期間會暫時置頂展開。</p>
+
+<section class="en-table-card" id="en-table-card" aria-label="繁體中文與英文介面文字對照表">
+  <h2>介面文字英文對照表（App 介面以英文為主）</h2>
+  <table class="en-table">
+    <thead>
+      <tr><th style="width:30%;">台灣繁體中文（設計稿）</th><th style="width:34%;">English (App UI)</th><th>用途說明</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>概覽 · 程序 · 問答 · 訊息 · 排程</td><td><code>Overview · Processes · Questions · Messages · Loops</code></td><td>甲版五個可收合區塊 / 乙版五個頁籤</td></tr>
+      <tr><td>暫時置頂</td><td><code>Pinned</code></td><td>必須回答等待時暫時移到最上方</td></tr>
+      <tr><td>2 待送 / 1 等你 / 3 個程序 / 空</td><td><code>2 waiting / 1 waiting / 3 running / Empty</code></td><td>收合時仍顯示的狀態摘要</td></tr>
+      <tr><td>顯示全部（共 6 則）</td><td><code>Show all (6)</code></td><td>甲-1a 長區塊展開按鈕</td></tr>
+      <tr><td>待送訊息 / 收發紀錄</td><td><code>Queued messages / History</code></td><td>訊息區塊內的兩個子段</td></tr>
+      <tr><td>現在就插話送出</td><td><code>Send now (steer)</code></td><td>#510 part 3 插話按鈕位置</td></tr>
+      <tr><td>已等待超過 3 小時（這輪尚未結束）</td><td><code>Waiting over 3 h (turn still running)</code></td><td>久候平靜藍灰提示，不用琥珀</td></tr>
+      <tr><td>已送達 / 已取走 / 已撤回 / 失敗</td><td><code>Delivered / Taken / Withdrawn / Failed</code></td><td>歷史紀錄狀態</td></tr>
+      <tr><td>抓起區塊 → ↑↓ 移動 → Enter 放下</td><td><code>Space to grab → ↑↓ move → Enter drop</code></td><td>鍵盤改順序操作提示</td></tr>
+      <tr><td>收合的區塊不發出查詢</td><td><code>Collapsed sections pause queries</code></td><td>效能與背景請求邊界</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<script>
+(function() {
+  const STATE_INFO = {
+    "all-expanded": {
+      title: "甲：可收合區塊 — 全部展開（主要提案）",
+      desc: "整個 Tab Inspector 取消頁籤列，改為單欄五個可收合、可排序大區塊（概覽、程序、問答、訊息、排程）。所有狀態一眼可見，沒有 320 px 五個英文頁籤擠爆的問題。"
+    },
+    "all-collapsed": {
+      title: "甲：可收合區塊 — 全部收合",
+      desc: "每個區塊收合後仍保留一行清楚的標頭：名稱、數量與等待記號（例如「問答 · 1 等你」「訊息 · 3 待送」「程序 · 3 個程序」「排程 · 空」）。收合的區塊不發出任何背景查詢。"
+    },
+    "reorder-drag-kbd": {
+      title: "甲：拖曳與鍵盤改順序",
+      desc: "支援拖曳左側手把（⋮⋮）顯示藍色插入線，也支援鍵盤操作（聚焦手把後按 Space 抓起 → ↑↓ 移動 → Enter 放下）。排序與收合狀態是全域設定，套用到所有分頁並跨越重開保留。"
+    },
+    "long-section": {
+      title: "甲：某一段很長（1a 限高＋顯示全部 vs 1b 黏性標頭）",
+      desc: "比較兩種處理長區塊的方式：1a（推薦）設最大高度並附「顯示全部」，避免把下方區塊擠出畫面；1b 不限高但捲動時區塊標頭黏在頂部。"
+    },
+    "must-pin-and-restore": {
+      title: "甲：必須回答置頂展開與答完歸位（三階段時序）",
+      desc: "使用者原本把「問答」排在第三且收合；當「必須回答」出現時，它暫時移到最上方並自動展開；答完後自動回到原本第三位與收合狀態。其他區塊永不自行移動或展開。"
+    },
+    "messages-detail": {
+      title: "甲：訊息區塊細節（#510 + #539）",
+      desc: "完整呈現待送訊息佇列（#1 久候 3 小時以上平靜藍灰提醒、長訊息 3 行摺疊、#510 part 3 插話按鈕位置）與收發紀錄（全部／收到／寄出篩選，含已送達、已取走、已撤回、失敗附原因）。"
+    },
+    "shell-tab": {
+      title: "甲：Shell 分頁",
+      desc: "Shell 分頁只顯示適用的區塊（「概覽」「訊息」，有問題時才顯示「問答」），不出現「程序」與「排程」。"
+    },
+    "version-b-tabs": {
+      title: "乙：五個頁籤（對照方案）",
+      desc: "保留傳統頁籤列並塞入五頁（中文：概覽 · 程序 · 問答 · 訊息 · 排程；英文：Overview · Processes · Questions · Messages · Loops）。切換右上角「中文 / EN」可檢視 320 px 實測寬度。"
+    },
+    "compare-a-vs-b": {
+      title: "甲（可收合區塊，主提案）vs 乙（五個頁籤，對照）並列比較",
+      desc: "完整比較兩種 Inspector 結構的優缺點、未來擴充性與操作成本，協助擁有者決定。"
+    }
+  };
+
+  const TITLES = {
+    zh: { overview: "概覽", processes: "程序", questions: "問答", messages: "訊息", loops: "排程" },
+    en: { overview: "Overview", processes: "Processes", questions: "Questions", messages: "Messages", loops: "Loops" }
+  };
+
+  let ui = {
+    state: "all-expanded",
+    lang: "zh",
+    layout: "wide",
+    theme: "dark",
+    showEn: false,
+    histFilter: "all",
+    expandedLong: false,
+    order: ["overview", "processes", "questions", "messages", "loops"],
+    open: { overview: true, processes: true, questions: true, messages: true, loops: false }
+  };
+
+  function esc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function renderSectionBody(key, opts = {}) {
+    if (key === "overview") {
+      if (opts.isShell) {
+        return `
+          <div class="stat-row"><span>資料夾</span><span class="mono-sm">~/repos/rusterm</span></div>
+          <div class="stat-row"><span>Shell</span><span class="mono-sm">rush</span></div>
+        `;
+      }
+      return `
+        <div class="stat-row"><span>分支</span><span class="mono-sm">main</span></div>
+        <div class="stat-row"><span>變更</span><span>3 檔（<span style="color:var(--done);">+42</span> / <span style="color:var(--error);">-8</span>）</span></div>
+        <div class="stat-row"><span>資源</span><span class="muted-sm">3 程序 · 12% CPU · 410 MB</span></div>
+      `;
+    }
+    if (key === "processes") {
+      return `
+        <div class="inner-card"><div class="mono-sm">cargoq test --workspace</div><div class="muted-sm">02:14 · 8% CPU · 280 MB</div></div>
+        <div class="inner-card"><div class="mono-sm">rush --session</div><div class="muted-sm">18:40 · 1% CPU · 24 MB</div></div>
+      `;
+    }
+    if (key === "questions") {
+      if (opts.noQuestion) return `<div class="muted-sm">目前沒有等待回答的問題。</div>`;
+      return `
+        <div class="inner-card must">
+          <div class="msg-head">
+            <span class="q-pill wait" style="font-size:10px;">必須回答</span>
+            <span class="muted-sm">代理已停下</span>
+          </div>
+          <div class="body-sm">要刪除 14 筆舊的測試紀錄，還是先封存起來？</div>
+          <div class="row-actions">
+            <button class="btn-pill primary">前往選擇</button>
+          </div>
+        </div>
+      `;
+    }
+    if (key === "messages") {
+      const longBody = "已完成付款重構的初步測試，請確認：一、離線錯誤訊息是否清楚；二、資料庫遷移腳本能否安全回滾；三、docs/README.md 索引連結是否已同步。";
+      const histItems = [
+        { dir: "in", who: "rusterm:claude:console", time: "12:18", st: "delivered", stText: "已送達", text: "設計稿先不要提交，放到 work/design-0100/。" },
+        { dir: "in", who: "rusterm:agy:worker", time: "11:52", st: "taken", stText: "已取走", text: "已補齊淺色模式對比度驗證。" },
+        { dir: "out", who: "→ rusterm:codex:review", time: "11:40", st: "withdrawn", stText: "已撤回", text: "（寄出端已撤回）" },
+        { dir: "out", who: "→ rusterm:agy:old-tab", time: "11:05", st: "failed", stText: "失敗", text: "請協助跑無畫面截圖檢查。", err: "原因：目標分頁已關閉。" }
+      ].filter(x => ui.histFilter === "all" || (ui.histFilter === "in" && x.dir === "in") || (ui.histFilter === "out" && x.dir === "out"));
+
+      const queueHtml = `
+        <div class="muted-sm" style="font-weight:500;">待送訊息 · 3 則（依序送出）</div>
+        <div class="inner-card">
+          <div class="msg-head">
+            <span class="order-badge">#1</span>
+            <span class="mono-sm">claude:console</span>
+            <span class="muted-sm" style="margin-left:auto;color:var(--on-secondary-container);">3 小時 12 分</span>
+          </div>
+          <div class="body-sm ${ui.expandedLong ? "" : "clamped"}">${esc(longBody)}</div>
+          <div class="calm-strip">已等待超過 3 小時（這輪尚未結束）</div>
+          <div class="row-actions">
+            <button class="link-btn" data-act="toggle-long">${ui.expandedLong ? "收合" : "顯示更多"}</button>
+            <span style="flex:1;"></span>
+            <button class="btn-pill outline">現在就插話送出</button>
+          </div>
+        </div>
+        <div class="inner-card">
+          <div class="msg-head"><span class="order-badge">#2</span><span class="mono-sm">codex:review</span><span class="muted-sm" style="margin-left:auto;">18 分鐘</span></div>
+          <div class="body-sm">審查完畢：建議補上邊界條件測試。</div>
+        </div>
+        <div class="inner-card">
+          <div class="msg-head"><span class="order-badge">#3</span><span class="mono-sm">agy:docs</span><span class="muted-sm" style="margin-left:auto;">剛剛</span></div>
+          <div class="body-sm">docs/README.md 已更新。</div>
+        </div>
+      `;
+      if (!opts.withHistory) return queueHtml;
+      return `
+        ${queueHtml}
+        <div class="muted-sm" style="font-weight:500;margin-top:4px;">收發紀錄（${histItems.length} 筆）</div>
+        <div class="filter-chips">
+          <button class="f-chip ${ui.histFilter === "all" ? "active" : ""}" data-hf="all">全部</button>
+          <button class="f-chip ${ui.histFilter === "in" ? "active" : ""}" data-hf="in">收到</button>
+          <button class="f-chip ${ui.histFilter === "out" ? "active" : ""}" data-hf="out">寄出</button>
+        </div>
+        ${histItems.map(it => `
+          <div class="inner-card">
+            <div class="msg-head">
+              <span class="mono-sm">${esc(it.who)}</span>
+              <span class="st-badge ${it.st}">${esc(it.stText)}</span>
+              <span class="muted-sm" style="margin-left:auto;">${esc(it.time)}</span>
+            </div>
+            <div class="body-sm">${esc(it.text)}</div>
+            ${it.err ? `<div class="err-strip">${esc(it.err)}</div>` : ""}
+          </div>
+        `).join("")}
+      `;
+    }
+    return `<div class="muted-sm">目前沒有排程工作。</div>`;
+  }
+
+  function renderMetaBadge(key, opts = {}) {
+    if (key === "overview") return `<span>執行中</span>`;
+    if (key === "processes") return `<span>3 個程序</span>`;
+    if (key === "questions") {
+      if (opts.noQuestion) return `<span>空</span>`;
+      return `<span class="cnt-pill wait">1</span><span style="color:var(--waiting);">等你</span>`;
+    }
+    if (key === "messages") return `<span class="cnt-pill">3</span><span>3 待送</span>`;
+    return `<span>空</span>`;
+  }
+
+  function renderOneSection(key, opts = {}) {
+    const t = TITLES[ui.lang][key];
+    const isEmpty = (key === "loops") || (key === "questions" && opts.noQuestion);
+    const isOpen = !!opts.open && !isEmpty;
+    const cls = [
+      "acc-sec",
+      opts.pinned ? "is-pinned" : "",
+      opts.dragging ? "is-dragging" : "",
+      opts.kbdGrabbed ? "is-kbd-grabbed" : "",
+      isEmpty ? "is-empty" : ""
+    ].filter(Boolean).join(" ");
+
+    return `
+      <section class="${cls}">
+        <div class="acc-head ${opts.sticky ? "sticky" : ""}">
+          <span class="acc-drag ${opts.dragging || opts.kbdGrabbed ? "active" : ""}">⋮⋮</span>
+          <button class="acc-title-btn" data-sec-toggle="${key}">${isEmpty ? "·" : (isOpen ? "▾" : "▸")} ${esc(t)}</button>
+          ${opts.pinned ? `<span class="q-pill wait" style="font-size:10px;">暫時置頂</span>` : ""}
+          <span class="acc-meta">
+            ${renderMetaBadge(key, opts)}
+            ${opts.showArrows ? `<button class="acc-move" data-sec-move="${key}:-1">↑</button><button class="acc-move" data-sec-move="${key}:1">↓</button>` : ""}
+          </span>
+        </div>
+        ${isOpen ? `<div class="acc-body ${opts.capped ? "capped" : ""}">${renderSectionBody(key, opts)}</div>` : ""}
+        ${isOpen && opts.capped && key === "messages" ? `<div class="acc-show-all"><span></span><button class="link-btn">顯示全部（6）</button></div>` : ""}
+      </section>
+    `;
+  }
+
+  function renderVersionBTabBar(lang = ui.lang, isShell = false) {
+    const items = isShell
+      ? [{ id: "overview", label: lang === "en" ? "Overview" : "概覽" }, { id: "messages", label: lang === "en" ? "Messages" : "訊息", cnt: 3, active: true }]
+      : [
+          { id: "overview", label: TITLES[lang].overview },
+          { id: "processes", label: TITLES[lang].processes },
+          { id: "questions", label: TITLES[lang].questions, cnt: 1, wait: true },
+          { id: "messages", label: TITLES[lang].messages, cnt: 3, active: true },
+          { id: "loops", label: TITLES[lang].loops }
+        ];
+    return `
+      <div class="page-bar ${lang === "en" ? "is-en" : ""}" role="tablist">
+        ${items.map(it => `<span class="page-tab ${it.active ? "active" : ""}">${esc(it.label)}${it.cnt ? `<span class="cnt-pill ${it.wait ? "wait" : ""}">${it.cnt}</span>` : ""}</span>`).join("")}
+      </div>
+    `;
+  }
+
+  function renderTriplePinFlow() {
+    const stage1 = [
+      renderOneSection("overview", { open: false }),
+      renderOneSection("messages", { open: false }),
+      renderOneSection("questions", { open: false, noQuestion: true }),
+      renderOneSection("processes", { open: false }),
+      renderOneSection("loops", { open: false })
+    ].join("");
+
+    const stage2 = [
+      renderOneSection("questions", { open: true, pinned: true }),
+      renderOneSection("overview", { open: false }),
+      renderOneSection("messages", { open: false }),
+      renderOneSection("processes", { open: false }),
+      renderOneSection("loops", { open: false })
+    ].join("");
+
+    const stage3 = stage1;
+
+    return `
+      <div class="triple-wrap">
+        <div class="compare-col">
+          <div class="compare-head"><h3>1. 出現前（使用者原順序）</h3><span class="rev-pill">全域設定</span></div>
+          <div class="mock-320" style="padding:10px;display:flex;flex-direction:column;gap:7px;">${stage1}</div>
+          <div class="muted-sm">使用者把「問答」排在第三且收合；排序會跨分頁同步並跨越重開保留。</div>
+        </div>
+        <div class="compare-col rec">
+          <div class="compare-head"><h3>2. 必須回答出現（暫時置頂展開）</h3><span class="rev-pill amber">唯一例外</span></div>
+          <div class="mock-320" style="padding:10px;display:flex;flex-direction:column;gap:7px;">${stage2}</div>
+          <div class="muted-sm">只有「必須回答」會暫時移到最上方並展開；其他區塊都不會自行移動或展開。</div>
+        </div>
+        <div class="compare-col">
+          <div class="compare-head"><h3>3. 答完後（自動回到原順序）</h3><span class="rev-pill">恢復原狀</span></div>
+          <div class="mock-320" style="padding:10px;display:flex;flex-direction:column;gap:7px;">${stage3}</div>
+          <div class="muted-sm">回答完畢後，「問答」自動回到第三位並恢復原本的收合狀態。</div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderLongSectionCompare() {
+    const capCol = [
+      renderOneSection("questions", { open: true, pinned: true }),
+      renderOneSection("messages", { open: true, capped: true }),
+      renderOneSection("overview", { open: false }),
+      renderOneSection("processes", { open: false }),
+      renderOneSection("loops", { open: false })
+    ].join("");
+    const stickyCol = [
+      renderOneSection("questions", { open: true, pinned: true, sticky: true }),
+      renderOneSection("messages", { open: true, sticky: true }),
+      renderOneSection("overview", { open: false, sticky: true }),
+      renderOneSection("processes", { open: false, sticky: true })
+    ].join("");
+    return `
+      <div class="compare-wrap">
+        <div class="compare-col rec">
+          <div class="compare-head"><h3>甲-a：限高捲動 +「顯示全部」</h3><span class="rev-pill pri">推薦</span></div>
+          <div class="mock-320" style="padding:10px;display:flex;flex-direction:column;gap:7px;">${capCol}</div>
+          <ul class="compare-pros">
+            <li><strong>優點：</strong>單一長區塊不會把其他區塊擠出視窗，隨時看得到各段狀態與數量。</li>
+            <li><strong>缺點：</strong>需要多按一次「顯示全部」才能一次展開所有項目。</li>
+          </ul>
+        </div>
+        <div class="compare-col">
+          <div class="compare-head"><h3>甲-b：不限高 + 黏性區塊標頭</h3><span class="rev-pill">備選</span></div>
+          <div class="mock-320" style="padding:10px;max-height:460px;overflow-y:auto;display:flex;flex-direction:column;gap:7px;">${stickyCol}</div>
+          <ul class="compare-pros">
+            <li><strong>優點：</strong>一鏡到底瀏覽，捲動時當前區塊標頭固定在頂部。</li>
+            <li><strong>缺點：</strong>當某段有數十筆紀錄時，下方區塊要捲很久才能摸到。</li>
+          </ul>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderCompareAandB() {
+    const colA = [
+      renderOneSection("questions", { open: true, pinned: true }),
+      renderOneSection("messages", { open: true, capped: true }),
+      renderOneSection("overview", { open: false }),
+      renderOneSection("processes", { open: false }),
+      renderOneSection("loops", { open: false })
+    ].join("");
+    return `
+      <div class="compare-wrap">
+        <div class="compare-col rec">
+          <div class="compare-head"><h3>甲：可收合區塊（主要提案）</h3><span class="rev-pill pri">推薦</span></div>
+          <div class="mock-320" style="padding:10px;display:flex;flex-direction:column;gap:7px;">${colA}</div>
+          <ul class="compare-pros">
+            <li><strong>優點：</strong>不再被 320 px 五個頁籤卡死，中英文皆寬鬆好讀。</li>
+            <li><strong>優點：</strong>可同時看見「問答」「訊息」與「程序」狀態，收合區塊不發查詢。</li>
+            <li><strong>優點：</strong>使用者可自行排序，未來加入新功能（如 #502）不需重排頁籤列。</li>
+            <li><strong>注意：</strong>會調整 2026-12-29 頁籤順序與切換頁面的快捷鍵。</li>
+          </ul>
+        </div>
+        <div class="compare-col">
+          <div class="compare-head"><h3>乙：五個頁籤（對照方案）</h3><span class="rev-pill">對照</span></div>
+          <div class="mock-320">
+            <div class="insp-head"><div class="insp-avatar" style="color:var(--primary);">✦</div><div class="insp-title-col"><div class="insp-title">payment-refactor</div><div class="insp-sub">Claude Code</div></div></div>
+            ${renderVersionBTabBar("en", false)}
+            <div style="padding:10px;display:flex;flex-direction:column;gap:7px;">${renderSectionBody("messages")}</div>
+          </div>
+          <ul class="compare-pros">
+            <li><strong>優點：</strong>每頁享有完整高度，延續目前的操作習慣。</li>
+            <li><strong>缺點：</strong>五個英文頁籤加上數字記號在 320 px 內非常緊湊（<code>10.5 px</code>），幾乎沒有再加功能或較長翻譯的空間。</li>
+          </ul>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderWindow() {
+    const isNarrow = ui.layout === "narrow";
+    const s = ui.state;
+    const isShell = s === "shell-tab";
+    const isB = s === "version-b-tabs";
+
+    let bodyHtml = "";
+    let statusKind = isShell ? "muted" : "";
+    let statusText = isShell ? "等待輸入" : "執行中";
+
+    if (s === "all-expanded") {
+      bodyHtml = ui.order.map(k => renderOneSection(k, { open: k !== "loops", capped: k === "messages", showArrows: true })).join("");
+    } else if (s === "all-collapsed") {
+      bodyHtml = ui.order.map(k => renderOneSection(k, { open: false, showArrows: true })).join("");
+    } else if (s === "reorder-drag-kbd") {
+      bodyHtml = `
+        <div class="kbd-tip">拖曳 <span class="kbd-chip">⋮⋮</span> 或按 <span class="kbd-chip">Space</span> 抓起 → <span class="kbd-chip">↑↓</span> 移動 → <span class="kbd-chip">Enter</span> 放下</div>
+        ${renderOneSection("overview", { open: false, showArrows: true })}
+        <div class="drop-indicator"></div>
+        ${renderOneSection("messages", { open: false, dragging: true, showArrows: true })}
+        ${renderOneSection("questions", { open: false, showArrows: true })}
+        ${renderOneSection("processes", { open: false, kbdGrabbed: true, showArrows: true })}
+        ${renderOneSection("loops", { open: false, showArrows: true })}
+      `;
+    } else if (s === "messages-detail") {
+      bodyHtml = [
+        renderOneSection("messages", { open: true, withHistory: true }),
+        renderOneSection("overview", { open: false }),
+        renderOneSection("questions", { open: false })
+      ].join("");
+    } else if (s === "shell-tab") {
+      bodyHtml = [
+        renderOneSection("overview", { open: true, isShell: true }),
+        renderOneSection("messages", { open: true })
+      ].join("");
+    } else if (s === "version-b-tabs") {
+      bodyHtml = renderSectionBody("messages", { withHistory: false });
+    }
+
+    return `
+      <div class="rusterm-window ${isNarrow ? "is-narrow" : ""}">
+        <div class="top-bar">
+          <div class="traffic-lights"><span class="tl c"></span><span class="tl m"></span><span class="tl x"></span></div>
+          <span class="ws-title">Rusterm · 專案工作區</span>
+          <span class="top-spacer"></span>
+          <span class="top-chip wait"><span class="dot-sm wait"></span>等你 · 1</span>
+          <span class="top-chip"><span class="dot-sm calm"></span>待送 · 3</span>
+        </div>
+        <div class="window-body">
+          <aside class="sidebar">
+            <div class="sb-kicker">工作區</div>
+            <div class="ws-item active">
+              <span class="dot-sm run"></span>
+              <div class="ws-item-meta"><div class="ws-item-name">rusterm</div><div class="ws-item-sub">main · 3 個分頁</div></div>
+            </div>
+          </aside>
+          <main class="main-area">
+            <div class="tab-bar">
+              <div class="tab-chip active"><span class="dot-sm run"></span><span>${isShell ? "終端（Shell）" : "付款重構"}</span><span class="q-pill">3</span></div>
+              <div class="tab-chip"><span class="dot-sm wait"></span><span>資料庫遷移</span><span class="q-pill wait">等你</span></div>
+              <div class="tab-chip"><span class="dot-sm done"></span><span>文件同步</span></div>
+            </div>
+            <div class="workspace-split">
+              <div class="left-col">
+                <div class="context-row">
+                  <span class="ctx-path">~/repos/rusterm</span>
+                  <span class="ctx-chip">main</span>
+                  <span class="ctx-spacer"></span>
+                  <span class="ctx-insp-btn">Inspector</span>
+                </div>
+                <div class="terminal-pane">
+                  <div class="term-meta"><span>終端機</span><span>80×24</span></div>
+                  <div class="t-prompt">$ ${isShell ? "rush" : "cargoq test --workspace"}</div>
+                  <div class="t-dim">${isShell ? "Ready." : "Running unit tests..."}</div>
+                  <div class="t-done">${isShell ? "" : "test inspector::tests::keeps_order ... ok"}</div>
+                  <div class="term-foot"><span>~/repos/rusterm</span><span>80×24</span></div>
+                </div>
+              </div>
+              <div class="overlay-scrim"></div>
+              <aside class="inspector-pane" aria-label="Tab Inspector">
+                <div class="insp-head">
+                  <div class="insp-avatar" style="color:var(--primary);">${isShell ? ">" : "✦"}</div>
+                  <div class="insp-title-col">
+                    <div class="insp-title">${isShell ? "終端（Shell）" : "付款重構"}</div>
+                    <div class="insp-sub">${isShell ? "Shell · rush" : "Claude Code"}</div>
+                  </div>
+                  <button class="insp-ret-btn">返回</button>
+                  <button class="insp-close-btn">×</button>
+                </div>
+                <div class="insp-status ${statusKind}">
+                  <span class="dot-sm ${isShell ? "calm" : "run"}"></span>
+                  <span>${statusText}</span>
+                  <span class="st-time">4 分鐘</span>
+                </div>
+                ${isB ? renderVersionBTabBar(ui.lang, isShell) : ""}
+                <div class="insp-body">${bodyHtml}</div>
+              </aside>
+            </div>
+          </main>
+        </div>
+      </div>
+    `;
+  }
+
+  function render() {
+    document.body.dataset.theme = ui.theme;
+    const info = STATE_INFO[ui.state] || STATE_INFO["all-expanded"];
+    document.getElementById("state-summary").innerHTML = `<strong>${esc(info.title)}：</strong>${esc(info.desc)}`;
+    document.querySelectorAll("[data-state]").forEach(b => b.classList.toggle("active", b.dataset.state === ui.state));
+    document.querySelectorAll("[data-lang]").forEach(b => b.classList.toggle("active", b.dataset.lang === ui.lang));
+    document.querySelectorAll("[data-layout]").forEach(b => b.classList.toggle("active", b.dataset.layout === ui.layout));
+    document.querySelectorAll("[data-theme-btn]").forEach(b => b.classList.toggle("active", b.dataset.themeBtn === ui.theme));
+    document.getElementById("toggle-en").classList.toggle("active", ui.showEn);
+    document.getElementById("en-table-card").classList.toggle("open", ui.showEn);
+
+    const host = document.getElementById("stage-host");
+    if (ui.state === "must-pin-and-restore") host.innerHTML = renderTriplePinFlow();
+    else if (ui.state === "long-section") host.innerHTML = renderLongSectionCompare();
+    else if (ui.state === "compare-a-vs-b") host.innerHTML = renderCompareAandB();
+    else host.innerHTML = renderWindow();
+  }
+
+  document.addEventListener("click", e => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    if (b.dataset.state) { ui.state = b.dataset.state; render(); return; }
+    if (b.dataset.lang) { ui.lang = b.dataset.lang; render(); return; }
+    if (b.dataset.layout) { ui.layout = b.dataset.layout; render(); return; }
+    if (b.dataset.themeBtn) { ui.theme = b.dataset.themeBtn; render(); return; }
+    if (b.id === "toggle-en") { ui.showEn = !ui.showEn; render(); return; }
+    if (b.dataset.hf) { ui.histFilter = b.dataset.hf; render(); return; }
+    if (b.dataset.act === "toggle-long") { ui.expandedLong = !ui.expandedLong; render(); return; }
+    if (b.dataset.secMove) {
+      const [k, d] = b.dataset.secMove.split(":");
+      const idx = ui.order.indexOf(k);
+      const next = idx + Number(d);
+      if (next >= 0 && next < ui.order.length) {
+        ui.order.splice(idx, 1);
+        ui.order.splice(next, 0, k);
+        render();
+      }
+    }
+  });
+
+  const p = new URLSearchParams(location.search);
+  if (p.get("state") && STATE_INFO[p.get("state")]) ui.state = p.get("state");
+  if (["zh", "en"].includes(p.get("lang"))) ui.lang = p.get("lang");
+  if (["wide", "narrow"].includes(p.get("layout"))) ui.layout = p.get("layout");
+  if (["dark", "light"].includes(p.get("theme"))) ui.theme = p.get("theme");
+  if (p.get("capture") === "1") document.body.classList.add("is-capture");
+  if (p.get("en") === "1") ui.showEn = true;
+  render();
+})();
+</script>
+</body>
+</html>
