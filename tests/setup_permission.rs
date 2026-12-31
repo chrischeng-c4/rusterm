@@ -597,7 +597,9 @@ fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
         &["git"],
         &["gh", "pr"],
         &["gh", "issue"],
-        &["gh", "run"],
+        &["gh", "run", "view"],
+        &["gh", "run", "list"],
+        &["gh", "run", "watch"],
         &["gh", "search"],
         &["gh", "release", "list"],
         &["gh", "release", "view"],
@@ -605,9 +607,16 @@ fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
     ] {
         assert!(has(allow, Decision::Allow), "missing allow rule {allow:?}");
     }
+    // Finding 7: gh run must NOT be allowed wholesale (cancel/delete/rerun).
+    assert!(
+        !has(&["gh", "run"], Decision::Allow),
+        "gh run must be narrowed to view, list, and watch"
+    );
     for ask in [
         &["git", "tag"][..],
         &["git", "push", "--tags"],
+        &["git", "push", "--mirror"],
+        &["git", "push", "--prune"],
         &["git", "push", "--force"],
         &["git", "push", "--force-with-lease"],
         &["git", "push", "-f"],
@@ -618,6 +627,9 @@ fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
         &["gh", "release", "delete"],
         &["gh", "workflow", "run"],
         &["cargo", "publish"],
+        &["cargo", "+stable", "publish"],
+        &["cargo", "+beta", "publish"],
+        &["cargo", "+nightly", "publish"],
         &["rusterm", "update"],
         &["./scripts/bundle-app.sh"],
         &["gh", "pr", "merge"],
@@ -625,6 +637,23 @@ fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
         &["gh", "issue", "delete"],
     ] {
         assert!(has(ask, Decision::Ask), "missing ask rule {ask:?}");
+    }
+    // Finding 6: Claude globs for #546-named forms.
+    let claude_ask = claude_ask_rules();
+    for expected in [
+        "Bash(git push * --mirror)",
+        "Bash(git push * --prune)",
+        "Bash(git push * refs/tags/*)",
+        "Bash(git push * tag *)",
+        "Bash(git push --force-with-lease=*)",
+        "Bash(git push * --force-with-lease=*)",
+        "Bash(cargo +* publish)",
+        "Bash(cargo +* publish *)",
+    ] {
+        assert!(
+            claude_ask.iter().any(|r| r == expected),
+            "missing Claude ask rule {expected}"
+        );
     }
 
     // Check against real codex execpolicy if installed on PATH.
@@ -676,9 +705,16 @@ fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
     for (cmd, expected) in [
         (&["cargo", "test"][..], "allow"),
         (&["cargo", "publish"][..], "prompt"),
+        (&["cargo", "+stable", "publish"][..], "prompt"),
         (&["git", "push", "origin", "main"][..], "allow"),
+        (&["git", "push", "--mirror", "origin"][..], "prompt"),
+        (&["git", "push", "--prune", "origin"][..], "prompt"),
         (&["git", "push", "--force", "origin", "main"][..], "prompt"),
         (&["git", "push", "origin", "main", "--force"][..], "allow"),
+        (&["gh", "run", "view", "1"][..], "allow"),
+        (&["gh", "run", "list"][..], "allow"),
+        (&["gh", "run", "watch", "1"][..], "allow"),
+        (&["gh", "run", "cancel", "1"][..], "prompt"),
         (&["gh", "pr", "view", "1"][..], "allow"),
         (&["gh", "pr", "merge", "1"][..], "prompt"),
         (&["rusterm", "tab", "list"][..], "allow"),
@@ -717,7 +753,7 @@ fn real_claude_and_agy_accept_generated_settings_in_temp_home() {
     assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
 
     if let Some(claude_bin) = find_bin("claude") {
-        let out = Command::new(claude_bin)
+        let out = Command::new(&claude_bin)
             .alone()
             .env("HOME", &env.home)
             .env("CLAUDE_CONFIG_DIR", env.home.join(".claude"))
@@ -732,6 +768,10 @@ fn real_claude_and_agy_accept_generated_settings_in_temp_home() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(
+            combined.contains("Not logged in"),
+            "claude did not reach auth check (may have exited early): {combined}"
+        );
+        assert!(
             !combined.contains("settings entries were skipped"),
             "claude rejected settings: {combined}"
         );
@@ -739,10 +779,32 @@ fn real_claude_and_agy_accept_generated_settings_in_temp_home() {
             !combined.contains("Invalid settings"),
             "claude rejected settings: {combined}"
         );
+
+        // Negative control: verify Claude actually flags invalid settings.
+        let bad = root.join("bad-claude.json");
+        fs::write(&bad, r#"{"permissions":{"allow":[123]}}"#).unwrap();
+        let bad_out = Command::new(&claude_bin)
+            .alone()
+            .env("HOME", &env.home)
+            .env("CLAUDE_CONFIG_DIR", env.home.join(".claude"))
+            .args(["--settings"])
+            .arg(&bad)
+            .args(["-p", "hi"])
+            .output()
+            .unwrap();
+        let bad_combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&bad_out.stdout),
+            String::from_utf8_lossy(&bad_out.stderr)
+        );
+        assert!(
+            bad_combined.contains("settings entries were skipped"),
+            "claude negative control did not report invalid entry: {bad_combined}"
+        );
     }
 
     if let Some(agy_bin) = find_bin("agy") {
-        let out = Command::new(agy_bin)
+        let out = Command::new(&agy_bin)
             .alone()
             .env("HOME", &env.home)
             .args(["--settings"])
@@ -756,6 +818,10 @@ fn real_claude_and_agy_accept_generated_settings_in_temp_home() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(
+            combined.contains("authentication required"),
+            "agy did not reach auth check (may have exited early): {combined}"
+        );
+        assert!(
             !combined.contains("invalid value for setting"),
             "agy rejected settings: {combined}"
         );
@@ -763,5 +829,353 @@ fn real_claude_and_agy_accept_generated_settings_in_temp_home() {
             !combined.contains("reading --settings"),
             "agy could not read settings: {combined}"
         );
+
+        // Negative control: verify agy actually rejects invalid settings.
+        let bad = root.join("bad-agy.json");
+        fs::write(&bad, r#"{"permissions":{"allow":[123]}}"#).unwrap();
+        let bad_out = Command::new(&agy_bin)
+            .alone()
+            .env("HOME", &env.home)
+            .args(["--settings"])
+            .arg(&bad)
+            .args(["-p", "hi", "--print-timeout", "2s"])
+            .output()
+            .unwrap();
+        let bad_combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&bad_out.stdout),
+            String::from_utf8_lossy(&bad_out.stderr)
+        );
+        assert!(
+            bad_combined.contains("invalid value for setting"),
+            "agy negative control did not report invalid entry: {bad_combined}"
+        );
     }
+}
+
+// --- Review findings (#548) ---
+
+/// Helper that modifies a file right when the confirmation prompt is read.
+struct MutatingInput<F: FnOnce()> {
+    answer: Cursor<Vec<u8>>,
+    hook: Option<F>,
+}
+
+impl<F: FnOnce()> std::io::Read for MutatingInput<F> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(hook) = self.hook.take() {
+            hook();
+        }
+        self.answer.read(buf)
+    }
+}
+
+impl<F: FnOnce()> std::io::BufRead for MutatingInput<F> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if let Some(hook) = self.hook.take() {
+            hook();
+        }
+        self.answer.fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.answer.consume(amt);
+    }
+}
+
+#[test]
+fn finding_1_concurrent_change_during_confirm_is_not_overwritten_on_apply_or_undo() {
+    let root = fresh_root("f1-concurrent");
+    let env = make_env(&root, &["claude", "agy", "codex"]);
+
+    fs::create_dir_all(claude_path(&env).parent().unwrap()).unwrap();
+    let initial = r#"{"permissions":{"allow":["Bash(initial *)"]}}"#;
+    fs::write(claude_path(&env), initial).unwrap();
+
+    let concurrent = r#"{"permissions":{"allow":["Bash(initial *)","Bash(concurrent *)"]}}"#;
+    let target = claude_path(&env);
+    let mut input = MutatingInput {
+        answer: Cursor::new(b"y\n".to_vec()),
+        hook: Some(|| {
+            fs::write(&target, concurrent).unwrap();
+        }),
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&apply_opts(), &env, &mut input, &mut out, &mut err);
+    assert_eq!(code, 1, "concurrent modification must fail that agent");
+    assert_eq!(
+        fs::read_to_string(claude_path(&env)).unwrap(),
+        concurrent,
+        "concurrent edit must not be overwritten"
+    );
+    // Other agents still succeeded.
+    assert!(agy_path(&env).is_file());
+    assert!(codex_path(&env).is_file());
+
+    // Undo must also refuse to delete/overwrite a file changed during confirm.
+    let agy_target = agy_path(&env);
+    let modified_agy = r#"{"user":"edited-during-undo-prompt"}"#;
+    let mut undo_input = MutatingInput {
+        answer: Cursor::new(b"y\n".to_vec()),
+        hook: Some(|| {
+            fs::write(&agy_target, modified_agy).unwrap();
+        }),
+    };
+    let undo_opts = Options {
+        agent: Some(Agent::Agy),
+        mode: Mode::Undo,
+        dry_run: false,
+        json: false,
+    };
+    let (mut uout, mut uerr) = (Vec::new(), Vec::new());
+    let ucode = run(&undo_opts, &env, &mut undo_input, &mut uout, &mut uerr);
+    assert_eq!(ucode, 1, "concurrent edit during undo must fail");
+    assert_eq!(
+        fs::read_to_string(agy_path(&env)).unwrap(),
+        modified_agy,
+        "undo must not delete or overwrite a file edited during confirmation"
+    );
+}
+
+#[test]
+fn finding_2_undo_verifies_backup_integrity_before_restoring() {
+    let root = fresh_root("f2-backup-sha");
+    let env = make_env(&root, &["claude"]);
+
+    fs::create_dir_all(claude_path(&env).parent().unwrap()).unwrap();
+    let orig = "{\n  \"keep\": true,\n  \"permissions\": {\n    \"allow\": [\"Bash(user-rule *)\"]\n  }\n}\n";
+    fs::write(claude_path(&env), orig).unwrap();
+
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+
+    // Corrupt/truncate the backup file.
+    let manifest_path = env.home.join(".rusterm/setup-permission.json");
+    let manifest: Value = read_json(&manifest_path);
+    let backup = PathBuf::from(manifest["entries"]["claude"]["backup_path"].as_str().unwrap());
+    fs::write(&backup, "").unwrap();
+
+    let undo = Options {
+        agent: Some(Agent::Claude),
+        mode: Mode::Undo,
+        dry_run: false,
+        json: false,
+    };
+    let (code, out, err) = run_cmd(&undo, &env, "y\n");
+    assert_eq!(code, 0, "out={out}\nerr={err}");
+    // Must fall back to surgical removal instead of restoring empty backup!
+    let after: Value = read_json(&claude_path(&env));
+    assert_eq!(after["keep"], true);
+    assert!(strs(&after["permissions"]["allow"]).contains(&"Bash(user-rule *)".to_owned()));
+}
+
+#[test]
+fn finding_3_unwritable_manifest_dir_prevents_any_config_change() {
+    let root = fresh_root("f3-manifest-ro");
+    let env = make_env(&root, &["claude", "agy", "codex"]);
+
+    let manifest_dir = env.home.join(".rusterm");
+    fs::create_dir_all(&manifest_dir).unwrap();
+    let mut perms = fs::metadata(&manifest_dir).unwrap().permissions();
+    perms.set_mode(0o500);
+    fs::set_permissions(&manifest_dir, perms).unwrap();
+
+    let (code, _out, err) = run_cmd(&apply_opts(), &env, "y\n");
+    // Restore permissions so temp dir cleanup succeeds.
+    let mut restore = fs::metadata(&manifest_dir).unwrap().permissions();
+    restore.set_mode(0o700);
+    fs::set_permissions(&manifest_dir, restore).unwrap();
+
+    assert_eq!(code, 1, "unwritable manifest dir must fail; err={err}");
+    assert!(!claude_path(&env).exists(), "claude must not be written");
+    assert!(!agy_path(&env).exists(), "agy must not be written");
+    assert!(!codex_path(&env).exists(), "codex must not be written");
+}
+
+#[test]
+fn finding_4_broken_codex_rules_and_invalid_json_deny_are_untouched() {
+    let root = fresh_root("f4-broken");
+    let env = make_env(&root, &["claude", "agy", "codex"]);
+
+    // Broken permissions.deny in Claude.
+    fs::create_dir_all(claude_path(&env).parent().unwrap()).unwrap();
+    let bad_claude = r#"{"permissions":{"deny":[123]}}"#;
+    fs::write(claude_path(&env), bad_claude).unwrap();
+
+    // Truncated prefix_rule( in Codex.
+    fs::create_dir_all(codex_path(&env).parent().unwrap()).unwrap();
+    let bad_codex = "prefix_rule(pattern = [\"echo\"],\n";
+    fs::write(codex_path(&env), bad_codex).unwrap();
+
+    let (code, _out, err) = run_cmd(&apply_opts(), &env, "y\n");
+    assert_eq!(code, 1, "broken files must fail; err={err}");
+    assert_eq!(fs::read_to_string(claude_path(&env)).unwrap(), bad_claude);
+    assert_eq!(fs::read_to_string(codex_path(&env)).unwrap(), bad_codex);
+    // agy is valid (missing) and still succeeds.
+    assert!(agy_path(&env).is_file());
+}
+
+#[test]
+fn finding_5_parent_dir_symlink_and_hardlink_are_refused_and_file_mode_preserved() {
+    let root = fresh_root("f5-links-mode");
+    let env = make_env(&root, &["claude", "agy", "codex"]);
+
+    // Claude parent dir `.claude` is a symlink to another directory.
+    let elsewhere = root.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    symlink(&elsewhere, env.home.join(".claude")).unwrap();
+
+    // agy file is hard-linked to another file.
+    fs::create_dir_all(agy_path(&env).parent().unwrap()).unwrap();
+    let shared = root.join("shared-agy.json");
+    fs::write(&shared, "{}\n").unwrap();
+    fs::hard_link(&shared, agy_path(&env)).unwrap();
+
+    // Codex parent dir exists and is a regular dir; existing file has mode 0644.
+    fs::create_dir_all(codex_path(&env).parent().unwrap()).unwrap();
+    fs::write(codex_path(&env), "# existing\n").unwrap();
+    fs::set_permissions(codex_path(&env), fs::Permissions::from_mode(0o644)).unwrap();
+
+    let (code, _out, err) = run_cmd(&apply_opts(), &env, "y\n");
+    assert_eq!(code, 1, "symlink parent and hardlink must fail; err={err}");
+    assert!(!elsewhere.join("settings.json").exists());
+    assert_eq!(fs::read_to_string(&shared).unwrap(), "{}\n");
+    assert!(codex_path(&env).is_file());
+    let mode = fs::metadata(codex_path(&env)).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644, "existing file mode must be preserved");
+}
+
+#[test]
+fn finding_8_reapply_after_removing_one_rule_merges_manifest_for_full_undo() {
+    let root = fresh_root("f8-merge-manifest");
+    let env = make_env(&root, &["claude"]);
+
+    fs::create_dir_all(claude_path(&env).parent().unwrap()).unwrap();
+    fs::write(claude_path(&env), r#"{"permissions":{"allow":["Bash(pre *)"]}}"#).unwrap();
+
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+
+    // User adds their own rule and removes one Rusterm-added rule.
+    let mut claude = read_json(&claude_path(&env));
+    let allow = claude["permissions"]["allow"].as_array_mut().unwrap();
+    allow.retain(|v| v.as_str() != Some("Bash(git *)"));
+    allow.push(Value::String("Bash(mid-edit *)".to_owned()));
+    fs::write(
+        claude_path(&env),
+        serde_json::to_string_pretty(&claude).unwrap(),
+    )
+    .unwrap();
+
+    // Re-apply adds back only Bash(git *).
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+
+    // Undo must remove ALL rules Rusterm added across both runs, while keeping pre and mid-edit!
+    let undo = Options {
+        agent: Some(Agent::Claude),
+        mode: Mode::Undo,
+        dry_run: false,
+        json: false,
+    };
+    assert_eq!(run_cmd(&undo, &env, "y\n").0, 0);
+    let after = strs(&read_json(&claude_path(&env))["permissions"]["allow"]);
+    assert!(after.contains(&"Bash(pre *)".to_owned()));
+    assert!(after.contains(&"Bash(mid-edit *)".to_owned()));
+    for rule in claude_allow_rules() {
+        assert!(
+            !after.contains(&rule),
+            "rule {rule} from first run should have been removed on undo"
+        );
+    }
+}
+
+#[test]
+fn finding_9_codex_undo_preserves_crlf_and_removes_added_header() {
+    let root = fresh_root("f9-codex-crlf");
+    let env = make_env(&root, &["codex"]);
+
+    fs::create_dir_all(codex_path(&env).parent().unwrap()).unwrap();
+    let orig = "# user rule\r\nprefix_rule(pattern = [\"echo\"], decision = \"allow\")";
+    fs::write(codex_path(&env), orig).unwrap();
+
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+
+    // User appends a new rule afterward (forcing surgical undo instead of backup restore).
+    let mut after_apply = fs::read_to_string(codex_path(&env)).unwrap();
+    after_apply.push_str("prefix_rule(pattern = [\"ls\"], decision = \"allow\")\r\n");
+    fs::write(codex_path(&env), &after_apply).unwrap();
+
+    let undo = Options {
+        agent: Some(Agent::Codex),
+        mode: Mode::Undo,
+        dry_run: false,
+        json: false,
+    };
+    assert_eq!(run_cmd(&undo, &env, "y\n").0, 0);
+    let after_undo = fs::read_to_string(codex_path(&env)).unwrap();
+    assert!(!after_undo.contains("Managed by rusterm setup permission"));
+    assert!(after_undo.contains("# user rule\r\n"));
+    assert!(after_undo.contains("prefix_rule(pattern = [\"echo\"], decision = \"allow\")"));
+    assert!(after_undo.contains("prefix_rule(pattern = [\"ls\"], decision = \"allow\")\r\n"));
+}
+
+#[test]
+fn finding_10_json_write_mode_shows_plan_and_limits_before_prompt_and_undo_includes_limits() {
+    let root = fresh_root("f10-json-preview");
+    let env = make_env(&root, &["claude"]);
+
+    let opts = Options {
+        agent: Some(Agent::Claude),
+        mode: Mode::Apply,
+        dry_run: false,
+        json: true,
+    };
+    // Decline right away: stderr must already have shown the preview and known limits before prompt!
+    let (code, _out, err) = run_cmd(&opts, &env, "n\n");
+    assert_eq!(code, 1);
+    assert!(err.contains("Apply these changes?"), "err={err}");
+    assert!(err.contains("claude"), "err={err}");
+    assert!(err.contains("known_limits"), "err={err}");
+
+    // Apply, then test undo includes known limits in both text and JSON.
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+    let undo_text = Options {
+        agent: Some(Agent::Claude),
+        mode: Mode::Undo,
+        dry_run: true,
+        json: false,
+    };
+    let (uc, uo, _) = run_cmd(&undo_text, &env, "");
+    assert_eq!(uc, 0);
+    for limit in KNOWN_LIMITS {
+        assert!(uo.contains(limit), "missing limit {limit:?} in undo output: {uo}");
+    }
+    let undo_json = Options {
+        agent: Some(Agent::Claude),
+        mode: Mode::Undo,
+        dry_run: true,
+        json: true,
+    };
+    let (ujc, ujo, _) = run_cmd(&undo_json, &env, "");
+    assert_eq!(ujc, 0);
+    let parsed: Value = serde_json::from_str(&ujo).unwrap();
+    assert_eq!(
+        parsed["known_limits"].as_array().unwrap().len(),
+        KNOWN_LIMITS.len()
+    );
+}
+
+#[test]
+fn finding_11_refuses_write_when_result_exceeds_size_limit() {
+    let root = fresh_root("f11-size-limit");
+    let env = make_env(&root, &["codex"]);
+
+    fs::create_dir_all(codex_path(&env).parent().unwrap()).unwrap();
+    // Just below 1 MiB so reading passes, but adding Rusterm's rules crosses 1 MiB.
+    let pad_len = (1 << 20) - 64;
+    let big = format!("# {}\n", "a".repeat(pad_len - 3));
+    assert!(big.len() <= (1 << 20));
+    fs::write(codex_path(&env), &big).unwrap();
+
+    let (code, _out, err) = run_cmd(&apply_opts(), &env, "y\n");
+    assert_eq!(code, 1, "oversized result must be refused; err={err}");
+    assert_eq!(fs::read_to_string(codex_path(&env)).unwrap(), big);
 }
