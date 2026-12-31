@@ -4525,7 +4525,10 @@ fn wt_new_and_tab_open_role_planner_launch_claude_opus_high_and_report_read_only
     );
     let tab_args = tab_world.args();
     assert!(tab_args.iter().any(|a| a == "--model=opus"), "{tab_args:?}");
-    assert!(tab_args.iter().any(|a| a == "--effort=high"), "{tab_args:?}");
+    assert!(
+        tab_args.iter().any(|a| a == "--effort=high"),
+        "{tab_args:?}"
+    );
 
     // 3. Profile override and flag override apply in the same order as other roles.
     let ov_world = World::new();
@@ -4566,8 +4569,8 @@ fn wt_new_and_tab_open_role_planner_launch_claude_opus_high_and_report_read_only
     let fail_dir = fail_world.dir.join("fail");
     fs::create_dir_all(&fail_dir).unwrap();
     fail_world.app.set(|s| {
-        s.program = "claude".into();
-        s.states = vec!["running"];
+        s.program = "shell".into();
+        s.states = vec!["idle"];
     });
     script(&fail_world.dir.join("bin/claude"), "exit 1");
     let out = program(

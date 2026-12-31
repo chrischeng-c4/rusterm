@@ -2611,15 +2611,31 @@ fn profile_roles_read_set_reset_and_running_tabs_stay_untouched() {
     assert_eq!(planner_reset["roles"]["planner"]["read_only"], false);
 
     // CLI text output of `rusterm profile roles` lists all four roles.
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let code = rusterm::cli::run_with_io(
-        &["rusterm".into(), "profile".into(), "roles".into()],
-        &win.socket,
-        None,
-        &mut stdout,
-        &mut stderr,
-    );
+    let sock = win.socket.clone();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = rusterm::cli::run_with_io(
+            &["rusterm".into(), "profile".into(), "roles".into()],
+            &sock,
+            None,
+            &mut stdout,
+            &mut stderr,
+        );
+        let _ = tx.send((code, stdout, stderr));
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (code, stdout, stderr) = loop {
+        if let Ok(res) = rx.try_recv() {
+            break res;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for profile roles CLI"
+        );
+        win.harness.take_wake(Duration::from_millis(10));
+    };
     assert_eq!(code, Some(0), "{}", String::from_utf8_lossy(&stderr));
     let text = String::from_utf8_lossy(&stdout);
     for role in ["console", "worker", "reviewer", "planner"] {

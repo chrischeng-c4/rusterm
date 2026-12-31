@@ -486,17 +486,8 @@ fn cli_parses_profile_roles_and_role_flag_on_wt_new_and_tab_open() {
     let _ = parse_ok(&["profile", "roles", "reset", "reviewer", "--json"], None);
     let _ = parse_ok(
         &[
-            "profile",
-            "roles",
-            "set",
-            "planner",
-            "--agent",
-            "claude",
-            "--model",
-            "opus",
-            "--effort",
-            "high",
-            "--json",
+            "profile", "roles", "set", "planner", "--agent", "claude", "--model", "opus",
+            "--effort", "high", "--json",
         ],
         None,
     );
@@ -665,10 +656,16 @@ fn docs_help_skill_and_brief_stay_synced_and_do_not_teach_autonomous_edits() {
 
     let agent_help = help_text(HelpTopic::Agent);
     for verdict in ["ready", "needs detail", "needs design", "blocked"] {
-        assert!(agent_help.contains(verdict), "missing {verdict:?} in agent guide");
+        assert!(
+            agent_help.contains(verdict),
+            "missing {verdict:?} in agent guide"
+        );
     }
     for field in ["goal", "files", "limits", "what done means"] {
-        assert!(agent_help.contains(field), "missing {field:?} in planner guide");
+        assert!(
+            agent_help.contains(field),
+            "missing {field:?} in planner guide"
+        );
     }
 
     let skill = fs::read_to_string(
