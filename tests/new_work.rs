@@ -3784,10 +3784,7 @@ fn review_point_3_missing_executable_never_calls_git_or_creates_worktree() {
         .current_dir(&custom_world.main)
         .alone()
         .env("RUSTERM_SOCKET", &custom_world.app.socket)
-        .env(
-            "PATH",
-            format!("{}:/usr/bin:/bin", custom_spy.display()),
-        )
+        .env("PATH", format!("{}:/usr/bin:/bin", custom_spy.display()))
         .env("HOME", custom_world.dir.join("home"))
         .env(
             "RUSTERM_CLAUDE",
@@ -3799,12 +3796,10 @@ fn review_point_3_missing_executable_never_calls_git_or_creates_worktree() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("claude is not installed"), "{stderr}");
     assert!(!custom_world.app.methods().iter().any(|m| m == "tab.open"));
-    assert!(
-        !custom_world
-            .dir
-            .join("repo/main-wt/missing-profile-claude")
-            .exists()
-    );
+    assert!(!custom_world
+        .dir
+        .join("repo/main-wt/missing-profile-claude")
+        .exists());
     assert!(
         !custom_git_log.exists(),
         "git should not have been called for missing RUSTERM_CLAUDE: {:?}",
@@ -3844,6 +3839,10 @@ fn review_point_8_and_10_reviewer_failure_and_mcp_report_read_only_false() {
             "--json",
         ],
     )
+    .env(
+        "PATH",
+        format!("{}:/usr/bin:/bin", fail_world.dir.join("bin").display()),
+    )
     .output()
     .unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -3862,7 +3861,10 @@ fn review_point_8_and_10_reviewer_failure_and_mcp_report_read_only_false() {
             .arg("mcp")
             .alone()
             .env("RUSTERM_SOCKET", &world.app.socket)
-            .env("PATH", format!("{}:/usr/bin:/bin", world.dir.join("bin").display()))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", world.dir.join("bin").display()),
+            )
             .env("HOME", world.dir.join("home"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -3964,7 +3966,11 @@ fn review_point_9_offline_checks_run_before_profile_current() {
     };
     assert!(new_work::open_in_folder(&tab_req, &tab_world.env()).is_err());
     assert!(
-        !tab_world.app.methods().iter().any(|m| m == "profile.current"),
+        !tab_world
+            .app
+            .methods()
+            .iter()
+            .any(|m| m == "profile.current"),
         "{:?}",
         tab_world.app.methods()
     );
