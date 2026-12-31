@@ -54,7 +54,12 @@ Prints each agent's source (`builtin`, `live`, `cache`, or `unavailable`), cache
 
 ## Codex `persistent` measurement
 
-Pending measurement with the real `codex` binary: `tests/msg_queue_real_agents.rs` reads `REAL_CODEX_EFFORT` (default `low`) so the reviewer can measure `codex -c model_reasoning_effort=persistent` interactively and record queueing behavior ([#510](https://github.com/chrischeng-c4/rusterm/issues/510)).
+Measured with real Codex `0.180.0` (`codex --no-daemon -c model_reasoning_effort=persistent`, 2026-12-31, `tests/msg_queue_real_agents.rs`, passed in 102 s):
+
+- Starts and becomes ready like any other level. A 700-word story took 76 s; the turn then ended by itself and reported `done` and `idle` (it does not keep the tab busy after finishing).
+- Two messages sent while working were `queued` within 10 ms without interrupting the turn, then arrived once each in order after the turn ended.
+- A message sent while a draft was in the input box waited and arrived after the draft was cleared, leaving the draft untouched.
+- Not shown by this test: whether Codex actually reasoned at the `persistent` level (the test does not read the active level from the screen and uses the machine's default model).
 
 ## Rationale
 
