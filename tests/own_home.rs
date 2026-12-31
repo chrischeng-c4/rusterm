@@ -471,6 +471,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "asks a rustermd of 0.6.2 for a tab, with a HOME of its own",
     ),
     (
+        "tests/held_agy_real.rs",
+        "remove_var(\"HOME\")",
+        1,
+        "HomeGuard::drop only puts back a HOME that was not set before",
+    ),
+    (
         "tests/move_in.rs",
         "env_remove(\"HOME\")",
         1,

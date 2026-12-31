@@ -122,24 +122,14 @@ impl Agent {
     }
 }
 
-/// The usage line of the command.
-macro_rules! usage {
-    () => {
-        concat!(
-            crate::names::cli!(),
-            " ",
-            $crate::new_work::group!(),
-            " ",
-            $crate::new_work::verb!(),
-            " <name> [--ws <ws>] [--branch <br>] [--base <ref>]\n",
-            "              [--role console|worker|reviewer]\n",
-            "              [--agent claude|agy|codex] [--model <model>] [--effort <level>]\n",
-            "              [--session-name <name>]\n",
-            "              [--prompt <text> | --prompt-file <file>] [--bg] [--json]"
-        )
-    };
+/// The usage line of the command, derived from [`crate::roles::names_pipe`].
+pub(crate) fn usage() -> String {
+    format!(
+        "{CLI} {GROUP} {VERB} <name> [--ws <ws>] [--branch <br>] [--base <ref>]\n              [--role {}]\n              [--agent claude|agy|codex] [--model <model>] [--effort <level>]\n              [--session-name <name>]\n              [--prompt <text> | --prompt-file <file>] [--bg] [--json]",
+        crate::roles::names_pipe()
+    )
 }
-pub(crate) use {group, usage, verb};
+pub(crate) use {group, verb};
 
 /// What the caller asks for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -234,12 +224,9 @@ impl Started {
             text.push_str(&format!("  session     {}\n", self.session_name));
         }
         if let Some(role) = self.role {
-            match role.read_only_flag() {
-                Some(false) => text.push_str(&format!(
-                    "  role        {} (read_only: false; this tab can write files until #515)\n",
-                    role.as_str()
-                )),
-                _ => text.push_str(&format!("  role        {}\n", role.as_str())),
+            match role.read_only_note() {
+                Some(note) => text.push_str(&format!("  role        {} ({note})\n", role.as_str())),
+                None => text.push_str(&format!("  role        {}\n", role.as_str())),
             }
         }
         if self.waits {
@@ -314,9 +301,8 @@ fn check_offline_agent_inputs(
     prompt_file: Option<&Path>,
 ) -> Result<Option<String>, String> {
     if let Some(raw_role) = role_name {
-        crate::roles::AgentRole::parse(raw_role).ok_or_else(|| {
-            format!("unknown role {raw_role:?}. Supported: console, worker, reviewer.")
-        })?;
+        crate::roles::AgentRole::parse(raw_role)
+            .ok_or_else(|| crate::roles::unknown_role_error(raw_role))?;
     }
     let known_agent =
         match flag_agent {
@@ -383,9 +369,8 @@ fn resolve_selection(
             profile_auth_source: None,
         });
     };
-    let role = crate::roles::AgentRole::parse(raw_role).ok_or_else(|| {
-        format!("unknown role {raw_role:?}. Supported: console, worker, reviewer.")
-    })?;
+    let role = crate::roles::AgentRole::parse(raw_role)
+        .ok_or_else(|| crate::roles::unknown_role_error(raw_role))?;
     let profile = ask(&env.socket, "profile.current", json!({}), patience)?;
     let pinned_profile_id = profile
         .get("profile_id")
@@ -1038,12 +1023,12 @@ pub(crate) fn start(
             }
         };
         let ro_note = if maybe_tab {
-            match checked.role.and_then(|r| r.read_only_flag()) {
-                Some(false) => " (read_only: false; this tab can write files until #515)",
-                _ => "",
+            match checked.role.and_then(|r| r.read_only_note()) {
+                Some(note) => format!(" ({note})"),
+                None => String::new(),
             }
         } else {
-            ""
+            String::new()
         };
         let out = failed.explained(|why| {
             in_repo(format!(
@@ -1279,12 +1264,9 @@ impl OpenedAgentTab {
             text.push_str(&format!("  session     {}\n", self.session_name));
         }
         if let Some(role) = self.role {
-            match role.read_only_flag() {
-                Some(false) => text.push_str(&format!(
-                    "  role        {} (read_only: false; this tab can write files until #515)\n",
-                    role.as_str()
-                )),
-                _ => text.push_str(&format!("  role        {}\n", role.as_str())),
+            match role.read_only_note() {
+                Some(note) => text.push_str(&format!("  role        {} ({note})\n", role.as_str())),
+                None => text.push_str(&format!("  role        {}\n", role.as_str())),
             }
         }
         if self.waits {
@@ -1516,12 +1498,12 @@ pub(crate) fn start_in_folder(
             }
         };
         let ro_note = if maybe_tab {
-            match selection.role.and_then(|r| r.read_only_flag()) {
-                Some(false) => " (read_only: false; this tab can write files until #515)",
-                _ => "",
+            match selection.role.and_then(|r| r.read_only_note()) {
+                Some(note) => format!(" ({note})"),
+                None => String::new(),
             }
         } else {
-            ""
+            String::new()
         };
         let out = failed.explained(|why| {
             format!(

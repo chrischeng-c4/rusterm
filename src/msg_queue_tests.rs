@@ -172,6 +172,10 @@ impl SessionTransport for FakeTransport {
     fn user_input_seq(&self) -> u64 {
         0
     }
+    fn user_keys(&self) -> u64 {
+        0
+    }
+    fn note_user_key(&self) {}
     fn search(&self, _: &str, done: SearchDone) {
         done(Some(Vec::new()));
     }
@@ -1957,6 +1961,10 @@ impl SessionTransport for SplitSnapshotTransport {
     fn user_input_seq(&self) -> u64 {
         0
     }
+    fn user_keys(&self) -> u64 {
+        0
+    }
+    fn note_user_key(&self) {}
     fn search(&self, _: &str, done: SearchDone) {
         done(Some(Vec::new()));
     }
@@ -2163,6 +2171,10 @@ impl SessionTransport for ScrolledTransport {
     fn user_input_seq(&self) -> u64 {
         0
     }
+    fn user_keys(&self) -> u64 {
+        0
+    }
+    fn note_user_key(&self) {}
     fn search(&self, _: &str, done: SearchDone) {
         done(Some(Vec::new()));
     }
@@ -2635,6 +2647,10 @@ impl SessionTransport for GatedDeliveryTransport {
     fn user_input_seq(&self) -> u64 {
         0
     }
+    fn user_keys(&self) -> u64 {
+        0
+    }
+    fn note_user_key(&self) {}
     fn search(&self, _: &str, done: SearchDone) {
         done(Some(Vec::new()));
     }
@@ -3026,6 +3042,10 @@ fn agy_queue_delivers_with_tasks_and_tall_message_without_stalling() {
         fn user_input_seq(&self) -> u64 {
             self.typed.load(Ordering::Acquire)
         }
+        fn user_keys(&self) -> u64 {
+            0
+        }
+        fn note_user_key(&self) {}
         fn search(&self, _: &str, done: SearchDone) {
             done(Some(Vec::new()));
         }
@@ -3072,6 +3092,12 @@ fn agy_queue_delivers_with_tasks_and_tall_message_without_stalling() {
                 }
                 fn at_prompt(&mut self) -> bool {
                     false
+                }
+                fn front_job(&mut self) -> Option<u32> {
+                    Some(0)
+                }
+                fn front(&mut self) -> deliver::agent::Front {
+                    deliver::agent::Front::Other
                 }
                 fn to_bottom(&mut self) {}
             }

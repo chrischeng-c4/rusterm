@@ -894,11 +894,14 @@ impl Rusterm {
         if let Some(notice) = self.notices.get_mut(&told.tab_id) {
             notice.checking = false;
         }
+        let same_live = self
+            .tab(&told.tab_id)
+            .is_some_and(|(_, tab)| tab.live == told.live);
         let pressed = matches!(told.kind, Kind::Resume | Kind::Listed);
         match told.outcome {
-            Outcome::Typed(_) if pressed => self.press_typed(&told.tab_id),
+            Outcome::Typed(_) if pressed && same_live => self.press_typed(&told.tab_id),
             Outcome::Ready(_) => {}
-            _ if pressed => self.press_failed(&told.tab_id),
+            _ if pressed && same_live => self.press_failed(&told.tab_id),
             _ => {}
         }
         // A conversation that moved keeps its level under the id it goes on

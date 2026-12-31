@@ -5,16 +5,18 @@
 //! Claude Code has a way of its own: a draft is put aside there.
 
 use super::{
-    agy, asks, codex, letters, look, may_arrive, note_work, remember, until_now, Course, Draft,
-    For, Message, Tab, Why, BEFORE_ENTER, ENTER, QUIET, SHOWS,
+    agy, asks, codex, is_several_lines, letters, look, may_arrive, note_work, question, remember,
+    steps, until_now, write_to_submit, Course, Draft, For, Message, Tab, Why, BEFORE_ENTER, ENTER,
+    QUIET, SHOWS,
 };
 use crate::input;
 use crate::input_box::Content;
 use crate::terminal::Snapshot;
-use crate::transport::Now;
+use crate::transport::{Now, Steps};
 use crate::Program;
 use std::ffi::{c_char, c_int};
 use std::io;
+use std::time::Duration;
 
 /// What the shared way has to know of an agent.
 pub(crate) struct Agent {
@@ -54,21 +56,82 @@ pub(crate) fn of(agents: &'static [Agent], now: &Now) -> Option<&'static Agent> 
     agents.iter().find(|agent| agent.reports(now))
 }
 
+/// What runs in front of the terminal of a shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Front {
+    /// The foreground process is a shell (not an agent).
+    Shell,
+    /// The foreground process is a recognized reporting agent (directly or
+    /// under a recognized wrapper for that agent).
+    Agent(Program),
+    /// A non-shell foreground process runs whose name is not recognized
+    /// (for example a wrapper, renamed binary, or test stand-in).
+    Other,
+    /// The foreground job cannot be determined or the process has ended.
+    Unknown,
+}
+
+/// Whether a foreground process name is an interactive shell, reusing
+/// `rush_bridge::SHIM_NAMES` plus common POSIX/login shells.
+pub(crate) fn is_shell_name(name: &[u8]) -> bool {
+    let Ok(name) = std::str::from_utf8(name) else {
+        return false;
+    };
+    let name = name.strip_prefix('-').unwrap_or(name);
+    crate::rush_bridge::SHIM_NAMES.contains(&name)
+        || matches!(
+            name,
+            "fish" | "dash" | "csh" | "tcsh" | "ksh" | "nu" | "login"
+        )
+}
+
+/// Matches `leader_name` (and its group `members` if it is a wrapper) against
+/// `agents`.
+fn match_agent(agents: &'static [Agent], group: u32, leader_name: &[u8]) -> Option<&'static Agent> {
+    let is = |agent: &&Agent, name: &[u8]| agent.names.contains(&name);
+    agents
+        .iter()
+        .find(|agent| is(agent, leader_name))
+        .or_else(|| {
+            let below = |agent: &&Agent| {
+                let wraps = agent.wrappers.contains(&leader_name);
+                let mut names = wraps.then(|| members(group)).into_iter().flatten();
+                names.any(|member| name(member).is_some_and(|name| is(agent, &name)))
+            };
+            agents.iter().find(below)
+        })
+}
+
+/// Classifies the foreground process of `shell`.
+pub(crate) fn front(agents: &'static [Agent], shell: Option<u32>) -> Front {
+    let Some(shell_info) = shell.and_then(process) else {
+        return Front::Unknown;
+    };
+    let group = shell_info.e_tpgid;
+    if group == 0 {
+        return Front::Unknown;
+    }
+    let Some(leader_name) = name(group) else {
+        return Front::Unknown;
+    };
+    if is_shell_name(&leader_name) {
+        return Front::Shell;
+    }
+    match match_agent(agents, group, &leader_name) {
+        Some(found) => Front::Agent(found.program),
+        None => Front::Other,
+    }
+}
+
 /// The one of `agents` that runs in front of the terminal of this shell. It
 /// tells before the first report, where a question can be on the screen.
 pub(crate) fn in_front(agents: &'static [Agent], shell: Option<u32>) -> Option<&'static Agent> {
-    let front = shell.and_then(process).map(|shell| shell.e_tpgid);
-    let group = front?;
-    let name = name(group)?;
-    let is = |agent: &&Agent, name: &[u8]| agent.names.contains(&name);
-    agents.iter().find(|agent| is(agent, &name)).or_else(|| {
-        let below = |agent: &&Agent| {
-            let wraps = agent.wrappers.contains(&name.as_slice());
-            let mut names = wraps.then(|| members(group)).into_iter().flatten();
-            names.any(|member| self::name(member).is_some_and(|name| is(agent, &name)))
-        };
-        agents.iter().find(below)
-    })
+    let group = shell.and_then(process)?.e_tpgid;
+    if group == 0 {
+        return None;
+    }
+    let leader_name = name(group)?;
+    match_agent(agents, group, &leader_name)
 }
 
 /// Whether the one of [`in_front`] is known only as a program below a wrapper.
@@ -126,6 +189,38 @@ fn read(agent: &Agent, now: &Now) -> Option<Content> {
     (agent.read)(&now.screen)
 }
 
+/// Whether the agent's input box is readable in `now`.
+pub(super) fn has_box(agent: &Agent, now: &Now) -> bool {
+    read(agent, now).is_some()
+}
+
+/// Whether `agent` is still in front of `tab`, rather than a shell or ended
+/// process that kept an earlier report and screen:
+/// 1. Foreground is a shell -> `false`.
+/// 2. Foreground is unknown or process exited -> `false`.
+/// 3. Reported job and foreground job both exist and differ -> `false`.
+/// 4. Foreground is a recognized agent -> `true` iff it matches `agent`.
+/// 5. Foreground is a non-shell unrecognized process (`Front::Other`):
+///    - when `strict` (held texts: `For::Agent` / `For::AgentKeys`), require
+///      `status.job` to exist and equal `front_job`;
+///    - when not `strict` (normal `For::Anyone`), keep `main`'s behavior and
+///      allow it as long as report and box are valid.
+pub(super) fn same_front_agent(agent: &Agent, tab: &mut dyn Tab, now: &Now, strict: bool) -> bool {
+    if now.exit.is_some() || !agent.reports(now) || tab.at_prompt() {
+        return false;
+    }
+    let job = tab.front_job();
+    let other = now.status.as_ref().and_then(|status| status.job);
+    if other.is_some_and(|of| job.is_some_and(|job| job != of)) {
+        return false;
+    }
+    match tab.front() {
+        Front::Shell | Front::Unknown => false,
+        Front::Agent(program) => program == agent.program,
+        Front::Other => !strict || matches!((other, job), (Some(of), Some(front)) if of == front),
+    }
+}
+
 /// The agent still runs, and it takes a text as a paste.
 fn takes_paste(agent: &Agent, now: &Now) -> bool {
     now.exit.is_none() && agent.reports(now) && now.screen.bracketed_paste
@@ -144,7 +239,7 @@ pub(super) fn attempt(
         .met
         .get()
         .is_some_and(|met| app(first).as_ref() != Some(met));
-    if message.whom != For::Anyone || another {
+    if !message.whom.allows_agent(agent.program) || another {
         return Ok(Err(Why::Ended));
     }
     remember(message, first);
@@ -157,7 +252,8 @@ pub(super) fn attempt(
     if first.screen.scroll_offset > 0 {
         tab.to_bottom();
     }
-    let (now, found) = match rests(agent, tab)? {
+    let strict = message.whom != For::Anyone;
+    let (now, found) = match rests(agent, tab, strict)? {
         Ok(rests) => rests,
         Err(why) => return Ok(Err(why)),
     };
@@ -169,6 +265,9 @@ pub(super) fn attempt(
     }
     if !message.call.begin() {
         return Ok(Err(Why::Gone));
+    }
+    if !same_front_agent(agent, tab, &now, strict) {
+        return Ok(Err(Why::Ended));
     }
     course.typed = true;
     let text = &(agent.pasted)(text);
@@ -203,6 +302,9 @@ pub(super) fn attempt(
     if !ready {
         return Ok(Err(Why::NotReady));
     }
+    if !same_front_agent(agent, tab, &now, strict) {
+        return Ok(Err(Why::Ended));
+    }
     note_work(message, &now);
     if let Err(error) = tab.write(ENTER) {
         course.entered = error.kind() != io::ErrorKind::Interrupted || may_arrive(&error);
@@ -217,15 +319,92 @@ pub(super) fn attempt(
     Ok(Ok(Draft::None))
 }
 
+/// Keys that waited for a reporting agent (`deliver_agent`). Never typed into
+/// a shell or while a question waits on the user.
+pub(super) fn keys(
+    agent: &Agent,
+    tab: &mut dyn Tab,
+    message: &Message,
+    enter: bool,
+    course: &mut Course,
+) -> io::Result<Result<Draft, Why>> {
+    let writes = |now: &Now| match (message.text.is_empty(), enter) {
+        (true, true) => vec![(Duration::ZERO, ENTER.to_vec())],
+        (true, false) => Steps::new(),
+        _ => {
+            let long = message.text.contains('\n') || message.text.len() > 32;
+            let paste = message.paste || (agent.reports(now) && now.screen.bracketed_paste && long);
+            steps(&message.text, paste, enter, now)
+        }
+    };
+    let (fresh, now) = until_now(tab, SHOWS, |_, _, fresh| fresh)?;
+    if now.exit.is_some() || !agent.reports(&now) || tab.at_prompt() {
+        return Ok(Err(Why::Ended));
+    }
+    let job = tab.front_job();
+    let other = now.status.as_ref().and_then(|status| status.job);
+    if other.is_some_and(|of| job.is_some_and(|job| job != of)) {
+        return Ok(Err(Why::NotReported(agent.program)));
+    }
+    if asks(&now) {
+        return Ok(Err(question(tab, message)));
+    }
+    let Some(found) = read(agent, &now) else {
+        return Ok(Err(if tab.at_prompt() {
+            Why::Ended
+        } else {
+            Why::NoBox
+        }));
+    };
+    let writes = writes(&now);
+    if is_several_lines(&message.text, &writes) {
+        match found {
+            Content::Shell => return Ok(Err(Why::ShellMode)),
+            Content::Draft(_) => return Ok(Err(Why::DraftThere)),
+            Content::Empty => {}
+        }
+    }
+    if !fresh {
+        return Ok(Err(Why::Slow));
+    }
+    if !message.call.begin() {
+        return Ok(Err(Why::Gone));
+    }
+    if !same_front_agent(agent, tab, &now, true) {
+        return Ok(Err(Why::Ended));
+    }
+    note_work(message, &now);
+    course.typed = true;
+    for (index, (pause, bytes)) in writes.into_iter().enumerate() {
+        tab.pause(pause)?;
+        if index > 0 {
+            let now = tab.look()?;
+            if !same_front_agent(agent, tab, &now, true) {
+                return Ok(Err(Why::Ended));
+            }
+            if asks(&now) {
+                return Ok(Err(Why::QuestionBehind));
+            }
+        }
+        write_to_submit(tab, &bytes, course)?;
+        course.written = true;
+    }
+    Ok(Ok(Draft::None))
+}
+
 /// Looks until nothing was typed and the box did not change for a while.
 #[allow(clippy::type_complexity)]
-fn rests(agent: &Agent, tab: &mut dyn Tab) -> io::Result<Result<(Now, Option<Content>), Why>> {
+fn rests(
+    agent: &Agent,
+    tab: &mut dyn Tab,
+    strict: bool,
+) -> io::Result<Result<(Now, Option<Content>), Why>> {
     let end = tab.now() + SHOWS;
     let mut before = tab.look()?;
     loop {
         tab.pause(QUIET)?;
         let (now, fresh) = look(tab)?;
-        if now.exit.is_some() || !agent.reports(&now) {
+        if !same_front_agent(agent, tab, &now, strict) {
             return Ok(Err(Why::Ended));
         }
         if asks(&now) {

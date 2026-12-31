@@ -26,6 +26,8 @@ pub(crate) struct Pending {
     pub places: Places,
     /// What the user had typed into the shell by then.
     pub input_seq: u64,
+    /// Keys typed by the user in this window by then.
+    pub user_keys: u64,
     /// The saved id of the tab then. Another one later is another Claude.
     pub seen: Option<String>,
     pub look: Look,
@@ -857,14 +859,14 @@ impl Rusterm {
                 // Taken above.
                 Found::Agy { .. } | Found::AgySent { .. } => {}
                 Found::InUse => {
-                    self.refuse_texts(&wait.tab_id, wait.live, NO_PROMPT, wait.input_seq);
+                    self.refuse_texts(&wait.tab_id, wait.live, NO_PROMPT, wait.user_keys);
                 }
                 Found::Left(waiting, end) => {
                     let gave_up = tab.claude_session_id.clone();
                     leave_the_conversation(tab);
                     tab.waiting_claude_session_id = waiting;
                     tab.tidy_waiting();
-                    self.refuse_texts(&wait.tab_id, wait.live, TAKEN, wait.input_seq);
+                    self.refuse_texts(&wait.tab_id, wait.live, TAKEN, wait.user_keys);
                     if let Some(id) = gave_up {
                         self.note_left(&wait.tab_id, &id, &wait.binding);
                         if let Some(end) = end {

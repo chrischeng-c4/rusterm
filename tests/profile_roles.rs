@@ -87,27 +87,43 @@ fn parse_err(items: &[&str], ws: Option<&str>) -> String {
 fn builtin_defaults_match_epic_517() {
     assert_eq!(
         AgentRole::ALL,
-        [AgentRole::Console, AgentRole::Worker, AgentRole::Reviewer]
+        [
+            AgentRole::Console,
+            AgentRole::Worker,
+            AgentRole::Reviewer,
+            AgentRole::Planner,
+        ]
     );
     assert_eq!(AgentRole::parse("console"), Some(AgentRole::Console));
     assert_eq!(AgentRole::parse("worker"), Some(AgentRole::Worker));
     assert_eq!(AgentRole::parse("reviewer"), Some(AgentRole::Reviewer));
+    assert_eq!(AgentRole::parse("planner"), Some(AgentRole::Planner));
     assert_eq!(AgentRole::parse("admin"), None);
 
+    // #543 changed console's built-in default effort from high to low on purpose.
     let console = AgentRole::Console.default_spec();
     assert_eq!(console.agent, "claude");
     assert_eq!(console.model.as_deref(), Some("opus"));
-    assert_eq!(console.effort.as_deref(), Some("high"));
+    assert_eq!(console.effort.as_deref(), Some("low"));
+    assert_eq!(AgentRole::Console.read_only_flag(), None);
 
     let worker = AgentRole::Worker.default_spec();
     assert_eq!(worker.agent, "agy");
     assert_eq!(worker.model.as_deref(), Some("gemini-helium"));
     assert_eq!(worker.effort.as_deref(), Some("high"));
+    assert_eq!(AgentRole::Worker.read_only_flag(), None);
 
     let reviewer = AgentRole::Reviewer.default_spec();
     assert_eq!(reviewer.agent, "codex");
     assert_eq!(reviewer.model.as_deref(), Some("gpt-6.3-astra"));
     assert_eq!(reviewer.effort.as_deref(), Some("persistent"));
+    assert_eq!(AgentRole::Reviewer.read_only_flag(), Some(false));
+
+    let planner = AgentRole::Planner.default_spec();
+    assert_eq!(planner.agent, "claude");
+    assert_eq!(planner.model.as_deref(), Some("opus"));
+    assert_eq!(planner.effort.as_deref(), Some("high"));
+    assert_eq!(AgentRole::Planner.read_only_flag(), Some(false));
 }
 
 #[test]
@@ -203,7 +219,7 @@ fn malformed_and_unknown_roles_warn_preserve_raw_values_and_never_substitute() {
             "auth_slot": "future"
         },
         "worker": 42,
-        "planner": {
+        "architect": {
             "agent": "claude",
             "model": "sonnet"
         }
@@ -220,7 +236,7 @@ fn malformed_and_unknown_roles_warn_preserve_raw_values_and_never_substitute() {
         "{warnings:?}"
     );
     assert!(
-        warnings.iter().any(|w| w.contains("planner")),
+        warnings.iter().any(|w| w.contains("architect")),
         "{warnings:?}"
     );
 
@@ -468,6 +484,14 @@ fn cli_parses_profile_roles_and_role_flag_on_wt_new_and_tab_open() {
         None,
     );
     let _ = parse_ok(&["profile", "roles", "reset", "reviewer", "--json"], None);
+    let _ = parse_ok(
+        &[
+            "profile", "roles", "set", "planner", "--agent", "claude", "--model", "opus",
+            "--effort", "high", "--json",
+        ],
+        None,
+    );
+    let _ = parse_ok(&["profile", "roles", "reset", "planner", "--json"], None);
 
     assert!(parse_err(&["profile", "roles", "set"], None).contains("Usage"));
     assert!(parse_err(
@@ -506,6 +530,22 @@ fn cli_parses_profile_roles_and_role_flag_on_wt_new_and_tab_open() {
     assert_eq!(request.role.as_deref(), Some("console"));
     assert_eq!(request.agent, None);
 
+    let Command::NewWork { request, .. } =
+        parse_ok(&["wt", "new", "plan", "--role", "planner"], None)
+    else {
+        panic!("expected NewWork");
+    };
+    assert_eq!(request.role.as_deref(), Some("planner"));
+    assert_eq!(request.agent, None);
+
+    let Command::OpenAgentTab { request, .. } =
+        parse_ok(&["tab", "open", "--cwd", "/tmp", "--role", "planner"], None)
+    else {
+        panic!("expected OpenAgentTab");
+    };
+    assert_eq!(request.role.as_deref(), Some("planner"));
+    assert_eq!(request.agent, None);
+
     // Restrictions mirror --agent.
     assert!(parse_err(&["tab", "open", "--role", "worker"], None).contains("--cwd"));
     for flag in [
@@ -542,7 +582,7 @@ fn mcp_schemas_and_parsers_support_role_without_mutation_tool() {
         assert_eq!(role_schema["type"], "string", "{tool_name}");
         assert_eq!(
             role_schema["enum"],
-            json!(["console", "worker", "reviewer"]),
+            json!(["console", "worker", "reviewer", "planner"]),
             "{tool_name}"
         );
     }
@@ -573,6 +613,17 @@ fn mcp_schemas_and_parsers_support_role_without_mutation_tool() {
     assert_eq!(req.role.as_deref(), Some("console"));
     assert_eq!(req.agent, None);
 
+    let args: Map<String, Value> =
+        serde_json::from_value(json!({"name": "plan", "role": "planner"})).unwrap();
+    let req = new_work::request_from_tool(&args).unwrap();
+    assert_eq!(req.role.as_deref(), Some("planner"));
+
+    let args: Map<String, Value> =
+        serde_json::from_value(json!({"cwd": "/tmp", "role": "planner"})).unwrap();
+    let req = new_work::tab_open_from_tool(&args).unwrap();
+    assert_eq!(req.role.as_deref(), Some("planner"));
+    assert_eq!(req.agent, None);
+
     // tab_open_from_tool with `role` missing `cwd` or combined with `cmd`
     let missing_cwd: Map<String, Value> =
         serde_json::from_value(json!({"role": "console"})).unwrap();
@@ -590,18 +641,32 @@ fn docs_help_skill_and_brief_stay_synced_and_do_not_teach_autonomous_edits() {
 
     let wt_help = help_text(HelpTopic::Worktree);
     assert!(
-        wt_help.contains("--role console|worker|reviewer"),
+        wt_help.contains("--role console|worker|reviewer|planner"),
         "{wt_help}"
     );
 
     let tab_help = help_text(HelpTopic::Tab);
     assert!(
-        tab_help.contains("--role console|worker|reviewer"),
+        tab_help.contains("--role console|worker|reviewer|planner"),
         "{tab_help}"
     );
 
     let main_help = help_text(HelpTopic::Main);
     assert!(main_help.contains("profile roles"), "{main_help}");
+
+    let agent_help = help_text(HelpTopic::Agent);
+    for verdict in ["ready", "needs detail", "needs design", "blocked"] {
+        assert!(
+            agent_help.contains(verdict),
+            "missing {verdict:?} in agent guide"
+        );
+    }
+    for field in ["goal", "files", "limits", "what done means"] {
+        assert!(
+            agent_help.contains(field),
+            "missing {field:?} in planner guide"
+        );
+    }
 
     let skill = fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin/skills/new-wt/SKILL.md"),
@@ -855,4 +920,278 @@ fn round3_point_3_open_in_folder_rejects_missing_role_and_agent() {
     let err = new_work::open_in_folder(&req, &env)
         .expect_err("open_in_folder without role or agent must fail");
     assert_eq!(err, "'agent' or 'role' is required.");
+}
+
+#[test]
+fn planner_precedence_read_only_and_three_role_file_keeps_console_effort() {
+    // A saved profile with only three roles loads without warnings, keeps
+    // console's saved effort (`high`), and resolves planner to its built-in
+    // default (`claude`, `opus`, `high`, `read_only: false`).
+    let three_roles = json!({
+        "console": { "agent": "claude", "model": "opus", "effort": "high" },
+        "worker": { "agent": "agy", "model": "gemini-helium", "effort": "high" },
+        "reviewer": { "agent": "codex", "model": "gpt-6.3-astra", "effort": "persistent" }
+    });
+    let defaults: RoleDefaults = serde_json::from_value(three_roles.clone()).unwrap();
+    assert!(defaults.warnings().is_empty(), "{:?}", defaults.warnings());
+    assert_eq!(serde_json::to_value(&defaults).unwrap(), three_roles);
+
+    let console = resolve_role(&defaults, AgentRole::Console, &RoleFlags::default()).unwrap();
+    assert_eq!(console.source, RoleSource::Profile);
+    assert_eq!(console.effort.as_deref(), Some("high"));
+
+    let planner = resolve_role(&defaults, AgentRole::Planner, &RoleFlags::default()).unwrap();
+    assert_eq!(planner.source, RoleSource::Default);
+    assert_eq!(planner.agent, "claude");
+    assert_eq!(planner.model.as_deref(), Some("opus"));
+    assert_eq!(planner.effort.as_deref(), Some("high"));
+    assert_eq!(planner.read_only, Some(false));
+
+    // Described planner entry reports read_only: false.
+    let described = defaults.describe();
+    assert_eq!(described["planner"]["agent"], "claude");
+    assert_eq!(described["planner"]["model"], "opus");
+    assert_eq!(described["planner"]["effort"], "high");
+    assert_eq!(described["planner"]["source"], "default");
+    assert_eq!(described["planner"]["read_only"], false);
+
+    // Flags and profile override planner in the same order as other roles;
+    // changing --agent drops prior model and effort.
+    let mut custom = defaults;
+    custom
+        .set(AgentRole::Planner, "claude", Some("sonnet"), Some("medium"))
+        .unwrap();
+    let p = resolve_role(&custom, AgentRole::Planner, &RoleFlags::default()).unwrap();
+    assert_eq!(p.source, RoleSource::Profile);
+    assert_eq!(p.model.as_deref(), Some("sonnet"));
+    assert_eq!(p.effort.as_deref(), Some("medium"));
+    assert_eq!(p.read_only, Some(false));
+
+    let switched = resolve_role(
+        &custom,
+        AgentRole::Planner,
+        &RoleFlags {
+            agent: Some("codex".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(switched.agent, "codex");
+    assert_eq!(switched.model, None);
+    assert_eq!(switched.effort, None);
+    assert_eq!(switched.read_only, Some(false));
+}
+
+#[test]
+fn every_role_appears_in_help_errors_and_mcp_schemas() {
+    let dir = Dir::new();
+    let env = new_work::Env {
+        socket: dir.join("unused.sock"),
+        cwd: dir.0.clone(),
+        exe: PathBuf::from("/bin/true"),
+        temp: dir.0.clone(),
+        git_env: Vec::new(),
+        fetch_limit: Duration::from_secs(1),
+        launch_limit: Duration::from_secs(1),
+        settle: Duration::from_secs(1),
+        catalog: dir.env(1_798_675_200),
+    };
+
+    let help_texts = [
+        ("Main", help_text(HelpTopic::Main)),
+        ("Worktree", help_text(HelpTopic::Worktree)),
+        ("Tab", help_text(HelpTopic::Tab)),
+    ];
+    let error_texts = [
+        (
+            "profile roles set unknown",
+            parse_err(
+                &["profile", "roles", "set", "bogus-role", "--agent", "claude"],
+                None,
+            ),
+        ),
+        (
+            "profile roles reset unknown",
+            parse_err(&["profile", "roles", "reset", "bogus-role"], None),
+        ),
+        (
+            "profile roles set usage",
+            parse_err(&["profile", "roles", "set"], None),
+        ),
+        (
+            "profile roles reset usage",
+            parse_err(&["profile", "roles", "reset"], None),
+        ),
+        (
+            "tab open usage",
+            parse_err(&["tab", "open", "--bogus-flag"], None),
+        ),
+        ("wt new missing name", parse_err(&["wt", "new"], None)),
+        (
+            "wt new unknown role",
+            new_work::run(
+                &new_work::Request {
+                    name: "role-check".into(),
+                    role: Some("bogus-role".into()),
+                    ..Default::default()
+                },
+                &env,
+            )
+            .expect_err("unknown role must fail"),
+        ),
+        (
+            "tab open unknown role",
+            new_work::open_in_folder(
+                &new_work::TabOpenRequest {
+                    cwd: dir.0.to_str().unwrap().into(),
+                    role: Some("bogus-role".into()),
+                    ..Default::default()
+                },
+                &env,
+            )
+            .expect_err("unknown role must fail"),
+        ),
+    ];
+
+    let tools = rusterm::mcp::tool_definitions();
+    let list = tools.as_array().unwrap();
+    let current_profile_desc = list
+        .iter()
+        .find(|t| t["name"] == "rusterm_current_profile")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap();
+
+    for role in AgentRole::ALL {
+        let name = role.as_str();
+        for (label, text) in &help_texts {
+            assert!(
+                text.contains(name),
+                "role {name:?} missing from help {label}:\n{text}"
+            );
+        }
+        for (label, text) in &error_texts {
+            assert!(
+                text.contains(name),
+                "role {name:?} missing from error {label}: {text}"
+            );
+        }
+        assert!(
+            current_profile_desc.contains(name),
+            "role {name:?} missing from rusterm_current_profile description: {current_profile_desc}"
+        );
+        for tool_name in [new_work::TOOL, "rusterm_open_tab"] {
+            let tool = list.iter().find(|t| t["name"] == tool_name).unwrap();
+            let values: Vec<&str> = tool["inputSchema"]["properties"]["role"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert!(
+                values.contains(&name),
+                "role {name:?} missing from {tool_name} role enum: {values:?}"
+            );
+            if role.read_only_flag() == Some(false) {
+                let desc = tool["inputSchema"]["properties"]["role"]["description"]
+                    .as_str()
+                    .unwrap();
+                assert!(
+                    desc.contains(name),
+                    "writable read_only:false role {name:?} missing from {tool_name} role description: {desc}"
+                );
+                if role == AgentRole::Reviewer {
+                    assert!(
+                        desc.contains("until #515"),
+                        "reviewer must still mention until #515 in {tool_name}: {desc}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn planner_output_and_mcp_text_do_not_say_until_515() {
+    assert_eq!(AgentRole::Planner.read_only_flag(), Some(false));
+    assert_eq!(AgentRole::Reviewer.read_only_flag(), Some(false));
+
+    let started = new_work::Started {
+        repository: PathBuf::from("/repo"),
+        worktree: PathBuf::from("/repo-wt/plan"),
+        branch: "plan".into(),
+        base: "origin/main".into(),
+        base_commit: "abcdef1234567".into(),
+        workspace: "ws".into(),
+        session_id: 1,
+        session_name: "ws:plan".into(),
+        agent: "claude".into(),
+        role: Some(AgentRole::Planner),
+        waits: false,
+        warnings: Vec::new(),
+    };
+    let started_text = started.text();
+    assert!(started_text.contains("read_only: false"), "{started_text}");
+    assert!(
+        !started_text.contains("until #515"),
+        "planner Started::text must not say until #515: {started_text}"
+    );
+    assert_eq!(started.json()["read_only"], false);
+
+    let opened = new_work::OpenedAgentTab {
+        tab: json!({"session_id": 1}),
+        agent: "claude".into(),
+        role: Some(AgentRole::Planner),
+        cwd: PathBuf::from("/repo"),
+        session_id: 1,
+        workspace: "ws".into(),
+        session_name: "ws:plan".into(),
+        waits: false,
+        warnings: Vec::new(),
+    };
+    let opened_text = opened.text();
+    assert!(opened_text.contains("read_only: false"), "{opened_text}");
+    assert!(
+        !opened_text.contains("until #515"),
+        "planner OpenedAgentTab::text must not say until #515: {opened_text}"
+    );
+    assert_eq!(opened.json()["read_only"], false);
+
+    // Reviewer keeps "until #515" in its text output.
+    let mut rev_started = started;
+    rev_started.role = Some(AgentRole::Reviewer);
+    assert!(
+        rev_started.text().contains("until #515"),
+        "{}",
+        rev_started.text()
+    );
+    let mut rev_opened = opened;
+    rev_opened.role = Some(AgentRole::Reviewer);
+    assert!(
+        rev_opened.text().contains("until #515"),
+        "{}",
+        rev_opened.text()
+    );
+
+    // MCP role descriptions must not attach "until #515" to planner; only reviewer.
+    let tools = rusterm::mcp::tool_definitions();
+    let list = tools.as_array().unwrap();
+    for tool_name in [new_work::TOOL, "rusterm_open_tab"] {
+        let tool = list.iter().find(|t| t["name"] == tool_name).unwrap();
+        let desc = tool["inputSchema"]["properties"]["role"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(desc.contains("reviewer"), "{tool_name}: {desc}");
+        assert!(desc.contains("planner"), "{tool_name}: {desc}");
+        assert!(desc.contains("read_only: false"), "{tool_name}: {desc}");
+        assert!(desc.contains("until #515"), "{tool_name}: {desc}");
+        for clause in desc.split([',', ';', '.']) {
+            if clause.contains("planner") {
+                assert!(
+                    !clause.contains("515"),
+                    "{tool_name} must not tie planner to #515: {clause:?} (full: {desc})"
+                );
+            }
+        }
+    }
 }

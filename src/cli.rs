@@ -115,6 +115,7 @@ pub enum HelpTopic {
     Tty,
     Restart,
     Update,
+    Setup,
     Worktree,
     Workspace,
     Tab,
@@ -148,6 +149,8 @@ pub enum Command {
     Restart,
     /// `rusterm update` (docs/update.md).
     Update(crate::update::Options),
+    /// `rusterm setup permission` (docs/setup-permission.md).
+    SetupPermission(crate::setup_permission::Options),
     /// Whether the caller runs in a tab.
     Inside {
         json: bool,
@@ -281,6 +284,9 @@ fn execute_parsed<W: Write, E: Write>(
         }
         Ok(Command::Restart) => restart_from_cli(socket, stdout, stderr),
         Ok(Command::Update(options)) => crate::update_cli::run(&options, stdout, stderr),
+        Ok(Command::SetupPermission(options)) => {
+            crate::setup_permission::run_cli(&options, stdout, stderr)
+        }
         Ok(Command::Inside { json }) => say_inside(json, stdout),
         Ok(Command::Tty(argv)) => match crate::tty::run(socket, argv) {
             Ok((status, code)) => {
@@ -506,10 +512,10 @@ fn open_agent_tab<W: Write, E: Write>(
 
 fn parse_new_work(args: &[String], default_ws: Option<&str>) -> Result<Command, String> {
     use crate::new_work::{usage, Request, EXEC, GROUP, VERB};
-    const USAGE: &str = concat!("Usage: ", usage!());
+    let usage = || format!("Usage: {}", usage());
     let help = |arg: &str| matches!(arg, "help" | "--help" | "-h");
     match args.first().map(String::as_str) {
-        None => return Err(USAGE.to_owned()),
+        None => return Err(usage()),
         Some(first) if help(first) => return Ok(Command::Help(HelpTopic::Worktree)),
         Some(EXEC) => {
             return match &args[1..] {
@@ -518,7 +524,7 @@ fn parse_new_work(args: &[String], default_ws: Option<&str>) -> Result<Command, 
             }
         }
         Some(VERB) => {}
-        Some(other) => return Err(format!("unknown subcommand '{other}'.\n{USAGE}")),
+        Some(other) => return Err(format!("unknown subcommand '{other}'.\n{}", usage())),
     }
     let mut request = Request::default();
     let mut json = false;
@@ -563,14 +569,14 @@ fn parse_new_work(args: &[String], default_ws: Option<&str>) -> Result<Command, 
                 continue;
             }
             _ if arg.starts_with('-') => {
-                return Err(format!("unknown flag '{arg}'.\n{USAGE}"));
+                return Err(format!("unknown flag '{arg}'.\n{}", usage()));
             }
             _ if name.is_none() => {
                 name = Some(arg.to_owned());
                 i += 1;
                 continue;
             }
-            _ => return Err(format!("unexpected argument '{arg}'.\n{USAGE}")),
+            _ => return Err(format!("unexpected argument '{arg}'.\n{}", usage())),
         };
         *slot = Some(match inline {
             Some(value) => {
@@ -580,7 +586,7 @@ fn parse_new_work(args: &[String], default_ws: Option<&str>) -> Result<Command, 
             None => take_value(args, &mut i, flag)?,
         });
     }
-    request.name = name.ok_or_else(|| format!("missing required argument <name>.\n{USAGE}"))?;
+    request.name = name.ok_or_else(|| format!("missing required argument <name>.\n{}", usage()))?;
     if request.workspace.is_none() {
         request.workspace = default_ws.map(str::to_owned);
     }
@@ -783,6 +789,20 @@ pub fn parse_command(
             _ => Err(format!("Usage: {CLI} move-in [--yes]")),
         }),
         "update" | "upgrade" => Some(parse_update(rest)),
+        "setup" => Some(
+            if rest.is_empty()
+                || matches!(
+                    rest.first().map(String::as_str),
+                    Some("help" | "--help" | "-h")
+                )
+                || (rest.first().map(String::as_str) == Some("permission")
+                    && rest.iter().any(|a| a == "--help" || a == "-h"))
+            {
+                Ok(Command::Help(HelpTopic::Setup))
+            } else {
+                crate::setup_permission::parse(rest).map(Command::SetupPermission)
+            },
+        ),
         "move-back" => Some(match rest {
             [] => Ok(Command::MoveBack),
             _ => Err(format!("Usage: {CLI} move-back")),
@@ -900,10 +920,11 @@ fn parse_profile(args: &[String]) -> Result<Command, String> {
 
 fn parse_profile_roles(args: &[String]) -> Result<Command, String> {
     let usage = || {
+        let roles = crate::roles::names_pipe();
         format!(
             "Usage:\n  {CLI} profile roles [--profile <name-or-id>] [--json]\n  \
-             {CLI} profile roles set <console|worker|reviewer> --agent <claude|agy|codex> [--model <model>] [--effort <level>] [--profile <name-or-id>] [--json]\n  \
-             {CLI} profile roles reset <console|worker|reviewer> [--profile <name-or-id>] [--json]"
+             {CLI} profile roles set <{roles}> --agent <claude|agy|codex> [--model <model>] [--effort <level>] [--profile <name-or-id>] [--json]\n  \
+             {CLI} profile roles reset <{roles}> [--profile <name-or-id>] [--json]"
         )
     };
     let mut profile: Option<String> = None;
@@ -913,9 +934,8 @@ fn parse_profile_roles(args: &[String]) -> Result<Command, String> {
             let Some(raw_role) = args.get(1) else {
                 return Err(usage());
             };
-            let role = crate::roles::AgentRole::parse(raw_role).ok_or_else(|| {
-                format!("unknown role {raw_role:?}. Supported: console, worker, reviewer.")
-            })?;
+            let role = crate::roles::AgentRole::parse(raw_role)
+                .ok_or_else(|| crate::roles::unknown_role_error(raw_role))?;
             let mut agent: Option<String> = None;
             let mut model: Option<String> = None;
             let mut effort: Option<String> = None;
@@ -971,9 +991,8 @@ fn parse_profile_roles(args: &[String]) -> Result<Command, String> {
             let Some(raw_role) = args.get(1) else {
                 return Err(usage());
             };
-            let role = crate::roles::AgentRole::parse(raw_role).ok_or_else(|| {
-                format!("unknown role {raw_role:?}. Supported: console, worker, reviewer.")
-            })?;
+            let role = crate::roles::AgentRole::parse(raw_role)
+                .ok_or_else(|| crate::roles::unknown_role_error(raw_role))?;
             let mut i = 2;
             while i < args.len() {
                 let arg = args[i].as_str();
@@ -1057,6 +1076,7 @@ fn parse_help(args: &[String]) -> Result<Command, String> {
         Some("tab") if args.len() == 1 => Ok(Command::Help(HelpTopic::Tab)),
         Some("mcp") if args.len() == 1 => Ok(Command::Help(HelpTopic::Mcp)),
         Some("update") if args.len() == 1 => Ok(Command::Help(HelpTopic::Update)),
+        Some("setup") if args.len() == 1 => Ok(Command::Help(HelpTopic::Setup)),
         Some(crate::new_work::GROUP) if args.len() == 1 => Ok(Command::Help(HelpTopic::Worktree)),
         Some(other) => Err(format!(
             "unknown help topic '{other}'. Run '{CLI} --help' for usage."
@@ -2027,7 +2047,8 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
             }
             other => {
                 return Err(format!(
-                    "unexpected argument '{other}' for '{CLI} tab open'. Usage: {CLI} tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--role console|worker|reviewer] [--agent claude|agy|codex] [--model <model>] [--effort <level>] [--prompt <text> | --prompt-file <file>] [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>] [--session-name <name>] [--reuse] [--bg] [--json]"
+                    "unexpected argument '{other}' for '{CLI} tab open'. Usage: {CLI} tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--role {}] [--agent claude|agy|codex] [--model <model>] [--effort <level>] [--prompt <text> | --prompt-file <file>] [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>] [--session-name <name>] [--reuse] [--bg] [--json]",
+                    crate::roles::names_pipe()
                 ));
             }
         }
@@ -3221,7 +3242,7 @@ fn format_profile_roles<W: Write>(result: &Value, out: &mut W) {
     let id = result["profile_id"].as_str().unwrap_or("?");
     let _ = writeln!(out, "{name} ({id})");
     if let Some(roles) = result["roles"].as_object() {
-        for key in ["console", "worker", "reviewer"] {
+        for key in crate::roles::AgentRole::NAMES {
             let Some(entry) = roles.get(key) else {
                 continue;
             };
@@ -3848,12 +3869,15 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "  --yes        do not ask whether to install the version\n",
             "  --version    install this version, from 0.8.0 on\n",
         ),
+        HelpTopic::Setup => crate::setup_permission::usage(),
         HelpTopic::Restart => concat!(
             "Usage: ", crate::names::cli!(), " restart\n\n",
             "Restarts the ", crate::names::app!(), " window and waits until its tabs are back. ",
             "Tabs in ", crate::names::daemon!(), " keep running. When tabs would end, the window asks first.\n",
         ),
-        HelpTopic::Main => concat!(
+        HelpTopic::Main => {
+            static TEXT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                concat!(
             concat!(crate::names::cli!(), " — terminal for running many AI coding agents side by side\n\n"),
             "USAGE:\n",
             concat!("  ", crate::names::cli!(), "                          Launch the ", crate::names::app!(), " GUI\n"),
@@ -3865,6 +3889,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::cli!(), " ask                      Show the user choices and wait for the answer\n"),
             concat!("  ", crate::names::cli!(), " restart                  Restart the window; the tabs keep running\n"),
             concat!("  ", crate::names::cli!(), " update [--check]         Install the newest release (help update)\n"),
+            concat!("  ", crate::names::cli!(), " setup permission         Configure agent permission policy (help setup)\n"),
             concat!("  ", crate::names::cli!(), " inside [--json]          Ends with 0 in a tab, else with 1\n"),
             concat!("  ", crate::names::cli!(), " mcp                      Run MCP JSON-RPC 2.0 server over stdio\n"),
             concat!("  ", crate::names::cli!(), " help agent               Coordinate workspaces, tabs, and agents\n"),
@@ -3885,7 +3910,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "TAB COMMANDS:\n",
             concat!("  ", crate::names::cli!(), " tab list [--ws <ws>] [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key]\n"),
-            "                  [--role console|worker|reviewer]\n",
+            "                  [--role {roles}]\n",
             "                  [--agent claude|agy|codex] [--model <model>] [--effort <level>]\n",
             "                  [--prompt <text> | --prompt-file <file>]\n",
             "                  [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>]\n",
@@ -3920,7 +3945,11 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::var_prefix!(), "SESSION_ID Numeric ID of the calling tab, independent of focus\n"),
             concat!("  ", crate::names::var_prefix!(), "SOCKET     Control socket path (default: /tmp/", crate::names::cli!(), "-ctl-<uid>.sock)\n"),
             concat!("  ", crate::names::var_prefix!(), "WORKSPACE  Default workspace for 'ws update', 'ws discover', 'tab open', and 'tab sort'\n"),
-        ),
+                )
+                .replace("{roles}", crate::roles::names_pipe())
+            });
+            TEXT.as_str()
+        }
         HelpTopic::Agent => concat!(
             include_str!("../docs/agent-context.md"),
             "\n",
@@ -3942,15 +3971,14 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
                     .trim();
                 format!(
                     concat!(
-                        "Usage: ",
-                        crate::new_work::usage!(),
-                        "\n\n",
+                        "Usage: {}\n\n",
                         "Make a new worktree on a new branch, open a tab in it and start an agent there.\n",
                         "Without --base, main is fetched from origin and the branch starts at origin/main;\n",
                         "a repository without a remote uses its local main. A folder or branch that exists\n",
                         "is an error. The task is passed to the agent as one argument.\n\n",
                         "{}\n",
                     ),
+                    crate::new_work::usage(),
                     skill
                 )
             });
@@ -3968,11 +3996,13 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::cli!(), " ws sort <manual|status|name|recent> [--json]\n"),
             concat!("  ", crate::names::cli!(), " ws discover [workspace] [--json]\n"),
         ),
-        HelpTopic::Tab => concat!(
+        HelpTopic::Tab => {
+            static TEXT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                concat!(
             "USAGE:\n",
             concat!("  ", crate::names::cli!(), " tab list [--ws <ws>] [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key]\n"),
-            "                  [--role console|worker|reviewer]\n",
+            "                  [--role {roles}]\n",
             "                  [--agent claude|agy|codex] [--model <model>] [--effort <level>]\n",
             "                  [--prompt <text> | --prompt-file <file>]\n",
             "                  [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>]\n",
@@ -3991,7 +4021,11 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::cli!(), " tab send <id> <text> [--no-enter] [--paste] [--json]\n\n"),
             "<id> is the number, the tab id or the name of a tab. A tab that has not\n",
             "started has no number (#-). 'tab focus' starts it.\n",
-        ),
+                )
+                .replace("{roles}", crate::roles::names_pipe())
+            });
+            TEXT.as_str()
+        }
         HelpTopic::Mcp => concat!(
             "USAGE:\n",
             concat!("  ", crate::names::cli!(), " mcp\n\n"),

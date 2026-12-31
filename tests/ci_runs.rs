@@ -594,6 +594,7 @@ const READS_NO_DOCUMENT: &[(&str, &str)] = &[
     ("src/update_cli.rs", "the steps in docs/rush-upgrade.md."),
     ("tests/control.rs", "main.join(\"docs\")"),
     ("tests/control.rs", "(&inside, \"docs\", \"alongside\")"),
+    ("tests/profile_roles.rs", "\"needs design\""),
     ("tests/workspace.rs", "create_dir(picked.join(\"docs\"))"),
     ("tests/workspace.rs", "{expected_folder}/docs"),
 ];

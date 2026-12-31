@@ -8,7 +8,7 @@ Rusterm stays agent-agnostic while giving all three interactive coding agents â€
 
 - **Tab environment isolation**: `agy` starts with `--no-server` and `codex` starts with `--no-daemon` so hooks and agent shell commands inherit this tab's `RUSTERM_SESSION_ID` instead of a shared background server ([codex.md](codex.md#the-shared-server), [agy.md](agy.md)).
 - **Once-only task and brief delivery**: prompts pass through a private `0700` launch folder and `rusterm wt exec` instead of being typed into a shell, so long text, newlines, quotes, leading `-`, and subcommand words arrive byte-for-byte once. Start briefs come through each agent's hook (or Claude's `wt exec` system prompt with `RUSTERM_START_HOOK` removed), never twice, and respect the integration switch (`RUSTERM_AGENT_CONTEXT=0`).
-- **Permission boundary**: Rusterm never answers folder-trust, hook-trust, sign-in, or tool-permission prompts, never writes trust hashes or approval settings into an agent's config, and never passes bypass flags (`--dangerously-bypass-hook-trust`, `--dangerously-bypass-approvals-and-sandbox`, `--dangerously-skip-permissions`).
+- **Permission boundary**: Rusterm never answers folder-trust, hook-trust, sign-in, or tool-permission prompts, never writes trust hashes or approval settings into an agent's config on launch, and never passes bypass flags (`--dangerously-bypass-hook-trust`, `--dangerously-bypass-approvals-and-sandbox`, `--dangerously-skip-permissions`). The one exception is the user-started `rusterm setup permission` command ([setup-permission.md](setup-permission.md)), which requires a terminal and confirmation and refuses calls from agents.
 
 ## Usage
 
@@ -17,9 +17,9 @@ Rusterm stays agent-agnostic while giving all three interactive coding agents â€
 Creates a fresh Git worktree and branch from `origin/main` (or `--base`), opens a tab, and starts the requested agent ([new-work.md](new-work.md)):
 
 ```sh
-rusterm wt new <name> [--role console|worker|reviewer] --agent claude [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
-rusterm wt new <name> [--role console|worker|reviewer] --agent agy    [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
-rusterm wt new <name> [--role console|worker|reviewer] --agent codex  [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
+rusterm wt new <name> [--role console|worker|reviewer|planner] --agent claude [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
+rusterm wt new <name> [--role console|worker|reviewer|planner] --agent agy    [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
+rusterm wt new <name> [--role console|worker|reviewer|planner] --agent codex  [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
 ```
 
 All agents can read the full offline workflow via `rusterm help wt` (which embeds `plugin/skills/new-wt/SKILL.md` without opening a window or reading agent settings). In Claude Code the same skill is also loaded as `/rusterm:new-wt`. Rusterm does not claim native skill auto-discovery for Codex or `agy`.
@@ -29,12 +29,12 @@ All agents can read the full offline workflow via `rusterm help wt` (which embed
 Opens a fresh tab in an existing directory â€” including a linked Git worktree or a plain folder outside Git â€” without invoking `git` or creating a folder, branch, or worktree ([control-plane.md](control-plane.md)):
 
 ```sh
-rusterm tab open --cwd <dir> [--role console|worker|reviewer] [--agent claude|agy|codex] [--ws <ws>] [--auth-source native|oauth|api_key]
+rusterm tab open --cwd <dir> [--role console|worker|reviewer|planner] [--agent claude|agy|codex] [--ws <ws>] [--auth-source native|oauth|api_key]
                  [--model <model>] [--effort <level>] [--session-name <name>]
                  [--prompt <text> | --prompt-file <file>] [--bg] [--json]
 ```
 
-See [profile-roles.md](profile-roles.md) for Profile role defaults, flag precedence, pre-launch binary checks, and `read_only: false` for `reviewer` until #515.
+See [profile-roles.md](profile-roles.md) for Profile role defaults, flag precedence, pre-launch binary checks, and `read_only: false` for `reviewer` (until #515) and `planner` (writable role).
 
 Ordinary `tab open` / `rusterm_open_tab` without `--agent` (including raw `--cmd`, `--reuse`, and `--worktree`) is unchanged.
 

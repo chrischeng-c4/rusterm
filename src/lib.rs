@@ -142,6 +142,7 @@ pub mod rush_bridge;
 mod sample;
 pub mod seen;
 mod sessions;
+pub mod setup_permission;
 mod shell_commands;
 #[doc(hidden)]
 pub mod slow_record;
@@ -5701,6 +5702,7 @@ pub(crate) fn restore_closed_tab(
                         binding: binding.clone(),
                         places: resume_guard::Places::current(),
                         input_seq: live.transport().user_input_seq(),
+                        user_keys: live.transport().user_keys(),
                         seen: s.claude_session_id.clone(),
                         look: resume_once::Look::First {
                             tab: Box::new(s.clone()),
@@ -7210,9 +7212,8 @@ fn rpc_profile_roles(
                 .get("role")
                 .and_then(serde_json::Value::as_str)
                 .ok_or("missing required parameter 'role'")?;
-            let role = roles::AgentRole::parse(raw_role).ok_or_else(|| {
-                format!("unknown role {raw_role:?}; expected console, worker, or reviewer.")
-            })?;
+            let role = roles::AgentRole::parse(raw_role)
+                .ok_or_else(|| roles::unknown_role_error(raw_role))?;
             let agent = params
                 .get("agent")
                 .and_then(serde_json::Value::as_str)
@@ -7257,9 +7258,8 @@ fn rpc_profile_roles(
                 .get("role")
                 .and_then(serde_json::Value::as_str)
                 .ok_or("missing required parameter 'role'")?;
-            let role = roles::AgentRole::parse(raw_role).ok_or_else(|| {
-                format!("unknown role {raw_role:?}; expected console, worker, or reviewer.")
-            })?;
+            let role = roles::AgentRole::parse(raw_role)
+                .ok_or_else(|| roles::unknown_role_error(raw_role))?;
             set_state.update(|h| {
                 h.profiles[target].profile.roles.reset(role);
             });
@@ -8855,6 +8855,7 @@ fn rpc_msg_send(
             text: formatted.clone(),
             enter: true,
             paste: false,
+            target: None,
             history: History::Has(id),
         };
         set_state.update(|h| h.hold_text(&to.tab_id, held, sessions));
@@ -9469,6 +9470,7 @@ fn rpc_tab_send(
             text: text.to_owned(),
             enter,
             paste,
+            target: None,
             history: History::IfItFails(record),
         };
         set_state.update(|h| h.hold_text(&to.tab_id, held, sessions));
