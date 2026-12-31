@@ -854,8 +854,5 @@ fn round3_point_3_open_in_folder_rejects_missing_role_and_agent() {
     };
     let err = new_work::open_in_folder(&req, &env)
         .expect_err("open_in_folder without role or agent must fail");
-    assert!(
-        err.contains("agent") || err.contains("role"),
-        "unexpected error: {err}"
-    );
+    assert_eq!(err, "'agent' or 'role' is required.");
 }

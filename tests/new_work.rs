@@ -4299,3 +4299,174 @@ fn round3_point_5_role_rejects_empty_prompt_and_bad_effort_before_profile_curren
         world.app.methods()
     );
 }
+
+#[test]
+fn round4_point_1_tab_open_role_resolves_symlink_cwd_once() {
+    let dir = Dir::new();
+    let dir_a = dir.join("dir-a");
+    let dir_b = dir.join("dir-b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    let link = dir.join("target-link");
+    symlink(&dir_a, &link).unwrap();
+
+    let bin = dir.join("bin");
+    script(
+        &bin.join("codex"),
+        "if [ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ]; then\n\
+           printf '%s' '{\"models\":[{\"slug\":\"gpt-6.3-astra\",\"display_name\":\"Astra\",\"supported_reasoning_levels\":[{\"effort\":\"persistent\"}]}]}'\n\
+           exit 0\n\
+         fi\n\
+         exit 0",
+    );
+
+    let socket = dir.join("flip.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let link_bg = link.clone();
+    let dir_b_bg = dir_b.clone();
+    let server = thread::spawn(move || {
+        let mut opened_cwd = None;
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let reply = match req["method"].as_str().unwrap() {
+                "profile.current" => {
+                    // Flip the symlink while `profile.current` is in flight.
+                    let _ = fs::remove_file(&link_bg);
+                    symlink(&dir_b_bg, &link_bg).unwrap();
+                    json!({
+                        "id": req["id"],
+                        "ok": true,
+                        "result": {
+                            "profile_id": "default",
+                            "name": "Default",
+                            "auth_source": "native"
+                        }
+                    })
+                }
+                "tab.open" => {
+                    opened_cwd = req["params"]["cwd"].as_str().map(str::to_owned);
+                    json!({
+                        "id": req["id"],
+                        "ok": false,
+                        "error": "stop-after-capture",
+                        "outcome": "not_done"
+                    })
+                }
+                other => panic!("unexpected RPC {other}"),
+            };
+            writeln!(stream, "{reply}").unwrap();
+        }
+        opened_cwd
+    });
+
+    let env = Env {
+        socket,
+        cwd: dir.0.clone(),
+        exe: PathBuf::from(env!("CARGO_BIN_EXE_rusterm")),
+        temp: dir.0.clone(),
+        git_env: Vec::new(),
+        fetch_limit: Duration::from_secs(5),
+        launch_limit: Duration::from_secs(5),
+        settle: Duration::from_millis(200),
+        catalog: rusterm::agent_catalog::Env {
+            path: Some(OsString::from(&bin)),
+            cache_dir: Some(dir.join("cache")),
+            auth_source: None,
+            claude_program: None,
+            timeout: Duration::from_secs(5),
+            ttl: Duration::from_secs(24 * 60 * 60),
+            now: 1_798_675_200,
+            extra_env: Vec::new(),
+        },
+    };
+    let req = new_work::TabOpenRequest {
+        cwd: link.to_str().unwrap().into(),
+        role: Some("reviewer".into()),
+        ..new_work::TabOpenRequest::default()
+    };
+    let _ = new_work::open_in_folder(&req, &env);
+    let opened_cwd = server.join().unwrap().expect("tab.open called");
+    assert_eq!(
+        PathBuf::from(opened_cwd),
+        fs::canonicalize(&dir_a).unwrap(),
+        "tab.open must use the directory resolved before profile.current"
+    );
+}
+
+#[test]
+fn round4_point_3_wt_new_without_role_reports_effort_before_empty_prompt() {
+    let world = World::new();
+    script(
+        &world.dir.join("bin/codex"),
+        "if [ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ]; then\n\
+           printf '%s' '{\"models\":[{\"slug\":\"gpt-5\",\"display_name\":\"GPT-5\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"high\"}]}]}'\n\
+           exit 0\n\
+         fi\nexit 0",
+    );
+    let req = Request {
+        name: "fix".into(),
+        agent: Some("codex".into()),
+        model: Some("gpt-5".into()),
+        effort: Some("persistent".into()),
+        prompt: Some(String::new()),
+        ..Request::default()
+    };
+    let err = world.run(&req).expect_err("must fail");
+    assert!(
+        err.contains("persistent") && err.contains("not supported"),
+        "{err}"
+    );
+
+    // Same order via `rusterm mcp` `rusterm_new_worktree`.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .arg("mcp")
+        .alone()
+        .env("RUSTERM_SOCKET", &world.app.socket)
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", world.dir.join("bin").display()),
+        )
+        .env("HOME", world.dir.join("home"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let rpc = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "rusterm_new_worktree",
+            "arguments": {
+                "name": "fix",
+                "agent": "codex",
+                "model": "gpt-5",
+                "effort": "persistent",
+                "prompt": ""
+            }
+        }
+    });
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{rpc}").unwrap();
+        stdin.flush().unwrap();
+    }
+    drop(child.stdin.take());
+    let mut line = String::new();
+    BufReader::new(child.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let _ = child.wait();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        text.contains("persistent") && text.contains("not supported"),
+        "{reply}"
+    );
+}
