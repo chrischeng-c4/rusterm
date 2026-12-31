@@ -130,7 +130,7 @@ With an explicit user choice, pass `--auth-source oauth` or `--auth-source api_k
 
 ## Plan an issue before work starts
 
-A `planner` looks at an issue before a worker starts and reports whether it is ready to build or needs more detail or design. It writes nothing to GitHub by itself; its verdict is text for the console and the owner. Until #515 lands, `--role planner` opens a writable tab and reports `read_only: false`.
+A `planner` looks at an issue before a worker starts and reports whether it is ready to build or needs more detail or design. It also writes, corrects, and publishes issues: it shows the draft first, the owner agrees, and then it publishes. It never closes issues and never publishes one the owner has not agreed to (this is a task instruction, not enforced by Rusterm). `console` and `worker` sessions send their issue wishes to the `planner` instead of writing issues themselves; workers deliver a pull request. Until #515 lands, `--role planner` opens a writable tab and reports `read_only: false` (a future read-only mode still needs `gh` for issues).
 
 Ask:
 
