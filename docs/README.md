@@ -61,6 +61,7 @@ Not written yet (listed without links to avoid broken references):
 - [worktree-layout.md](worktree-layout.md) — `active` — `<repo>/main` and parallel git worktree conventions.
 - [new-work.md](new-work.md) — `partial` (#522) — `rusterm wt new` and `/rusterm:new-wt` workflow.
 - [agent-launch.md](agent-launch.md) — `active` — Unified interactive agent launch specification.
+- [setup-permission.md](setup-permission.md) — `active` — One permission policy for Claude Code, `agy`, and Codex (`rusterm setup permission`, #546).
 - [agent-catalog.md](agent-catalog.md) — `active` — Agent model/effort catalog queries, per-agent caching, and unified validation (#516).
 - [start-hook.md](start-hook.md) — `active` — Delivering agent startup context via `SessionStart` hooks.
 
