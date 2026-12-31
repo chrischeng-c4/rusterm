@@ -1044,7 +1044,11 @@ fn recheck_mode_change_and_manifest_change_during_confirm_stop_write() {
     let code = run(&apply_opts(), &env, &mut mode_input, &mut out, &mut err);
     assert_eq!(code, 1, "mode change must stop claude apply");
     assert_eq!(
-        fs::metadata(claude_path(&env)).unwrap().permissions().mode() & 0o777,
+        fs::metadata(claude_path(&env))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
         0o600,
         "new mode must not be reverted"
     );
