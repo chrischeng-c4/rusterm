@@ -4000,20 +4000,25 @@ fn round2_point_1_without_role_bare_rusterm_claude_uses_path_like_main() {
     let args = world.args();
     assert!(!args.is_empty());
     assert_eq!(
-        fs::read_to_string(world.dir.join("out/program")).unwrap(),
-        "my-claude"
+        fs::canonicalize(fs::read_to_string(world.dir.join("out/program")).unwrap()).unwrap(),
+        fs::canonicalize(&custom).unwrap()
     );
 }
 
 #[test]
 fn round2_point_2_custom_profile_launcher_checks_real_claude_binary() {
-    // When launcher exists at RUSTERM_CLAUDE for a non-native profile, check
-    // the real Claude Code binary via `auth::binary()` before git/tab.open.
-    let system_has_claude = Path::new("/opt/homebrew/bin/claude").is_file()
-        || Path::new("/usr/local/bin/claude").is_file();
+    // Place a non-executable (0644) file at HOME/.local/bin/claude so
+    // `auth::binary()` always selects it first on every machine (regardless of
+    // /opt/homebrew/bin/claude), and verify `--role console` stops before git
+    // and tab.open. Removing the real-binary check must make this test fail.
     let world = World::new();
     let launcher = world.dir.join("own/launcher");
     script(&launcher, "exit 0");
+    let non_exec_claude = world.dir.join("home/.local/bin/claude");
+    fs::create_dir_all(non_exec_claude.parent().unwrap()).unwrap();
+    fs::write(&non_exec_claude, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&non_exec_claude, fs::Permissions::from_mode(0o644)).unwrap();
+
     world.app.set(|s| {
         s.profile = Some(json!({
             "profile_id": "profile-oauth",
@@ -4048,13 +4053,11 @@ fn round2_point_2_custom_profile_launcher_checks_real_claude_binary() {
         .env("RUSTERM_CLAUDE", &launcher)
         .output()
         .unwrap();
-    if !system_has_claude {
-        assert_eq!(out.status.code(), Some(1), "{out:?}");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("Install Claude Code"), "{stderr}");
-        assert!(!world.app.methods().iter().any(|m| m == "tab.open"));
-        assert!(!git_log.exists(), "git should not have been called");
-    }
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("not executable"), "{stderr}");
+    assert!(!world.app.methods().iter().any(|m| m == "tab.open"));
+    assert!(!git_log.exists(), "git should not have been called");
 }
 
 #[test]
@@ -4179,4 +4182,120 @@ fn round2_point_6_reviewer_lost_tab_open_reply_reports_read_only_false() {
     assert_eq!(err_json["outcome"], "unknown", "{err_json}");
     assert_eq!(err_json["read_only"], false, "{err_json}");
     assert_eq!(err_json["role"], "reviewer", "{err_json}");
+}
+
+#[test]
+fn round3_point_4_without_role_preserves_main_error_order() {
+    // `wt new a/b --agent bad` reports unknown agent before worktree name error.
+    let world = World::new();
+    let req = Request {
+        name: "a/b".into(),
+        agent: Some("bad".into()),
+        ..Request::default()
+    };
+    let err = world.run(&req).expect_err("must fail");
+    assert!(err.contains("unknown agent"), "{err}");
+
+    // `tab open --cwd /nonexistent --agent codex --model gpt-5 --effort persistent`
+    // reports unsupported effort before missing cwd (CLI and MCP).
+    let tab_world = World::new();
+    script(
+        &tab_world.dir.join("bin/codex"),
+        "if [ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ]; then\n\
+           printf '%s' '{\"models\":[{\"slug\":\"gpt-5\",\"display_name\":\"GPT-5\",\"supported_reasoning_levels\":[{\"effort\":\"low\"},{\"effort\":\"high\"}]}]}'\n\
+           exit 0\n\
+         fi\nexit 0",
+    );
+    let missing = tab_world.dir.join("does-not-exist");
+    let tab_req = new_work::TabOpenRequest {
+        cwd: missing.to_str().unwrap().into(),
+        agent: Some("codex".into()),
+        model: Some("gpt-5".into()),
+        effort: Some("persistent".into()),
+        ..new_work::TabOpenRequest::default()
+    };
+    let err = new_work::open_in_folder(&tab_req, &tab_world.env()).expect_err("must fail");
+    assert!(
+        err.contains("persistent") && err.contains("not supported"),
+        "{err}"
+    );
+
+    // Same order via `rusterm mcp`.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .arg("mcp")
+        .alone()
+        .env("RUSTERM_SOCKET", &tab_world.app.socket)
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", tab_world.dir.join("bin").display()),
+        )
+        .env("HOME", tab_world.dir.join("home"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "rusterm_open_tab",
+            "arguments": {
+                "cwd": missing.to_str().unwrap(),
+                "agent": "codex",
+                "model": "gpt-5",
+                "effort": "persistent"
+            }
+        }
+    });
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+    }
+    drop(child.stdin.take());
+    let mut line = String::new();
+    BufReader::new(child.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let _ = child.wait();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        text.contains("persistent") && text.contains("not supported"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn round3_point_5_role_rejects_empty_prompt_and_bad_effort_before_profile_current() {
+    let world = World::new();
+    let req = Request {
+        name: "empty-prompt".into(),
+        role: Some("worker".into()),
+        prompt: Some(String::new()),
+        ..Request::default()
+    };
+    let err = world.run(&req).expect_err("empty prompt must fail");
+    assert!(err.contains("empty"), "{err}");
+    assert!(
+        !world.app.methods().iter().any(|m| m == "profile.current"),
+        "{:?}",
+        world.app.methods()
+    );
+
+    let req = Request {
+        name: "bad-effort".into(),
+        role: Some("worker".into()),
+        effort: Some("123".into()),
+        ..Request::default()
+    };
+    let err = world.run(&req).expect_err("bad effort must fail");
+    assert!(err.contains("effort"), "{err}");
+    assert!(
+        !world.app.methods().iter().any(|m| m == "profile.current"),
+        "{:?}",
+        world.app.methods()
+    );
 }

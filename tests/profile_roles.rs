@@ -815,3 +815,47 @@ fn round2_point_5_model_syntax_checked_without_agent() {
     assert!(agent_catalog::check_model_syntax("opus").is_ok());
     assert!(agent_catalog::check_model_syntax("gpt-6.3-astra").is_ok());
 }
+
+#[test]
+fn round3_point_5_effort_syntax_any_rejects_non_lowercase() {
+    for bad in ["123", "", "-x", "HIGH", "high1", "a b"] {
+        assert!(
+            agent_catalog::check_effort_syntax_any(bad).is_err(),
+            "expected error for {bad:?}"
+        );
+    }
+    for good in ["low", "medium", "high", "xhigh", "max", "persistent"] {
+        assert!(
+            agent_catalog::check_effort_syntax_any(good).is_ok(),
+            "expected ok for {good:?}"
+        );
+    }
+}
+
+#[test]
+fn round3_point_3_open_in_folder_rejects_missing_role_and_agent() {
+    let dir = Dir::new();
+    let req = new_work::TabOpenRequest {
+        cwd: dir.0.to_str().unwrap().into(),
+        role: None,
+        agent: None,
+        ..new_work::TabOpenRequest::default()
+    };
+    let env = new_work::Env {
+        socket: dir.join("unused.sock"),
+        cwd: dir.0.clone(),
+        exe: PathBuf::from("/bin/true"),
+        temp: dir.0.clone(),
+        git_env: Vec::new(),
+        fetch_limit: Duration::from_secs(1),
+        launch_limit: Duration::from_secs(1),
+        settle: Duration::from_secs(1),
+        catalog: dir.env(1_798_675_200),
+    };
+    let err = new_work::open_in_folder(&req, &env)
+        .expect_err("open_in_folder without role or agent must fail");
+    assert!(
+        err.contains("agent") || err.contains("role"),
+        "unexpected error: {err}"
+    );
+}
