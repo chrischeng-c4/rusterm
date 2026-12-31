@@ -12,7 +12,7 @@ rusterm wt new <name> [--ws <ws>] [--branch <br>] [--base <ref>]
                [--prompt <text> | --prompt-file <file>] [--bg] [--json]
 ```
 
-The MCP tool `rusterm_new_worktree` does the same, with `name`, `workspace`, `branch`, `base`, `role`, `agent`, `model`, `effort`, `session_name`, `prompt`, `prompt_file` and `background`. See [profile-roles.md](profile-roles.md) for role defaults, precedence, and the writable `reviewer` note (`read_only: false` until #515).
+The MCP tool `rusterm_new_worktree` does the same, with `name`, `workspace`, `branch`, `base`, `role`, `agent`, `model`, `effort`, `session_name`, `prompt`, `prompt_file` and `background`. See [profile-roles.md](profile-roles.md) for role defaults, precedence, and the writable notes (`reviewer`: `read_only: false` until #515; `planner`: writable role, `read_only: false`).
 
 The name of the command and of the skill may still change. The words of the command are constants in `src/new_work.rs`; the name of the skill is its folder in `plugin/skills/`.
 
