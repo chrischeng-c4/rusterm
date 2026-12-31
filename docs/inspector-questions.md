@@ -75,4 +75,4 @@ When a caller cancels, only that request is removed and the next queued request 
   - Live answering panel, origin waiting card, and two-path cancellation notice from `src/ask/` are mounted inside `InspectorPage::Questions` (`src/inspector.rs`, `src/ask/panel.rs`).
   - Narrow overlay is mounted in `src/view.rs`, with `⌘I`, 4-level `Esc` priority, and `⌘J` entry in `src/lib.rs` and `src/ask/window.rs`.
   - `Rusterm::counted_folder()` in `src/lib.rs` pauses `ChangesWorker` git counts on `Questions`.
-  - `#400` `Loops` is not yet in `InspectorPage` (`src/process_page.rs`); issue #400 and #501 remain open.
+  - `#400` `Loops` is not built yet and is not in `InspectorPage` (`src/process_page.rs`).

@@ -13,7 +13,7 @@ plain terminal there.
 
 Decided by the owner on 2026-12-27: the messages of part 3 (#414) are built now,
 so that agents of different kinds can write to each other through
-`rusterm msg send`. Part 1 (#412) is implemented in `src/agy_resume.rs` (the issue remains open); #415 and #416 remain open.
+`rusterm msg send`. Part 1 (#412) is implemented in `src/agy_resume.rs`; #415 and #416 are not built yet.
 
 | Part | What the user gets | Visible |
 |---|---|---|

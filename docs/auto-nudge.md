@@ -172,7 +172,7 @@ Only a message in which the rules see a sign of a question causes a call.
 
 | Result | What Rusterm does |
 |---|---|
-| You are needed | What Auto-Ask did before: it asks Claude Code to use `AskUserQuestion`. The question panel of #466 is implemented in `src/ask/panel.rs` (issue #466 remains open) |
+| You are needed | What Auto-Ask did before: it asks Claude Code to use `AskUserQuestion`. The question panel of #466 is implemented in `src/ask/panel.rs` |
 | Decide alone, *Tell it to decide* | Writes one line to the agent. The notice in the tab says so, with the short question, and has **Show the question** |
 | Decide alone, *Leave it to me* | Nothing |
 | No question | Nothing |

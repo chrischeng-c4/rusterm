@@ -99,7 +99,7 @@ Moving or returning a question preserves:
 
 ## Implementation order
 
-`#498` is merged; console designation and menu labels are implemented in `src/view.rs` (issue `#499` remains open):
+Console designation and menu labels are implemented in `src/view.rs` (#498, #499):
 
 1. **Failing tests (TDD)**: write and commit failing tests covering the acceptance criteria below before implementation code.
 2. **Workspace console storage and resolver**: add optional `console_tab_id` to workspace persistence (`workspaces.json`), resolve designated `tab_id` or unique `<workspace>:console`, and expose **Set as console** / **Unset console** in the tab menu (`src/view.rs`).
