@@ -592,6 +592,10 @@ fn agent_keys_for_agy_deliver_only_to_agy() {
     refused(&mut tab, &message, Why::Ended);
 }
 
+/// Guards the lower-level `deliver_agent::keys` function against future callers
+/// that pass `For::AgentKeys { enter: true }` with non-empty text (today
+/// `held_text::type_next` routes non-empty `enter: true` to `For::Agent`, so
+/// `type_next` itself never builds this combination).
 #[test]
 fn keys_recheck_foreground_agent_before_enter() {
     type During = fn(&mut AgyTab, usize);
@@ -1002,7 +1006,9 @@ fn rule5_unrecognized_non_shell_sends_when_report_and_box_valid() {
     assert_eq!(try_now(&mut tab, &message), Answer::Sent(Draft::None));
     assert_eq!(tab.agy.sent, ["for stand-in"]);
 
-    // Without `status.job` (old `rustermd`), `Front::Other` is refused.
+    // Without `status.job` (old `rustermd`), held texts (`For::Agent`) are
+    // refused under `Front::Other`, while normal messages (`For::Anyone`) keep
+    // `main`'s behavior and still send when the report and box are valid.
     let mut tab = AgyTab::new(FakeAgy::default());
     tab.old_rustermd = true;
     tab.front = Some(agent::Front::Other);
@@ -1011,6 +1017,12 @@ fn rule5_unrecognized_non_shell_sends_when_report_and_box_valid() {
         ..tab.message("refuse without job")
     };
     refused(&mut tab, &message, Why::Ended);
+
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.old_rustermd = true;
+    tab.front = Some(agent::Front::Other);
+    assert_eq!(tab.send("normal old rustermd"), Answer::Sent(Draft::None));
+    assert_eq!(tab.agy.sent, ["normal old rustermd"]);
 
     // Mismatched job under `Front::Other` (e.g. pwsh/xonsh after agy exited) is refused.
     let mut tab = AgyTab::new(FakeAgy::default());

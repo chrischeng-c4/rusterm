@@ -537,7 +537,9 @@ fn codex_front_rules_refuse_shell_unknown_and_wrong_agent_but_allow_other() {
     assert_eq!(try_now(&mut tab, &message), Answer::Sent(Draft::None));
     assert_eq!(tab.codex.sent, ["hi"]);
 
-    // Without `status.job` (old `rustermd`), `Front::Other` is refused.
+    // Without `status.job` (old `rustermd`), held texts (`For::Agent`) are
+    // refused under `Front::Other`, while normal messages (`For::Anyone`) keep
+    // `main`'s behavior and still send when the report and box are valid.
     let mut tab = CodexTab::new(FakeCodex::default());
     tab.old_rustermd = true;
     tab.front = Some(agent::Front::Other);
@@ -551,6 +553,12 @@ fn codex_front_rules_refuse_shell_unknown_and_wrong_agent_but_allow_other() {
     };
     assert_eq!(try_now(&mut tab, &message), not(Why::Ended));
     assert!(tab.writes.is_empty());
+
+    let mut tab = CodexTab::new(FakeCodex::default());
+    tab.old_rustermd = true;
+    tab.front = Some(agent::Front::Other);
+    assert_eq!(tab.send("normal old rustermd"), Answer::Sent(Draft::None));
+    assert_eq!(tab.codex.sent, ["normal old rustermd"]);
 
     // Recognized Codex in front succeeds with and without `status.job`.
     for old_rustermd in [false, true] {

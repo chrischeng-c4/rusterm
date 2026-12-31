@@ -2079,7 +2079,8 @@ while (1) {{
         std::fs::write(bin.join("prompt.sh"), "exec cat > /dev/null\n").unwrap();
         let (_window, state, sessions) = open(rusterm(vec![agy_tab(agy_id)]), Some(bin));
         let id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
-        let msg_id = record_msg(0, &id, "after agy ends");
+        let msg_agy = record_msg(0, &id, "after agy ends");
+        let msg_codex = record_msg(0, &id, "pinned to codex");
         state.1.update(|h| {
             h.hold_text(
                 &id,
@@ -2088,7 +2089,18 @@ while (1) {{
                     enter: true,
                     paste: false,
                     target: None,
-                    history: History::Has(msg_id),
+                    history: History::Has(msg_agy),
+                },
+                &sessions,
+            );
+            h.hold_text(
+                &id,
+                Held {
+                    text: "pinned to codex".into(),
+                    enter: true,
+                    paste: false,
+                    target: Some(Program::Codex),
+                    history: History::Has(msg_codex),
                 },
                 &sessions,
             );
@@ -2102,8 +2114,12 @@ while (1) {{
             h.move_texts(&sessions);
         });
         assert_eq!(
-            history_of(msg_id),
+            history_of(msg_agy),
             ("failed".into(), Some("agy has ended".into()))
+        );
+        assert_eq!(
+            history_of(msg_codex),
+            ("failed".into(), Some("codex has ended".into()))
         );
     }
 
@@ -2170,7 +2186,13 @@ while (1) {{
         );
         assert_eq!(
             history_of(msg_id),
-            ("failed".into(), Some("agy has ended".into()))
+            (
+                "failed".into(),
+                Some(
+                    "agy has ended or could not be confirmed in front, or the tab was closed"
+                        .into()
+                )
+            )
         );
     }
 
