@@ -99,7 +99,7 @@ impl Window {
         Self { harness, socket }
     }
 
-    fn rpc(&mut self, method: &str, params: Value) -> Value {
+    fn try_rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let socket = self.socket.clone();
         let name = method.to_owned();
         let (tx, rx) = mpsc::channel();
@@ -107,11 +107,16 @@ impl Window {
         let deadline = Instant::now() + LIMIT;
         loop {
             if let Ok(result) = rx.try_recv() {
-                return result.unwrap_or_else(|why| panic!("{method}: {why}"));
+                return result;
             }
             assert!(Instant::now() < deadline, "no answer to {method}");
             self.harness.take_wake(Duration::from_millis(10));
         }
+    }
+
+    fn rpc(&mut self, method: &str, params: Value) -> Value {
+        self.try_rpc(method, params)
+            .unwrap_or_else(|why| panic!("{method}: {why}"))
     }
 
     fn first_caller(&mut self) -> Caller {
@@ -3120,10 +3125,23 @@ fn workspace_close_and_process_exit_end_questions_without_stale_answer_or_daemon
     window.open_questions();
     window.shows("ask-panel");
     window.press("ask-option-0");
-    window.rpc(
+    // The shell can exit after receiving `exit\n` and before the trailing Enter
+    // write finishes, closing the tab mid-send (Outcome::Unknown). Accept only
+    // success or that exact uncertain outcome; all other errors still fail.
+    let partial_exit = format!(
+        "failed to write to terminal: the tab was closed or {} did not answer; \
+         a part of the text may have arrived. Look at `{} tab read <id>` before you try again.",
+        rusterm::names::DAEMON,
+        rusterm::names::CLI,
+    );
+    match window.try_rpc(
         "tab.send",
         json!({ "session_id": worker.session, "text": "exit\n" }),
-    );
+    ) {
+        Ok(_) => {}
+        Err(why) if why == partial_exit => {}
+        Err(why) => panic!("tab.send: {why}"),
+    }
     assert_eq!(
         window.answer_of(q1),
         json!({ "result": "not_answered", "reason": "tab_closed" })
