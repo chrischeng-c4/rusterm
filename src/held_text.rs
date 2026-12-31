@@ -178,6 +178,9 @@ pub(crate) struct Awaits {
     into: Option<(SessionId, control::Call)>,
     /// Keys typed by the user before Claude was asked for.
     user_keys_before: u64,
+    /// The agent this wait was pinned to, so failure reasons still name it
+    /// after `tab.other_agent` has been cleared.
+    target: Option<Program>,
     /// The text before, which knows whether Claude worked already when it was
     /// typed. `None` before the first text.
     before: Option<control::Call>,
@@ -223,6 +226,7 @@ impl Awaits {
             typing: None,
             into: None,
             user_keys_before: 0,
+            target: None,
             before: None,
         }
     }
@@ -269,7 +273,14 @@ impl Rusterm {
     /// The conversation of the tab is to be resumed in it.
     pub(crate) fn await_claude(&mut self, tab_id: &str) {
         self.refusals.remove(tab_id);
-        self.awaits(tab_id);
+        let target = self
+            .place_of(tab_id)
+            .map(|place| self.tab_at(place))
+            .and_then(pinned_target);
+        let awaits = self.awaits(tab_id);
+        if target.is_some() {
+            awaits.target = target;
+        }
     }
 
     fn awaits(&mut self, tab_id: &str) -> &mut Awaits {
@@ -293,6 +304,7 @@ impl Rusterm {
             .and_then(|live| live.status())
             .and_then(|s| s.job);
         let user_keys_before = live.map_or(0, |live| live.transport().user_keys());
+        let target = tab.and_then(pinned_target);
         let awaits = self.awaited.entry(tab_id.to_owned());
         let awaits = awaits.or_insert_with(Awaits::new);
         if awaits.is_idle() {
@@ -303,6 +315,9 @@ impl Rusterm {
         awaits.old_report = old_report;
         awaits.old_job = old_job;
         awaits.user_keys_before = user_keys_before;
+        if target.is_some() {
+            awaits.target = target;
+        }
     }
 
     /// The resume in this shell came to nothing, and no notice says so.
@@ -393,7 +408,7 @@ impl Rusterm {
             };
             return match fresh {
                 true => TextFor::Goes,
-                false => TextFor::Refused(not_reported(expected_program(tab))),
+                false => TextFor::Refused(not_reported(expected_program(tab).or(awaits.target))),
             };
         }
         let asked = tab.resume_pending && tab.claude_session_id.is_some();
@@ -436,10 +451,14 @@ impl Rusterm {
                 })
                 .and_then(pinned_target);
         }
+        let target = held.target;
         self.start_tab(tab_id, None, sessions);
         let tx = self.starts.tx.clone();
         // They are there already, unless the tab was closed right now.
         let awaits = self.awaits(tab_id);
+        if awaits.target.is_none() {
+            awaits.target = target;
+        }
         awaits.texts.push(held);
         if awaits.timed {
             return;
@@ -475,7 +494,7 @@ impl Rusterm {
         if shell_ended {
             return Now::WillNotCome("its shell has ended");
         }
-        let expected = expected_program(tab);
+        let expected = expected_program(tab).or(awaits.target);
         let ready = ready_program(tab);
         let reports = live
             .as_ref()
@@ -592,16 +611,23 @@ impl Rusterm {
                 }
                 // The entry stays, so that later texts are refused.
                 Now::Late => {
+                    let awaits = self.awaited.get_mut(&tab_id);
+                    let target = awaits.as_ref().and_then(|a| a.target);
                     let program = self
                         .place_of(&tab_id)
-                        .and_then(|place| expected_program(self.tab_at(place)));
+                        .and_then(|place| expected_program(self.tab_at(place)))
+                        .or(target);
                     let awaits = self.awaited.get_mut(&tab_id);
                     for held in awaits
                         .map(|a| std::mem::take(&mut a.texts))
                         .into_iter()
                         .flatten()
                     {
-                        self.text_is_done(&tab_id, held.history, Some(not_ready_in_time(program)));
+                        self.text_is_done(
+                            &tab_id,
+                            held.history,
+                            Some(not_ready_in_time(held.target.or(program))),
+                        );
                     }
                 }
                 Now::Ready => self.type_next(&tab_id, sessions),
@@ -627,7 +653,7 @@ impl Rusterm {
         };
         let held = awaits.texts.remove(0);
         let Some(program) = program else {
-            let why = held.target.map_or_else(|| ended(expected), changed_program);
+            let why = ended(held.target.or(expected).or(awaits.target));
             self.text_is_done(tab_id, held.history, Some(why));
             return;
         };
@@ -667,6 +693,12 @@ impl Rusterm {
                 deliver::Answer::Not { why: Why::Gone, .. } => {
                     Err((CLOSED.to_owned(), Outcome::NotDone))
                 }
+                deliver::Answer::Not {
+                    why: Why::Ended, ..
+                } => match message.whom.agent() {
+                    Some(program) => Err((ended(Some(program)).to_owned(), Outcome::NotDone)),
+                    None => Ok(Some(answer)),
+                },
                 answer => Ok(Some(answer)),
             };
             tx.send(Told::TextIsDone {
@@ -2131,7 +2163,11 @@ while (1) {{
                 h.awaited.get(&id).is_some_and(|a| a.typing.is_some()),
             )
         });
-        assert!(settled, "stayed in starting: {:?}; {diag}", history_of(msg_id));
+        assert!(
+            settled,
+            "stayed in starting: {:?}; {diag}",
+            history_of(msg_id)
+        );
         assert_eq!(
             history_of(msg_id),
             ("failed".into(), Some("agy has ended".into()))
@@ -2181,7 +2217,10 @@ while (1) {{
             );
             assert!(h.text_must_wait(&tab_id));
             assert_eq!(
-                h.awaited.get(&tab_id).and_then(|a| a.texts.first()).and_then(|t| t.target),
+                h.awaited
+                    .get(&tab_id)
+                    .and_then(|a| a.texts.first())
+                    .and_then(|t| t.target),
                 Some(Program::Agy)
             );
             // Finish placing the reopened tab in the workspace and start it.
