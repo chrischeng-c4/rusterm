@@ -1457,3 +1457,146 @@ fn finding_11_refuses_write_when_result_exceeds_size_limit() {
     assert_eq!(code, 1, "oversized result must be refused; err={err}");
     assert_eq!(fs::read_to_string(codex_path(&env)).unwrap(), big);
 }
+
+// --- Recheck C (#548) ---
+
+#[test]
+fn recheck_c_stale_manifest_entry_cleared_on_noop_undo_and_does_not_claim_user_rules() {
+    let root = fresh_root("recheck-c-stale-manifest");
+    let env = make_env(&root, &["claude"]);
+
+    // Simulate a crash after write-ahead manifest save and before settings write:
+    // the manifest claims Rusterm added Bash(git *), but the settings file has no rules yet.
+    let manifest_path = env.home.join(".rusterm/setup-permission.json");
+    fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+    let stale_manifest = serde_json::json!({
+        "entries": {
+            "claude": {
+                "path": claude_path(&env).to_string_lossy(),
+                "base_dir": env.home.to_string_lossy(),
+                "existed": true,
+                "added_allow": ["Bash(git *)"],
+                "added_ask": [],
+                "added_lines": [],
+                "added_header": false,
+                "created_permissions_obj": false,
+                "created_allow_arr": false,
+                "created_ask_arr": false
+            }
+        }
+    });
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&stale_manifest).unwrap(),
+    )
+    .unwrap();
+    fs::create_dir_all(claude_path(&env).parent().unwrap()).unwrap();
+    fs::write(claude_path(&env), r#"{"permissions":{"allow":[]}}"#).unwrap();
+
+    // Undo finds nothing to remove (Noop), yet MUST clear the stale manifest entry!
+    let undo = Options {
+        agent: Some(Agent::Claude),
+        mode: Mode::Undo,
+        dry_run: false,
+        json: false,
+    };
+    let (code, out, err) = run_cmd(&undo, &env, "y\n");
+    assert_eq!(code, 0, "out={out}\nerr={err}");
+    assert!(
+        !manifest_path.exists(),
+        "stale manifest entry must be cleared on noop undo"
+    );
+
+    // User later adds Bash(git *) themselves; a subsequent undo must NOT remove it.
+    let user_file = r#"{"permissions":{"allow":["Bash(git *)"]}}"#;
+    fs::write(claude_path(&env), user_file).unwrap();
+    let (code2, _out2, _err2) = run_cmd(&undo, &env, "y\n");
+    assert_eq!(code2, 0);
+    let after = strs(&read_json(&claude_path(&env))["permissions"]["allow"]);
+    assert_eq!(after, vec!["Bash(git *)"]);
+}
+
+#[test]
+fn recheck_c_second_codex_home_keeps_first_manifest_entry() {
+    let root = fresh_root("recheck-c-two-codex-homes");
+    let mut env = make_env(&root, &["codex"]);
+    let codex_a = root.join("codex-a");
+    let codex_b = root.join("codex-b");
+
+    env.codex_home = codex_a.clone();
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+    assert!(codex_a.join("rules/rusterm.rules").is_file());
+
+    env.codex_home = codex_b.clone();
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+    assert!(codex_b.join("rules/rusterm.rules").is_file());
+
+    let manifest_path = env.home.join(".rusterm/setup-permission.json");
+    let manifest = read_json(&manifest_path);
+    let paths: Vec<String> = manifest["entries"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(|v| v["path"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        paths.contains(&codex_a.join("rules/rusterm.rules").to_string_lossy().into_owned()),
+        "manifest lost first CODEX_HOME entry: {paths:?}"
+    );
+    assert!(
+        paths.contains(&codex_b.join("rules/rusterm.rules").to_string_lossy().into_owned()),
+        "manifest missing second CODEX_HOME entry: {paths:?}"
+    );
+
+    // Undo removes BOTH files and clears the manifest.
+    let undo = Options {
+        agent: Some(Agent::Codex),
+        mode: Mode::Undo,
+        dry_run: false,
+        json: false,
+    };
+    let (ucode, uout, uerr) = run_cmd(&undo, &env, "y\n");
+    assert_eq!(ucode, 0, "out={uout}\nerr={uerr}");
+    assert!(!codex_a.join("rules/rusterm.rules").exists());
+    assert!(!codex_b.join("rules/rusterm.rules").exists());
+    assert!(!manifest_path.exists());
+}
+
+#[test]
+fn recheck_c_codex_undo_works_without_codex_or_with_old_codex() {
+    let root = fresh_root("recheck-c-codex-undo-offline");
+    let mut env = make_env(&root, &["codex"]);
+
+    fs::create_dir_all(codex_path(&env).parent().unwrap()).unwrap();
+    let user_rule = "prefix_rule(pattern = [\"echo\"], decision = \"allow\")\n";
+    fs::write(codex_path(&env), user_rule).unwrap();
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+
+    // 1. Remove codex from PATH completely (missing binary).
+    env.path = OsString::from(root.join("empty-bin"));
+    let undo = Options {
+        agent: Some(Agent::Codex),
+        mode: Mode::Undo,
+        dry_run: false,
+        json: false,
+    };
+    let (code, out, err) = run_cmd(&undo, &env, "y\n");
+    assert_eq!(code, 0, "codex undo must not need codex binary: out={out}\nerr={err}");
+    assert_eq!(fs::read_to_string(codex_path(&env)).unwrap(), user_rule);
+
+    // 2. Old codex that fails `execpolicy check`: apply again with working stub, then undo with failing stub.
+    let bin = root.join("bin");
+    env.path = OsString::from(&bin);
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+
+    let old_bin = root.join("old-bin");
+    fs::create_dir_all(&old_bin).unwrap();
+    let old_codex = old_bin.join("codex");
+    fs::write(&old_codex, "#!/bin/sh\necho 'unknown subcommand execpolicy' >&2\nexit 2\n").unwrap();
+    fs::set_permissions(&old_codex, fs::Permissions::from_mode(0o755)).unwrap();
+    env.path = OsString::from(&old_bin);
+
+    let (code2, out2, err2) = run_cmd(&undo, &env, "y\n");
+    assert_eq!(code2, 0, "codex undo must not call execpolicy check: out={out2}\nerr={err2}");
+    assert_eq!(fs::read_to_string(codex_path(&env)).unwrap(), user_rule);
+}
