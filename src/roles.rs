@@ -92,6 +92,21 @@ impl AgentRole {
             Self::Console | Self::Worker => None,
         }
     }
+
+    /// Human-readable write-mode note for CLI text output. Only `reviewer`
+    /// mentions `#515`; `planner` writes files and is not a read-only role.
+    pub const fn read_only_note(self) -> Option<&'static str> {
+        match self {
+            Self::Reviewer => Some("read_only: false; this tab can write files until #515"),
+            Self::Planner => Some("read_only: false"),
+            Self::Console | Self::Worker => None,
+        }
+    }
+
+    /// Whether this role waits for #515 to become read-only.
+    pub const fn read_only_pending_515(self) -> bool {
+        matches!(self, Self::Reviewer)
+    }
 }
 
 /// Pipe-separated role names derived from [`AgentRole::ALL`].
@@ -106,12 +121,12 @@ pub fn names_comma() -> &'static str {
     TEXT.as_str()
 }
 
-/// Comma-separated role names that currently report `read_only: false` until #515.
+/// Comma-separated role names that wait for #515 to become read-only.
 pub fn read_only_pending_names() -> &'static str {
     static TEXT: LazyLock<String> = LazyLock::new(|| {
         AgentRole::ALL
             .iter()
-            .filter(|r| r.read_only_flag() == Some(false))
+            .filter(|r| r.read_only_pending_515())
             .map(|r| r.as_str())
             .collect::<Vec<_>>()
             .join(", ")

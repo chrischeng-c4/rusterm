@@ -224,12 +224,9 @@ impl Started {
             text.push_str(&format!("  session     {}\n", self.session_name));
         }
         if let Some(role) = self.role {
-            match role.read_only_flag() {
-                Some(false) => text.push_str(&format!(
-                    "  role        {} (read_only: false; this tab can write files until #515)\n",
-                    role.as_str()
-                )),
-                _ => text.push_str(&format!("  role        {}\n", role.as_str())),
+            match role.read_only_note() {
+                Some(note) => text.push_str(&format!("  role        {} ({note})\n", role.as_str())),
+                None => text.push_str(&format!("  role        {}\n", role.as_str())),
             }
         }
         if self.waits {
@@ -1026,12 +1023,12 @@ pub(crate) fn start(
             }
         };
         let ro_note = if maybe_tab {
-            match checked.role.and_then(|r| r.read_only_flag()) {
-                Some(false) => " (read_only: false; this tab can write files until #515)",
-                _ => "",
+            match checked.role.and_then(|r| r.read_only_note()) {
+                Some(note) => format!(" ({note})"),
+                None => String::new(),
             }
         } else {
-            ""
+            String::new()
         };
         let out = failed.explained(|why| {
             in_repo(format!(
@@ -1267,12 +1264,9 @@ impl OpenedAgentTab {
             text.push_str(&format!("  session     {}\n", self.session_name));
         }
         if let Some(role) = self.role {
-            match role.read_only_flag() {
-                Some(false) => text.push_str(&format!(
-                    "  role        {} (read_only: false; this tab can write files until #515)\n",
-                    role.as_str()
-                )),
-                _ => text.push_str(&format!("  role        {}\n", role.as_str())),
+            match role.read_only_note() {
+                Some(note) => text.push_str(&format!("  role        {} ({note})\n", role.as_str())),
+                None => text.push_str(&format!("  role        {}\n", role.as_str())),
             }
         }
         if self.waits {
@@ -1504,12 +1498,12 @@ pub(crate) fn start_in_folder(
             }
         };
         let ro_note = if maybe_tab {
-            match selection.role.and_then(|r| r.read_only_flag()) {
-                Some(false) => " (read_only: false; this tab can write files until #515)",
-                _ => "",
+            match selection.role.and_then(|r| r.read_only_note()) {
+                Some(note) => format!(" ({note})"),
+                None => String::new(),
             }
         } else {
-            ""
+            String::new()
         };
         let out = failed.explained(|why| {
             format!(

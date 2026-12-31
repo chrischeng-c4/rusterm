@@ -593,8 +593,9 @@ fn open_tab_tool_schema() -> Value {
                     "type": "string",
                     "enum": crate::roles::AgentRole::NAMES,
                     "description": format!(
-                        "Optional role default from the calling Profile (flags override profile defaults, which override built-in defaults; changing 'agent' drops prior model and effort). Note: {} currently open writable tabs (read_only: false until #515), and codex 'persistent' warns that messages queue (#510).",
-                        crate::roles::read_only_pending_names()
+                        "Optional role default from the calling Profile (flags override profile defaults, which override built-in defaults; changing 'agent' drops prior model and effort). Note: '{}' is currently writable (read_only: false until #515); '{}' writes files and reports read_only: false; and codex 'persistent' warns that messages queue (#510).",
+                        crate::roles::read_only_pending_names(),
+                        crate::roles::AgentRole::Planner.as_str()
                     )
                 },
                 "model": {
@@ -665,8 +666,9 @@ pub fn tool_definitions() -> Value {
                         "type": "string",
                         "enum": crate::roles::AgentRole::NAMES,
                         "description": format!(
-                            "Optional role default from the calling Profile (flags override profile defaults, which override built-in defaults; changing 'agent' drops prior model and effort). Note: {} currently open writable tabs (read_only: false until #515), and codex 'persistent' warns that messages queue (#510).",
-                            crate::roles::read_only_pending_names()
+                            "Optional role default from the calling Profile (flags override profile defaults, which override built-in defaults; changing 'agent' drops prior model and effort). Note: '{}' is currently writable (read_only: false until #515); '{}' writes files and reports read_only: false; and codex 'persistent' warns that messages queue (#510).",
+                            crate::roles::read_only_pending_names(),
+                            crate::roles::AgentRole::Planner.as_str()
                         )
                     },
                     "agent": {"type": "string", "enum": crate::new_work::AGENTS},
