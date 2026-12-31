@@ -703,22 +703,29 @@ fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
 
     // Verify known prefix-matching behavior and ask-beats-allow precedence.
     for (cmd, expected) in [
-        (&["cargo", "test"][..], "allow"),
-        (&["cargo", "publish"][..], "prompt"),
-        (&["cargo", "+stable", "publish"][..], "prompt"),
-        (&["git", "push", "origin", "main"][..], "allow"),
-        (&["git", "push", "--mirror", "origin"][..], "prompt"),
-        (&["git", "push", "--prune", "origin"][..], "prompt"),
-        (&["git", "push", "--force", "origin", "main"][..], "prompt"),
-        (&["git", "push", "origin", "main", "--force"][..], "allow"),
-        (&["gh", "run", "view", "1"][..], "allow"),
-        (&["gh", "run", "list"][..], "allow"),
-        (&["gh", "run", "watch", "1"][..], "allow"),
-        (&["gh", "run", "cancel", "1"][..], "prompt"),
-        (&["gh", "pr", "view", "1"][..], "allow"),
-        (&["gh", "pr", "merge", "1"][..], "prompt"),
-        (&["rusterm", "tab", "list"][..], "allow"),
-        (&["rusterm", "update"][..], "prompt"),
+        (&["cargo", "test"][..], Some("allow")),
+        (&["cargo", "publish"][..], Some("prompt")),
+        (&["cargo", "+stable", "publish"][..], Some("prompt")),
+        (&["git", "push", "origin", "main"][..], Some("allow")),
+        (&["git", "push", "--mirror", "origin"][..], Some("prompt")),
+        (&["git", "push", "--prune", "origin"][..], Some("prompt")),
+        (
+            &["git", "push", "--force", "origin", "main"][..],
+            Some("prompt"),
+        ),
+        (
+            &["git", "push", "origin", "main", "--force"][..],
+            Some("allow"),
+        ),
+        (&["gh", "run", "view", "1"][..], Some("allow")),
+        (&["gh", "run", "list"][..], Some("allow")),
+        (&["gh", "run", "watch", "1"][..], Some("allow")),
+        // Narrowed gh run must not match cancel (no rule => default policy, not allow).
+        (&["gh", "run", "cancel", "1"][..], None),
+        (&["gh", "pr", "view", "1"][..], Some("allow")),
+        (&["gh", "pr", "merge", "1"][..], Some("prompt")),
+        (&["rusterm", "tab", "list"][..], Some("allow")),
+        (&["rusterm", "update"][..], Some("prompt")),
     ] {
         let out = Command::new(&codex_bin)
             .alone()
@@ -731,11 +738,7 @@ fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
             .unwrap();
         assert!(out.status.success(), "execpolicy failed for {cmd:?}");
         let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(
-            parsed["decision"].as_str(),
-            Some(expected),
-            "{cmd:?}: {parsed}"
-        );
+        assert_eq!(parsed["decision"].as_str(), expected, "{cmd:?}: {parsed}");
     }
 }
 
@@ -951,7 +954,11 @@ fn finding_2_undo_verifies_backup_integrity_before_restoring() {
     // Corrupt/truncate the backup file.
     let manifest_path = env.home.join(".rusterm/setup-permission.json");
     let manifest: Value = read_json(&manifest_path);
-    let backup = PathBuf::from(manifest["entries"]["claude"]["backup_path"].as_str().unwrap());
+    let backup = PathBuf::from(
+        manifest["entries"]["claude"]["backup_path"]
+            .as_str()
+            .unwrap(),
+    );
     fs::write(&backup, "").unwrap();
 
     let undo = Options {
@@ -1050,7 +1057,11 @@ fn finding_8_reapply_after_removing_one_rule_merges_manifest_for_full_undo() {
     let env = make_env(&root, &["claude"]);
 
     fs::create_dir_all(claude_path(&env).parent().unwrap()).unwrap();
-    fs::write(claude_path(&env), r#"{"permissions":{"allow":["Bash(pre *)"]}}"#).unwrap();
+    fs::write(
+        claude_path(&env),
+        r#"{"permissions":{"allow":["Bash(pre *)"]}}"#,
+    )
+    .unwrap();
 
     assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
 
@@ -1146,7 +1157,10 @@ fn finding_10_json_write_mode_shows_plan_and_limits_before_prompt_and_undo_inclu
     let (uc, uo, _) = run_cmd(&undo_text, &env, "");
     assert_eq!(uc, 0);
     for limit in KNOWN_LIMITS {
-        assert!(uo.contains(limit), "missing limit {limit:?} in undo output: {uo}");
+        assert!(
+            uo.contains(limit),
+            "missing limit {limit:?} in undo output: {uo}"
+        );
     }
     let undo_json = Options {
         agent: Some(Agent::Claude),
