@@ -200,8 +200,9 @@ pub(super) fn has_box(agent: &Agent, now: &Now) -> bool {
 /// 2. Foreground is unknown or process exited -> `false`.
 /// 3. Reported job and foreground job both exist and differ -> `false`.
 /// 4. Foreground is a recognized agent -> `true` iff it matches `agent`.
-/// 5. Foreground is a non-shell unrecognized process -> `true` (callers also
-///    require a valid agent report and readable input box before writing).
+/// 5. Foreground is a non-shell unrecognized process -> `true` only when
+///    `status.job` exists and equals `front_job` (without `status.job` on an
+///    older `rustermd`, only a recognized agent is accepted).
 pub(super) fn same_front_agent(agent: &Agent, tab: &mut dyn Tab, now: &Now) -> bool {
     if now.exit.is_some() || !agent.reports(now) || tab.at_prompt() {
         return false;
@@ -214,7 +215,7 @@ pub(super) fn same_front_agent(agent: &Agent, tab: &mut dyn Tab, now: &Now) -> b
     match tab.front() {
         Front::Shell | Front::Unknown => false,
         Front::Agent(program) => program == agent.program,
-        Front::Other => true,
+        Front::Other => matches!((other, job), (Some(of), Some(front)) if of == front),
     }
 }
 
