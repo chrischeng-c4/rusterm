@@ -347,6 +347,7 @@ fn cancelled_and_zero_exit_signin_rely_on_new_check_not_exit_code() {
     let bins = TempDir::new("signin-recheck");
     let agy_state = bins.path().join("agy-state");
     let codex_state = bins.path().join("codex-state");
+    let codex_login_started = bins.path().join("codex-login-started");
     let codex_exited = bins.path().join("codex-exited");
     let codex_saw_exited = bins.path().join("codex-saw-exited");
     fs::write(&agy_state, "offline").unwrap();
@@ -380,6 +381,8 @@ esac"#,
     );
     // Codex login traps HUP/TERM briefly before writing codex-exited, so a new
     // check that does not wait for the login program to exit sees it missing.
+    // Wait for `codex-login-started` (written after the trap) before Cancel so
+    // the stand-in is guaranteed to have installed its handler.
     write_script(
         bins.path(),
         "codex",
@@ -394,11 +397,13 @@ esac"#,
     fi;;
   'login')
     trap '/bin/sleep 0.25; echo done > "{exited}"; exit 143' HUP TERM INT
+    echo started > '{started}'
     /bin/sleep 10;;
 esac"#,
             state = codex_state.display(),
             exited = codex_exited.display(),
             saw = codex_saw_exited.display(),
+            started = codex_login_started.display(),
         ),
     );
 
@@ -429,7 +434,8 @@ esac"#,
     fs::write(&codex_state, "in").unwrap();
     click(&mut win.harness, "codex-login");
     win.wait_for("codex login terminal", Duration::from_secs(15), |h| {
-        h.runtime().dom().by_id("login-cancel").is_some()
+        codex_login_started.is_file()
+            && h.runtime().dom().by_id("login-cancel").is_some()
             && said_containing(h, "Codex sign-in · this Mac")
     });
     click(&mut win.harness, "login-cancel");
