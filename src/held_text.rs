@@ -29,6 +29,8 @@ pub(crate) const TAKEN: &str =
 /// An earlier window left the shell. There is no notice for it.
 pub(crate) const NO_PROMPT: &str = "its conversation was not resumed, because its shell shows no \
     empty prompt; run claude --resume in the tab and wait until it is ready";
+const NOT_SHOWN_DROPPED: &str =
+    "an earlier held text was not confirmed in the input box, so this was not typed";
 const CLOSED: &str = "the tab was closed";
 
 fn not_reported(program: Option<Program>) -> &'static str {
@@ -719,6 +721,14 @@ impl Rusterm {
         let typist = std::thread::Builder::new().name("held-text".into());
         let typed = typist.spawn(move || {
             let answer = type_after(&*to, &message, before.as_ref(), until);
+            let stop_rest = message.whom.agent().is_some()
+                && matches!(
+                    answer,
+                    deliver::Answer::Not {
+                        why: Why::NotShown,
+                        ..
+                    }
+                );
             let answer = match answer {
                 deliver::Answer::Not { why: Why::Gone, .. } => {
                     Err((CLOSED.to_owned(), Outcome::NotDone))
@@ -737,6 +747,7 @@ impl Rusterm {
             tx.send(Told::TextIsDone {
                 tab_id: tab,
                 answer: delivery(answer),
+                stop_rest,
             });
         });
         match typed {
@@ -749,12 +760,27 @@ impl Rusterm {
     }
 
     /// The thread that typed a text has ended.
-    pub(crate) fn heard_of_text(&mut self, tab_id: &str, answer: &serde_json::Value) {
+    pub(crate) fn heard_of_text(
+        &mut self,
+        tab_id: &str,
+        answer: &serde_json::Value,
+        stop_rest: bool,
+    ) {
         let typing = self.awaited.get_mut(tab_id).and_then(|a| a.typing.take());
         if let Some(history) = typing {
             let sent = answer["status"] == "delivered";
             let why = answer["reason"].as_str().unwrap_or("no reason is known");
             self.text_is_done(tab_id, history, (!sent).then_some(why));
+        }
+        if stop_rest {
+            let rest = self
+                .awaited
+                .get_mut(tab_id)
+                .map(|a| std::mem::take(&mut a.texts))
+                .unwrap_or_default();
+            for held in rest {
+                self.text_is_done(tab_id, held.history, Some(NOT_SHOWN_DROPPED));
+            }
         }
     }
 
@@ -1225,8 +1251,15 @@ while (1) {{
         crate::resume_guard::tests::open_with(shown, Some(bin), |cx, state| {
             let (tx, rx) = cx.channel();
             cx.receive(rx, move |told| {
-                if let Told::TextIsDone { tab_id, answer } = told {
-                    state.1.update(|h| h.heard_of_text(&tab_id, &answer));
+                if let Told::TextIsDone {
+                    tab_id,
+                    answer,
+                    stop_rest,
+                } = told
+                {
+                    state
+                        .1
+                        .update(|h| h.heard_of_text(&tab_id, &answer, stop_rest));
                 }
             });
             state.1.update(|h| h.starts.tx = Some(tx));
@@ -2292,10 +2325,7 @@ while (1) {{
             || history_of(msg_id).0 != "starting",
         );
         assert!(settled, "reopened agy message stayed in starting");
-        assert_eq!(
-            history_of(msg_id),
-            ("delivered".into(), None)
-        );
+        assert_eq!(history_of(msg_id), ("delivered".into(), None));
         assert_eq!(
             std::fs::read_to_string(&log).unwrap_or_default(),
             "hello reopened agy\n---END---\n"
@@ -2371,7 +2401,12 @@ while (1) {{
         agy_id: &str,
         second_text: &str,
         second_enter: bool,
-    ) -> ((String, Option<String>), (String, Option<String>), bool, String) {
+    ) -> (
+        (String, Option<String>),
+        (String, Option<String>),
+        bool,
+        String,
+    ) {
         let home = Home::new();
         seed_agy_conversation(&home, agy_id);
         let bin = home.root.join("bin");
@@ -2421,7 +2456,12 @@ while (1) {{
         );
         let screen = state.0.with(|h| {
             let live = h.workspaces[0].sessions[0].live.unwrap();
-            sessions.live(live).unwrap().transport().tail_lines(20).join("\n")
+            sessions
+                .live(live)
+                .unwrap()
+                .transport()
+                .tail_lines(20)
+                .join("\n")
         });
         (history_of(first), history_of(second), log.exists(), screen)
     }
@@ -2432,10 +2472,16 @@ while (1) {{
             run_after_not_shown("93939393-2222-3333-4444-555555555555", "", true);
         assert_eq!(first.0, "failed");
         assert!(
-            first.1.as_deref().is_some_and(|r| r.contains("does not hold exactly")),
+            first
+                .1
+                .as_deref()
+                .is_some_and(|r| r.contains("does not hold exactly")),
             "unexpected first reason: {first:?}"
         );
-        assert_eq!(second.0, "failed", "held Enter must not be delivered after NotShown");
+        assert_eq!(
+            second.0, "failed",
+            "held Enter must not be delivered after NotShown"
+        );
         assert!(!submitted, "held Enter submitted the unconfirmed draft");
     }
 
@@ -2445,7 +2491,10 @@ while (1) {{
             run_after_not_shown("94949494-2222-3333-4444-555555555555", "ok", false);
         assert_eq!(first.0, "failed");
         assert!(
-            first.1.as_deref().is_some_and(|r| r.contains("does not hold exactly")),
+            first
+                .1
+                .as_deref()
+                .is_some_and(|r| r.contains("does not hold exactly")),
             "unexpected first reason: {first:?}"
         );
         assert_eq!(
