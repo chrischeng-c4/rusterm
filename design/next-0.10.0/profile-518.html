@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Rusterm #518 互動設計稿 — Profile settings（第 3 版）</title>
+<title>Rusterm #518 互動設計稿 — Profile settings（第 4 版）</title>
 <style>
   :root {
     /* Rusterm Material Dark tokens (src/look.rs & design/v0.9.5) */
@@ -150,7 +150,14 @@
     flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 4px;
     display: flex; flex-direction: column; gap: 8px; scrollbar-width: none;
   }
-  .phase-first .dlg-scroll { gap: 10px; }
+  .phase-first .dlg-scroll { gap: 6px; }
+  .head { display: flex; align-items: baseline; gap: 8px; min-height: 14px; }
+  .dot.busy { background: var(--primary); }
+  /* The sign-in terminal of today (login_view): it fills the window while it runs */
+  .tty { position: absolute; inset: 0; z-index: 3; background: var(--surface); padding: 12px; display: none; flex-direction: column; gap: 12px; font-size: 13px; }
+  .tty.open { display: flex; }
+  .tty-head { display: flex; align-items: center; gap: 10px; margin-top: 28px; padding-left: 4px; }
+  .tty-term { flex: 1; border-radius: 14px; background: var(--surface-lowest); border: 1px solid var(--outline-subtle); padding: 14px; font: 12px/18px var(--font-mono); color: var(--on-surface-variant); }
   .dlg-scroll::-webkit-scrollbar { width: 0; }
   .dlg-scroll > * { flex-shrink: 0; }
   .row { display: flex; align-items: center; gap: 6px; min-height: 30px; min-width: 0; }
@@ -240,24 +247,25 @@
 <div class="review-bar" role="region" aria-label="設計稿狀態切換列">
   <div class="review-top">
     <div class="review-title">
-      <h1>#518 Profile settings — 四個職位（第 3 版）</h1>
+      <h1>#518 Profile settings — 四個職位（第 4 版）</h1>
       <span class="rev-pill">Rusterm 0.10.0 設計稿</span>
-      <span class="rev-pill amber">第 3 版 · 尚未放上 Folio · 待核准</span>
+      <span class="rev-pill amber">第 4 版 · 尚未放上 Folio · 待核准</span>
     </div>
     <div class="review-controls">
       <div class="ctrl-group" role="group" aria-label="階段"><span class="ctrl-label">階段</span>
-        <button class="rev-btn" data-phase="first">第一步（第一個 PR）</button><button class="rev-btn" data-phase="full">全部完成</button></div>
+        <button class="rev-btn" data-phase="first">第一步</button><button class="rev-btn" data-phase="full">全部完成</button></div>
       <div class="ctrl-group" role="group" aria-label="對話框高度"><span class="ctrl-label">高度</span>
         <button class="rev-btn" data-height="420">420</button><button class="rev-btn" data-height="570">570</button><button class="rev-btn" data-height="720">720</button></div>
       <div class="ctrl-group" role="group" aria-label="Profile 類型">
-        <button class="rev-btn" data-profile="custom">自訂 Profile</button><button class="rev-btn" data-profile="default">Default</button></div>
+        <button class="rev-btn" data-profile="custom">自訂 Profile</button><button class="rev-btn" data-profile="default">Default</button><button class="rev-btn" data-profile="only">Default（只有一個 Profile）</button></div>
       <button class="rev-btn" id="toggle-kbd">鍵盤順序</button>
       <button class="rev-btn" id="toggle-zh">中文對照</button>
     </div>
   </div>
   <div class="state-tabs"><span class="ctrl-label">整體</span><button class="rev-btn" data-state="first-step">第一步</button><button class="rev-btn" data-state="default">全部完成</button><button class="rev-btn" data-state="kbd-order">鍵盤順序</button></div>
-  <div class="state-tabs"><span class="ctrl-label">職位（兩個階段都有）</span><button class="rev-btn" data-state="dropdown-open">展開模型選單</button><button class="rev-btn" data-state="custom-unverified">清單外模型</button><button class="rev-btn" data-state="unsupported-combo">不支援的已存組合</button><button class="rev-btn" data-state="stale-offline">清單過期／離線</button><button class="rev-btn" data-state="missing-cli">找不到程式</button></div>
-  <div class="state-tabs"><span class="ctrl-label">登入（之後，#427、#536）</span><button class="rev-btn" data-state="auth-expanded">展開登入詳情</button><button class="rev-btn" data-state="signed-out">三個都未登入</button><button class="rev-btn" data-state="role-signed-out">職位選到未登入代理</button><button class="rev-btn" data-state="cannot-separate">分不開帳號</button><button class="rev-btn" data-state="signout-confirm">登出確認</button></div>
+  <div class="state-tabs"><span class="ctrl-label">職位（兩個階段都有）</span><button class="rev-btn" data-state="dropdown-open">展開模型選單</button><button class="rev-btn" data-state="custom-unverified">清單外模型</button><button class="rev-btn" data-state="unsupported-combo">不支援的已存組合</button><button class="rev-btn" data-state="stale-offline">清單過期／離線</button></div>
+  <div class="state-tabs"><span class="ctrl-label">登入（兩個階段都有）</span><button class="rev-btn" data-state="checking">檢查中</button><button class="rev-btn" data-state="role-signed-out">Codex 未登入</button><button class="rev-btn" data-state="signed-out">三個都未登入</button><button class="rev-btn" data-state="missing-cli">找不到程式</button><button class="rev-btn" data-state="not-known">狀態不明</button><button class="rev-btn" data-state="signin-tab">登入用的終端</button><button class="rev-btn" data-state="signout-confirm">登出確認</button></div>
+  <div class="state-tabs"><span class="ctrl-label">各 Profile 自己的帳號（之後，#427、#536）</span><button class="rev-btn" data-state="auth-expanded">展開登入詳情</button><button class="rev-btn" data-state="cannot-separate">分不開帳號</button></div>
   <div class="state-tabs"><span class="ctrl-label">自動信任（之後，#493）</span><button class="rev-btn" data-state="trust-on-empty">開啟，沒有專案</button><button class="rev-btn" data-state="trust-on-projects">開啟，數個專案</button><button class="rev-btn" data-state="trust-refused">曾被拒絕</button><button class="rev-btn" data-state="trust-revoke-confirm">收回確認</button></div>
   <div class="state-summary" id="state-summary"></div>
 </div>
@@ -268,6 +276,7 @@
     <div class="bg-main"><div class="bg-tabs"></div><div class="bg-term"></div></div>
   </div>
   <div class="modal-backdrop"><div class="profile-dialog" id="profile-dialog" role="dialog" aria-labelledby="dlg-title" lang="en"></div></div>
+  <div class="tty" id="tty" lang="en"></div>
 </div>
 
 <p class="stage-hint">設計註記（不在產品畫面內）：對話框寬 528 px。現在 app 的高度上限是 530 px；570 px 是規劃者的建議，擁有者尚未決定。模型資料來自真實清單：agy 8 個、Codex 9 個、Claude 4 個別名（docs/agent-catalog.md）。鍵盤：Tab／Shift+Tab 依編號移動，分段按鈕整組算一站、組內用方向鍵，Enter 確認，Esc 收合選單或關閉。</p>
@@ -284,6 +293,10 @@
     <tr><td>Auto-Ask Nudge · Inherits App Settings (On) · Inherit / On / Off</td><td>現在 app 的文字與選項，沒有改</td></tr>
     <tr><td>Auto-trust folders</td><td>自動信任資料夾（#493，之後才做）</td></tr>
     <tr><td>Sign in / Check login / Sign out / Add or replace… / Remove key / New tab with… / Applies to new tabs only.</td><td>現在 app 的文字，沒有改</td></tr>
+    <tr><td>The account of this Mac, shared by all profiles</td><td>第一步：agy 與 Codex 用這台 Mac 現在的帳號，每個 Profile 都相同</td></tr>
+    <tr><td>Signs in for all profiles</td><td>按 Sign in 會影響所有 Profile，不只這一個</td></tr>
+    <tr><td>Signed in / Not signed in / Program not found / Not known / Checking…</td><td>已登入／未登入／找不到程式／查不出來／檢查中</td></tr>
+    <tr><td>No clear answer. Check the network.</td><td>檢查沒有明確結果，例如斷網；不當成「未登入」</td></tr>
     <tr><td>Cannot keep accounts apart</td><td>這個代理分不開帳號，所以不啟動，也不改用別的帳號</td></tr>
   </tbody></table>
 </section>
@@ -352,32 +365,38 @@
 
   // Notes for the reader, in Chinese. Not part of the product screen.
   const STATE_INFO = {
-    "first-step": ["第一步（第一個 PR）", "只加「ROLES」。上面的 Claude Code 登入與 Auto-Ask Nudge 和現在的 app 一樣，還沒有 agy／Codex 登入，也沒有自動信任。這一步只知道 Claude Code 有沒有登入，所以其他代理的職位不會提醒「未登入」。"],
-    "default": ["全部完成", "#427、#536、#493 都做完之後的樣子。三個代理都已登入時收成一行；自動信任與 Auto-Ask Nudge 各一行，都在 FEATURE FLAGS 底下。"],
+    "first-step": ["第一步", "檢查三個代理<b>現在在這台 Mac 上用的帳號</b>，並加上「ROLES」。自訂 Profile 只有 Claude Code 有自己的登入；agy 與 Codex 是整台 Mac 共用的帳號，畫面直接寫明。這兩個代理沒有 Sign out，已登入時 Sign in 不能按，因為兩者都會改到整台 Mac 的帳號。"],
+    "default": ["全部完成", "#427、#536、#493 都做完之後的樣子：每個 Profile 有自己的帳號。三個代理都已登入時收成一行；自動信任與 Auto-Ask Nudge 各一行，都在 FEATURE FLAGS 底下。"],
     "kbd-order": ["鍵盤順序", "編號由畫面上可按的控制項依序產生。分段按鈕整組算一站。和現在一樣，打開時焦點在 Close。"],
     "dropdown-open": ["展開模型選單", "可搜尋，也可輸入清單外的名稱。「Refresh list」放在選單底部。"],
     "custom-unverified": ["清單外模型", "保留手動輸入的名稱，標明尚未驗證。"],
     "unsupported-combo": ["不支援的已存組合", "保留原值，不自動替換，並列出可用的強度。"],
     "stale-offline": ["清單過期或離線", "顯示清單日期與 Retry，只提醒，不阻擋。"],
-    "missing-cli": ["找不到程式", "使用該程式的職位會標示。全部完成後，登入區也會標示。"],
+    "missing-cli": ["找不到程式", "登入區與使用該程式的職位都會標示。裝好後按 Check login。"],
+    "checking": ["檢查中", "打開設定時自動檢查三個代理，不擋住畫面。檢查中的按鈕不能按，職位先不提醒。"],
+    "not-known": ["狀態不明", "例如斷網時，agy 無法確認登入。不說成「未登入」，也不擋住職位。Sign in 仍可按，但不是主按鈕，因為多半其實已登入。"],
+    "signin-tab": ["登入用的終端", "沿用現在 Claude Code 的做法：在視窗內開終端執行官方的登入指令，結束後自動再檢查一次。Rusterm 不讀取終端裡的密碼或代碼。"],
     "auth-expanded": ["展開登入詳情", "每個代理一列，按鈕與現在的 Claude Code 相同，下方是資料夾。API key 與「New tab with…」也在這裡。"],
-    "signed-out": ["三個都未登入", "有問題的代理會自動展開。四個職位都會提醒，並可直接登入。"],
-    "role-signed-out": ["職位選到未登入代理", "Codex 未登入：登入區只展開 Codex，Reviewer 那列也有「Sign in」。"],
+    "signed-out": ["三個都未登入", "四個職位都會提醒，並可直接登入。"],
+    "role-signed-out": ["Codex 未登入", "登入區與 Reviewer 那列都有「Sign in」。"],
     "cannot-separate": ["分不開帳號", "不啟動，也不改用其他 Profile 的帳號。"],
-    "signout-confirm": ["登出確認", "沿用現在的確認頁。Default 沒有 agy／Codex 的 Sign out。"],
+    "signout-confirm": ["登出確認", "沿用現在的確認頁。第一步只有 Claude Code 能登出；全部完成後，自訂 Profile 的 agy／Codex 也能登出，Default 仍不能。"],
     "trust-on-empty": ["自動信任：開啟，沒有專案", "只管「是否信任資料夾」，不會同意指令、檔案或登入。"],
     "trust-on-projects": ["自動信任：開啟，數個專案", "列出專案、信任來源與 Revoke。"],
     "trust-refused": ["自動信任：曾被拒絕", "任一代理拒絕過的專案維持詢問。"],
     "trust-revoke-confirm": ["自動信任：收回確認", "收回前說明會改哪些設定。"]
   };
-  const FULL_ONLY = ["default", "auth-expanded", "signed-out", "role-signed-out", "cannot-separate", "signout-confirm", "trust-on-empty", "trust-on-projects", "trust-refused", "trust-revoke-confirm"];
+  const FULL_ONLY = ["default", "auth-expanded", "cannot-separate", "trust-on-empty", "trust-on-projects", "trust-refused", "trust-revoke-confirm"];
   const CALM = { kind: "calm", text: "Defaults for new tabs. Any agent can take any role." };
   const SAVED = { kind: "", text: "Applies to new tabs only." };
-  const LOWER = { signed_out: "not signed in", missing_cli: "program not found", cannot_separate: "cannot keep accounts apart" };
+  const WORDS = { signed_in: "Signed in", signed_out: "Not signed in", missing_cli: "Program not found", not_known: "Not known", checking: "Checking…", cannot_separate: "Cannot keep accounts apart" };
+  const COLOR = { signed_in: "done", signed_out: "waiting", missing_cli: "error", not_known: "waiting", checking: "busy", cannot_separate: "waiting" };
+  const LOWER = { not_known: "sign-in not known", checking: "checking…", signed_out: "not signed in", missing_cli: "program not found", cannot_separate: "cannot keep accounts apart" };
 
-  const state = { view: "default", phase: "full", height: 570, profileKind: "custom", showKbd: false, showZh: false, compact: false };
+  const state = { view: "default", phase: "first", height: 570, profileKind: "custom", showKbd: false, showZh: false, compact: false };
 
   function applyPreset(view) {
+    state.tty = null;
     if (view === "first-step") state.phase = "first";
     else if (FULL_ONLY.includes(view)) state.phase = "full";
     Object.assign(state, {
@@ -395,7 +414,10 @@
     if (view === "role-signed-out") state.auth.codex = "signed_out";
     if (view === "missing-cli") state.auth.codex = "missing_cli";
     if (view === "cannot-separate") state.auth.agy = "cannot_separate";
-    if (view === "signout-confirm") { state.profileKind = "custom"; state.confirm = { kind: "signout", agent: "agy" }; }
+    if (view === "checking") state.auth = { claude: "checking", agy: "checking", codex: "checking" };
+    if (view === "not-known") state.auth.agy = "not_known";
+    if (view === "signin-tab") { state.auth.codex = "signed_out"; state.tty = "codex"; }
+    if (view === "signout-confirm") { if (state.phase === "full") state.profileKind = "custom"; state.confirm = { kind: "signout", agent: state.phase === "full" ? "agy" : "claude" }; }
     if (view === "stale-offline") state.banner = true;
     if (view === "custom-unverified") state.roles.worker = { agent: "claude", model: "claude-sonnet-4-9-custom", effort: "high" };
     if (view === "unsupported-combo") state.roles.reviewer = { agent: "codex", model: "gpt-6.2-sol", effort: "persistent" };
@@ -407,7 +429,9 @@
   }
 
   const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-  const isDefault = () => state.profileKind === "default";
+  const isDefault = () => state.profileKind !== "custom";
+  // The account of the whole Mac: agy and Codex everywhere in the first step, and in Default later.
+  const ofMac = k => k !== "claude" && (state.phase === "first" || isDefault());
   const btn = (label, act, cls = "", off = false, data = "") => `<button class="btn ${cls}" data-act="${act}" ${data} ${off ? "disabled" : ""}>${label}</button>`;
   const dot = kind => `<span class="dot ${kind}"></span>`;
   const seg = (name, act, width, slim, options, chosen) => `<div class="seg ${slim ? "slim" : ""}" role="radiogroup" aria-label="${name}" style="width:${width}px">${options.map(([k, l]) => `<button role="radio" aria-checked="${k === chosen}" class="${k === chosen ? "on" : ""}" data-act="${act}" data-val="${k}">${l}</button>`).join("")}</div>`;
@@ -416,34 +440,41 @@
   const askSub = () => state.ask === "inherit" ? "Inherits App Settings (On)" : state.ask === "on" ? "On for this profile" : "Off for this profile";
 
   function nameRows() {
-    let out = `<div class="row"><span class="prof-name">${isDefault() ? "Default" : "Work"}</span><span class="spacer"></span>${btn("Add profile…", "none")}${btn(state.compact ? "✓ Compact" : "Compact", "compact")}</div>`;
+    let out = `<div class="row"><span class="prof-name">${isDefault() ? "Default" : "Work"}</span><span class="spacer"></span>${state.profileKind === "default" ? btn("Copy workspaces…", "none") : ""}${btn("Add profile…", "none")}${btn(state.compact ? "✓ Compact" : "Compact", "compact")}</div>`;
     if (!isDefault()) out += `<div class="row">${btn("Rename", "none")}${btn("Copy workspaces…", "none")}${btn("Remove profile", "none", "danger")}</div>`;
     return out;
   }
 
-  // The rows of today, unchanged: src/profile_view.rs `settings`.
-  function signInToday() {
-    const out = [`<span class="kicker">CLAUDE CODE</span>`, `<p class="hint">${isDefault() ? "Default uses your existing ~/.claude settings and login." : "For enterprise sign-in, choose OAuth and follow Claude Code in your browser."}</p>`];
-    const ok = state.auth.claude === "signed_in";
-    out.push(`<div class="row">${dot(ok ? "done" : "waiting")}<span class="med">OAuth · ${ok ? "Signed in" : "Not signed in"}</span><span class="spacer"></span>${btn("Sign in", "signin", "primary", false, 'data-agent="claude"')}${btn("Check login", "none")}${btn("Sign out", "ask-signout", "", !ok, 'data-agent="claude"')}</div>`);
-    if (!isDefault()) {
-      out.push(`<div class="row">${dot("done")}<span class="med">API key · Verified</span><span class="spacer"></span>${btn("Add or replace…", "none")}${btn("Remove key", "none")}</div>`);
-      out.push(`<div class="row"><span class="med" style="font-size:12px">New tabs</span><span class="spacer"></span>${seg("Default Claude authentication", "source", 206, false, SOURCE, state.source)}</div>`);
-      out.push(`<div class="row"><span class="hint">Both methods share Claude history.</span><span class="spacer"></span>${btn("New tab with…", "none", "primary")}</div>`);
-    }
-    return out.join("");
+  const SUB = { missing_cli: k => `Install ${k} or add it to PATH.`, not_known: () => "No clear answer. Check the network.", signed_out: k => ofMac(k) && state.profileKind !== "only" ? "Signs in for all profiles" : "" };
+  function buttons(k) {
+    const a = state.auth[k], data = `data-agent="${k}"`, busy = a === "checking";
+    const noSignIn = busy || a === "missing_cli" || (ofMac(k) && a === "signed_in");
+    return btn("Sign in", "signin", noSignIn || (a === "not_known" && ofMac(k)) ? "" : "primary", noSignIn, data) + btn("Check login", "check", "", busy, data) + (ofMac(k) ? "" : btn("Sign out", "ask-signout", "", a !== "signed_in", data));
   }
-  const askToday = () => `<div class="stack" id="ask-row" style="gap:8px"><div class="stack" style="gap:2px"><span class="med">Auto-Ask Nudge</span><span class="small">${askSub()}</span></div>${seg("Auto-Ask Nudge", "ask", 300, false, ASK, state.ask)}</div>`;
+  function line(k, name) {
+    const a = state.auth[k], sub = (SUB[a] || (() => ""))(k);
+    return `<div class="row" data-agent-row="${k}">${dot(COLOR[a])}<div class="stack"><span class="med">${name} · ${WORDS[a]}</span>${sub ? `<span class="small">${sub}</span>` : ""}</div><span class="spacer"></span>${buttons(k)}</div>`;
+  }
+  const head = (k, s) => `<div class="head"><span class="kicker">${k}</span><span class="small">${s}</span></div>`;
+  // The first step: the accounts that the agents use on this Mac today.
+  function signInFirst() {
+    if (isDefault()) return head("SIGN-IN", state.profileKind === "only" ? "The accounts of this Mac" : "The accounts of this Mac. All profiles share agy and Codex.") + KEYS.map(k => line(k, CATALOG[k].name)).join("");
+    const setup = state.source === "oauth" ? state.auth.claude === "signed_out" : !state.key;
+    return head("CLAUDE CODE", "The account of this profile") + line("claude", "OAuth")
+      + `<div class="row">${dot(state.key ? "done" : "")}<span class="med">API key${state.key ? " · Verified" : ""}</span><span class="spacer"></span>${btn("Add or replace…", "none")}${btn("Remove key", "none", "", !state.key)}</div>`
+      + `<div class="row"><span class="med" style="font-size:12px${setup ? ";color:var(--waiting)" : ""}">New tabs${setup ? " · needs setup" : ""}</span><span class="spacer"></span>${seg("Default Claude authentication", "source", 190, true, SOURCE, state.source)}${btn("New tab with…", "none")}</div>`
+      + head("AGY, CODEX", "The account of this Mac, shared by all profiles") + line("agy", "agy") + line("codex", "Codex");
+  }
+  const askLine = () => `<div class="row" id="ask-row"><div class="stack"><span class="med">Auto-Ask Nudge</span><span class="small">${askSub()}</span></div><span class="spacer"></span>${seg("Auto-Ask Nudge", "ask", 226, true, ASK, state.ask)}</div>`;
 
   function agentRow(k) {
-    const c = CATALOG[k], a = state.auth[k], ok = a === "signed_in";
-    const words = { signed_in: "Signed in", signed_out: "Not signed in", missing_cli: "Program not found", cannot_separate: "Cannot keep accounts apart" }[a];
-    const color = { signed_in: "done", signed_out: "waiting", missing_cli: "error", cannot_separate: "waiting" }[a];
-    const data = `data-agent="${k}"`, blocked = a === "missing_cli" || a === "cannot_separate";
+    const c = CATALOG[k], a = state.auth[k];
+    const words = WORDS[a], color = COLOR[a];
+    const data = `data-agent="${k}"`;
     let out = `<div class="row" data-agent-row="${k}">${dot(color)}<div class="stack"><span class="med">${c.name} · ${words}</span><span class="path">${esc(isDefault() ? c.pathDefault : c.pathCustom)}</span></div><span class="spacer"></span>`;
-    if (blocked) out += btn("Check again", "none") + "</div>";
-    else out += btn("Sign in", "signin", "primary", false, data) + btn("Check login", "none") + (isDefault() && k !== "claude" ? "" : btn("Sign out", "ask-signout", "", !ok, data)) + "</div>";
-    if (a === "missing_cli") out += `<p class="hint err">Install ${k} or add it to PATH, then check again.</p>`;
+    out += (a === "cannot_separate" ? btn("Check login", "check", "", false, data) : buttons(k)) + "</div>";
+    if (a === "missing_cli") out += `<p class="hint err">${SUB.missing_cli(k)}</p>`;
+    if (a === "not_known") out += `<p class="hint warn">${SUB.not_known()}</p>`;
     if (a === "cannot_separate") out += `<p class="hint warn">New ${c.name} tabs of this profile do not start. No other account is used.</p>`;
     if (k === "claude" && !isDefault()) {
       out += `<div class="row">${dot(state.key ? "done" : "")}<span class="med">API key${state.key ? " · Verified" : ""}</span><span class="spacer"></span>${btn("Add or replace…", "none")}${btn("Remove key", "none", "", !state.key)}</div>`;
@@ -468,7 +499,7 @@
       if (state.trustOn) out += state.projects.map(([name, from, refused]) => `<div class="row">${dot(refused ? "waiting" : "done")}<span class="med">${name}</span><span class="small">${refused ? `Refused in ${from}. Every agent keeps asking.` : `Trusted in ${from}`}</span><span class="spacer"></span>${refused ? "" : btn("Revoke", "ask-revoke", "", false, `data-name="${name}"`)}</div>`).join("");
       out += `</div>`;
     }
-    return out + `<div class="row" id="ask-row"><div class="stack"><span class="med">Auto-Ask Nudge</span><span class="small">${askSub()}</span></div><span class="spacer"></span>${seg("Auto-Ask Nudge", "ask", 226, true, ASK, state.ask)}</div>`;
+    return out + askLine();
   }
 
   function roles() {
@@ -477,17 +508,17 @@
     return out + `<div class="role-list">` + ROLE_META.map(m => {
       const r = state.roles[m.key], c = CATALOG[r.agent], model = c.models.find(x => x.id === r.model);
       const noEffort = model && !model.efforts.length, bad = model && !noEffort && !model.efforts.includes(r.effort);
-      // The first step knows the sign-in of Claude Code only.
+      // A custom profile that starts Claude Code with its API key needs no OAuth sign-in.
       let a = state.auth[r.agent];
-      if (state.phase === "first" && r.agent !== "claude" && a !== "missing_cli") a = "signed_in";
+      if (r.agent === "claude" && !isDefault() && state.source === "key" && a !== "missing_cli") a = state.key ? "signed_in" : "signed_out";
       const queue = r.agent === "codex" && r.effort === "persistent" && !bad ? "persistent: messages wait in the queue" : "";
       const issues = [];
-      if (a !== "signed_in") issues.push(`<div class="role-foot">${dot(a === "missing_cli" ? "error" : "waiting")}<span class="small" style="color:var(${a === "missing_cli" ? "--error" : "--waiting"})">${c.name}: ${LOWER[a]}</span>${a === "signed_out" ? btn("Sign in", "signin", "mini", false, `data-agent="${r.agent}"`) : ""}</div>`);
+      if (a !== "signed_in" && a !== "checking") issues.push(`<div class="role-foot">${dot(a === "missing_cli" ? "error" : "waiting")}<span class="small" style="color:var(${a === "missing_cli" ? "--error" : "--waiting"})">${c.name}: ${LOWER[a]}${a === "signed_out" && ofMac(r.agent) ? " on this Mac" : ""}</span>${a === "signed_out" ? btn("Sign in", "signin", "mini", false, `data-agent="${r.agent}"`) : a === "cannot_separate" ? "" : btn("Check login", "check", "mini", false, `data-agent="${r.agent}"`)}</div>`);
       if (!model) issues.push(`<div class="role-foot">${dot("waiting")}<span class="small" style="color:var(--waiting)">Not in the list of ${c.name}. Kept as it is, unverified.</span></div>`);
       if (bad) issues.push(`<div class="role-foot">${dot("error")}<span class="small" style="color:var(--error)">Kept as it is, but ${model.label} has only ${model.efforts.join(", ")}.</span></div>`);
       const open = state.menu && state.menu.role === m.key ? state.menu.field : "";
       const pick = (f, v, cls = "", off = false) => `<button class="select ${open === f ? "is-open" : ""} ${cls}" aria-label="${m.title} ${f}" data-dd="${m.key}:${f}" ${off ? "disabled" : ""}><span class="select-val">${esc(v)}</span><span class="caret">▼</span></button>`;
-      return `<div class="role" data-role="${m.key}"><div class="role-grid"><span class="med">${m.title}</span>${pick("agent", c.name, a === "signed_in" ? "" : a === "missing_cli" ? "is-err" : "is-warn")}${pick("model", model ? model.label : r.model, model ? "" : "is-warn")}${pick("effort", noEffort ? "Default" : r.effort, bad ? "is-err" : "", noEffort)}</div>
+      return `<div class="role" data-role="${m.key}"><div class="role-grid"><span class="med">${m.title}</span>${pick("agent", c.name, a === "signed_in" || a === "checking" ? "" : a === "missing_cli" ? "is-err" : "is-warn")}${pick("model", model ? model.label : r.model, model ? "" : "is-warn")}${pick("effort", noEffort ? "Default" : r.effort, bad ? "is-err" : "", noEffort)}</div>
         <div class="role-foot"><span class="small">${m.sub}</span><span class="spacer"></span><span class="small" style="white-space:nowrap">${queue}</span></div>${issues.join("")}${open ? menu(m.key, r, c, model) : ""}</div>`;
     }).join("") + `</div></div>`;
   }
@@ -495,7 +526,7 @@
   function menu(role, r, c, model) {
     const item = (field, id, label, sub, sel) => `<button class="menu-item ${sel ? "sel" : ""}" data-pick="${role}|${field}|${esc(id)}"><span>${esc(label)}</span><span class="path">${esc(sub)}</span></button>`;
     const f = state.menu.field;
-    if (f === "agent") return `<div class="menu"><div class="menu-list">${KEYS.map(k => item("agent", k, CATALOG[k].name, state.phase === "first" && k !== "claude" ? "" : state.auth[k] === "signed_in" ? "signed in" : LOWER[state.auth[k]], k === r.agent)).join("")}</div></div>`;
+    if (f === "agent") return `<div class="menu"><div class="menu-list">${KEYS.map(k => item("agent", k, CATALOG[k].name, state.auth[k] === "signed_in" ? "signed in" : LOWER[state.auth[k]], k === r.agent)).join("")}</div></div>`;
     if (f === "effort") return `<div class="menu"><div class="menu-list">${(model ? model.efforts : ["low", "medium", "high", "xhigh", "max"]).map(e => item("effort", e, e, e === "persistent" ? "messages wait in the queue" : "", e === r.effort)).join("")}</div></div>`;
     const q = state.menu.filter.trim().toLowerCase(), hits = c.models.filter(m => (m.id + m.label).toLowerCase().includes(q));
     const own = q && !c.models.some(m => m.id === q) ? item("model", state.menu.filter.trim(), `Use “${state.menu.filter.trim()}”`, "unverified", false) : "";
@@ -516,9 +547,12 @@
     const at = dlg.querySelector(".dlg-scroll")?.scrollTop || 0;
     dlg.className = `profile-dialog h-${state.height} phase-${state.phase} ${state.confirm ? "is-page" : ""} ${state.showKbd ? "show-kbd" : ""}`;
     document.body.classList.remove("h-420", "h-570", "h-720"); document.body.classList.add(`h-${state.height}`);
-    dlg.innerHTML = state.confirm ? page() : `<h2 class="dlg-title" id="dlg-title">Profile settings</h2><div class="dlg-scroll" id="dlg-scroll">${nameRows()}${first ? signInToday() + `<span class="kicker">FEATURE FLAGS</span>` + askToday() : signInFull() + flagsFull()}${roles()}</div><div class="dlg-footer"><span class="dlg-note ${state.note.kind}">${esc(state.note.text)}</span>${btn("Close", "none")}</div>`;
+    dlg.innerHTML = state.confirm ? page() : `<h2 class="dlg-title" id="dlg-title">Profile settings</h2><div class="dlg-scroll" id="dlg-scroll">${nameRows()}${first ? signInFirst() + `<span class="kicker">FEATURE FLAGS</span>` + askLine() : signInFull() + flagsFull()}${roles()}</div><div class="dlg-footer"><span class="dlg-note ${state.note.kind}">${esc(state.note.text)}</span>${btn("Close", "none")}</div>`;
     const sc = dlg.querySelector(".dlg-scroll"); sc.scrollTop = at;
     if (state.showKbd && !state.confirm) [...dlg.querySelectorAll("button:not(:disabled), input")].filter(b => !b.closest(".seg") || b.classList.contains("on")).forEach((b, i) => { b.classList.add("kbd-host"); if (b.tagName === "BUTTON") b.insertAdjacentHTML("beforeend", `<span class="kbd-badge">${i + 1}</span>`); });
+
+    const tty = document.getElementById("tty"); tty.classList.toggle("open", !!state.tty);
+    if (state.tty) tty.innerHTML = `<div class="tty-head"><span style="font-size:16px;font-weight:500">${CATALOG[state.tty].name} sign-in · ${ofMac(state.tty) ? "this Mac" : isDefault() ? "Default" : "Work"}</span>${ofMac(state.tty) && state.profileKind !== "only" ? `<span class="small">For all profiles</span>` : ""}<span class="spacer"></span>${btn("Cancel", "tty-end")}</div><div class="tty-term">${state.tty === "claude" ? "claude auth login" : state.tty + " login"}</div>`;
 
     const info = STATE_INFO[state.view];
     document.getElementById("state-summary").innerHTML = `<strong>${info[0]}：</strong>${info[1]}`;
@@ -551,7 +585,10 @@
       case "ask": state.ask = d.val; state.note = SAVED; break;
       case "source": state.source = d.val; state.note = SAVED; break;
       case "expand": state.expanded = !state.expanded; break;
-      case "signin": state.auth[d.agent] = "signed_in"; state.note = { kind: "", text: `${CATALOG[d.agent].name} is signed in.` }; break;
+      case "signin": state.tty = d.agent; break;
+      case "tty-end": state.tty = null; break;
+      case "check": { const k = d.agent, was = state.auth[k], view = state.view; state.auth[k] = "checking"; state.note = { kind: "", text: `Checking ${CATALOG[k].name}…` };
+        setTimeout(() => { if (state.view !== view || state.auth[k] !== "checking") return; state.auth[k] = was === "checking" ? "signed_in" : was; state.note = { kind: "", text: `${CATALOG[k].name}: ${WORDS[state.auth[k]].toLowerCase()}` }; render(); }, 700); break; }
       case "ask-signout": state.confirm = { kind: "signout", agent: d.agent }; break;
       case "signout": state.auth[state.confirm.agent] = "signed_out"; state.confirm = null; break;
       case "ask-revoke": state.confirm = { kind: "revoke", name: d.name }; break;
@@ -564,21 +601,21 @@
     }
     render();
   });
-  document.addEventListener("keydown", e => { if (e.key === "Escape") { state.menu = null; state.confirm = null; render(); } });
+  document.addEventListener("keydown", e => { if (e.key === "Escape") { state.menu = null; state.confirm = null; state.tty = null; render(); } });
 
   // Scroll to the role that a state is about.
   function reveal() {
-    const role = { "dropdown-open": "worker", "custom-unverified": "worker", "unsupported-combo": "reviewer", "role-signed-out": "reviewer", "missing-cli": "reviewer", "cannot-separate": "worker" }[state.view];
+    const role = { "dropdown-open": "worker", "custom-unverified": "worker", "unsupported-combo": "reviewer", "role-signed-out": "reviewer", "missing-cli": "reviewer", "not-known": "worker", "cannot-separate": "worker" }[state.view];
     const el = role && document.querySelector(`[data-role="${role}"]`);
     if (el) el.scrollIntoView({ block: "nearest" });
   }
 
   const q = new URLSearchParams(location.search);
   if (["420", "570", "720"].includes(q.get("height"))) state.height = Number(q.get("height"));
-  if (q.get("profile") === "default") state.profileKind = "default";
+  if (["default", "only"].includes(q.get("profile"))) state.profileKind = q.get("profile");
   if (q.get("capture") === "1") document.body.classList.add("is-capture");
   if (q.get("zh") === "1") state.showZh = true;
-  if (q.get("phase") === "first") state.phase = "first";
+  if (q.get("phase") === "full") state.phase = "full";
   applyPreset(STATE_INFO[q.get("state")] ? q.get("state") : "first-step");
   if (q.get("kbd") === "1") { state.showKbd = true; render(); }
   if (q.get("top") !== "1") reveal();
