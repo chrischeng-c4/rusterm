@@ -2556,9 +2556,94 @@ fn profile_roles_read_set_reset_and_running_tabs_stay_untouched() {
     let mut win = ControlWindow::open("roles", None);
     let before = win.rpc_ok("profile.current", json!({}));
     assert_eq!(before["roles"]["console"]["agent"], "claude");
+    assert_eq!(before["roles"]["console"]["effort"], "low");
     assert_eq!(before["roles"]["worker"]["agent"], "agy");
     assert_eq!(before["roles"]["reviewer"]["agent"], "codex");
     assert_eq!(before["roles"]["reviewer"]["read_only"], false);
+    assert_eq!(before["roles"]["planner"]["agent"], "claude");
+    assert_eq!(before["roles"]["planner"]["model"], "opus");
+    assert_eq!(before["roles"]["planner"]["effort"], "high");
+    assert_eq!(before["roles"]["planner"]["read_only"], false);
+
+    // Unknown role error names all four roles for both set and reset.
+    for action in ["set", "reset"] {
+        let mut params = json!({"action": action, "role": "bogus-role"});
+        if action == "set" {
+            params["agent"] = json!("claude");
+        }
+        let err = win.rpc("profile.roles", params).unwrap_err();
+        for role in ["console", "worker", "reviewer", "planner"] {
+            assert!(
+                err.contains(role),
+                "profile.roles {action} error missing {role:?}: {err}"
+            );
+        }
+    }
+
+    // Set and reset work for planner.
+    let planner_set = win.rpc_ok(
+        "profile.roles",
+        json!({
+            "action": "set",
+            "role": "planner",
+            "agent": "claude",
+            "model": "sonnet",
+            "effort": "medium"
+        }),
+    );
+    assert_eq!(planner_set["roles"]["planner"]["agent"], "claude");
+    assert_eq!(planner_set["roles"]["planner"]["model"], "sonnet");
+    assert_eq!(planner_set["roles"]["planner"]["effort"], "medium");
+    assert_eq!(planner_set["roles"]["planner"]["source"], "profile");
+    assert_eq!(planner_set["roles"]["planner"]["read_only"], false);
+
+    let planner_reset = win.rpc_ok(
+        "profile.roles",
+        json!({
+            "action": "reset",
+            "role": "planner"
+        }),
+    );
+    assert_eq!(planner_reset["roles"]["planner"]["agent"], "claude");
+    assert_eq!(planner_reset["roles"]["planner"]["model"], "opus");
+    assert_eq!(planner_reset["roles"]["planner"]["effort"], "high");
+    assert_eq!(planner_reset["roles"]["planner"]["source"], "default");
+    assert_eq!(planner_reset["roles"]["planner"]["read_only"], false);
+
+    // CLI text output of `rusterm profile roles` lists all four roles.
+    let sock = win.socket.clone();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = rusterm::cli::run_with_io(
+            &["rusterm".into(), "profile".into(), "roles".into()],
+            &sock,
+            None,
+            &mut stdout,
+            &mut stderr,
+        );
+        let _ = tx.send((code, stdout, stderr));
+    });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (code, stdout, stderr) = loop {
+        if let Ok(res) = rx.try_recv() {
+            break res;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for profile roles CLI"
+        );
+        win.harness.take_wake(Duration::from_millis(10));
+    };
+    assert_eq!(code, Some(0), "{}", String::from_utf8_lossy(&stderr));
+    let text = String::from_utf8_lossy(&stdout);
+    for role in ["console", "worker", "reviewer", "planner"] {
+        assert!(
+            text.contains(role),
+            "profile roles text missing {role:?}:\n{text}"
+        );
+    }
 
     let tabs_before = win.rpc_ok("tab.list", json!({}))["tabs"].clone();
     let set = win.rpc_ok(

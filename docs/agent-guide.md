@@ -124,6 +124,32 @@ Use `rusterm tab focus 12` or `rusterm ws select platform` only to bring the req
 
 ## Profiles and new tabs
 
-Use `rusterm profile current --json` for the current profile, its new-tab default, and its role defaults (`console`, `worker`, `reviewer`). Pass `--role console|worker|reviewer` to `rusterm wt new` or `rusterm tab open --cwd <dir>` (or MCP `role`) when a role is requested; flags override profile defaults, and changing `--agent` drops the role's model and effort. Until #515 lands, `--role reviewer` opens a writable tab and reports `read_only: false`. Agents do not change profile role defaults on their own. Use `rusterm tab status "$RUSTERM_SESSION_ID" --json` for the actual tab binding. Calls from a managed terminal follow its original profile even when the GUI switches. External clients can list profiles and use `rusterm profile select Work`. Changing profile changes the visible GUI.
+Use `rusterm profile current --json` for the current profile, its new-tab default, and its role defaults (`console`, `worker`, `reviewer`, `planner`). Pass `--role console|worker|reviewer|planner` to `rusterm wt new` or `rusterm tab open --cwd <dir>` (or MCP `role`) when a role is requested; flags override profile defaults, and changing `--agent` drops the role's model and effort. `--role planner` writes files and is not a read-only role (it reports `read_only: false`). Until #515 lands, `--role reviewer` opens a writable tab and also reports `read_only: false`. Agents do not change profile role defaults on their own. Use `rusterm tab status "$RUSTERM_SESSION_ID" --json` for the actual tab binding. Calls from a managed terminal follow its original profile even when the GUI switches. External clients can list profiles and use `rusterm profile select Work`. Changing profile changes the visible GUI.
 
 With an explicit user choice, pass `--auth-source oauth` or `--auth-source api_key` to `rusterm tab open` in a custom profile. Keep keys out of commands, prompts and session messages. The user can add credentials in Profile settings. New worktrees follow the workspace's `worktree_layout`. Use `rusterm ws update --worktree-layout alongside` to put the next checkout beside the main checkout.
+
+## Plan an issue before work starts
+
+A `planner` looks at an issue before a worker starts and reports whether it is ready to build or needs more detail or design. It also writes, corrects, and publishes issues: it shows the draft first, the owner agrees, and then it publishes. It never closes issues and never publishes one the owner has not agreed to (this is a task instruction, not enforced by Rusterm). `console` and `worker` sessions send their issue wishes to the `planner` instead of writing issues themselves; workers deliver a PR/MR and do not write issues. The `planner` also makes the screen designs in Folio, and the owner approves them before tests and code. Because it writes files (such as Folio designs) and uses `gh` for issues, `planner` is not a read-only role; it reports `read_only: false`.
+
+Ask:
+
+- Are the goal and scope clear, including what is out of scope?
+- Are there acceptance criteria that a test can check?
+- Which existing files, docs, or decisions apply, and do any open issues or pull requests overlap or block it?
+- Are there design choices or trade-offs that belong to the owner?
+- Is anything ambiguous, conflicting, or missing (compatibility, error handling, or migration rules)?
+
+End with exactly one verdict:
+
+- `ready`: a worker can start now.
+- `needs detail`: missing facts, acceptance criteria, or scope boundaries.
+- `needs design`: an architectural or owner decision is needed before coding.
+- `blocked`: waiting on another issue, pull request, tool, or prerequisite.
+
+For an issue that is `ready`, also write the task for the worker so the console only hands it over:
+
+- **goal**: what the change achieves
+- **files**: what to read and change
+- **limits**: what not to touch or change
+- **what done means**: the acceptance criteria and checks to run
