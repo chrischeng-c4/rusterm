@@ -593,6 +593,122 @@ fn agent_keys_for_agy_deliver_only_to_agy() {
 }
 
 #[test]
+fn keys_recheck_foreground_agent_before_enter() {
+    let cases: [(&str, fn(&mut AgyTab, usize)); 3] = [
+        ("shell", |tab, _| {
+            if tab.writes.len() == 1 {
+                tab.in_front = false;
+                tab.front = Some(agent::Front::Shell);
+            }
+        }),
+        ("other-agent", |tab, _| {
+            if tab.writes.len() == 1 {
+                tab.in_front = false;
+                tab.front = Some(agent::Front::Agent(Program::Codex));
+            }
+        }),
+        ("question", |tab, _| {
+            if tab.writes.len() == 1 {
+                asks_behind_the_box(tab);
+            }
+        }),
+    ];
+    for (name, during) in cases {
+        let mut tab = AgyTab::new(FakeAgy::default());
+        tab.in_front = true;
+        tab.during = Some(during);
+        let text = "a message long enough to pause before enter";
+        let message = Message {
+            whom: For::AgentKeys {
+                program: Program::Agy,
+                enter: true,
+            },
+            ..tab.message(text)
+        };
+        let answer = try_now(&mut tab, &message);
+        let enters = tab.writes.iter().filter(|w| *w == ENTER).count();
+        assert_eq!(enters, 0, "{name}: writes={:?}", tab.writes);
+        assert!(tab.agy.sent.is_empty(), "{name}: sent={:?}", tab.agy.sent);
+        assert!(
+            matches!(
+                answer,
+                Answer::Not {
+                    why: Why::Ended | Why::QuestionBehind,
+                    ..
+                }
+            ),
+            "{name}: answer={answer:?}"
+        );
+    }
+}
+
+#[test]
+fn outlived_refuses_shell_or_other_agent_in_front() {
+    for front in [
+        agent::Front::Shell,
+        agent::Front::Unknown,
+        agent::Front::Agent(Program::Codex),
+    ] {
+        let mut agy = FakeAgy::default();
+        agy.working = true;
+        let mut tab = AgyTab::new(agy);
+        tab.front = Some(front);
+        let until = tab.now() + Duration::from_secs(1);
+        assert_eq!(
+            outlived(&mut tab, For::Agent(Program::Agy), false, until),
+            Err(Why::Ended),
+            "front={front:?}"
+        );
+    }
+}
+
+#[test]
+fn deliver_retry_rechecks_receiver_on_every_attempt() {
+    for (name, switch) in [
+        ("claude", "claude-code"),
+        ("codex", "codex"),
+        ("shell", "shell"),
+    ] {
+        let mut agy = FakeAgy::default();
+        agy.asks = Some("permission");
+        let mut tab = AgyTab::new(agy);
+        let message = Message {
+            whom: For::Agent(Program::Agy),
+            ..tab.message("pinned for agy")
+        };
+        let first = try_now(&mut tab, &message);
+        assert_eq!(first, not(Why::Question), "{name}");
+        assert!(first.passes(), "{name}");
+        assert!(tab.writes.is_empty(), "{name}");
+
+        match switch {
+            "claude-code" => {
+                tab.screen = Some(
+                    "\x1b]7501;state=idle:app=claude-code\x07\x1b[?2004h\
+                     \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\r\n\u{276f} \r\n\
+                     \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\x1b[2;3H"
+                        .to_owned(),
+                );
+            }
+            "codex" => {
+                tab.screen = Some(
+                    "\x1b]7501;state=idle:app=codex\x07\x1b[?2004h\r\n\u{203a} \r\n".to_owned(),
+                );
+            }
+            "shell" => {
+                tab.agy.asks = None;
+                tab.front = Some(agent::Front::Shell);
+            }
+            _ => unreachable!(),
+        }
+        let second = try_now(&mut tab, &message);
+        assert_eq!(second, not(Why::Ended), "{name}");
+        assert!(!second.passes(), "{name}");
+        assert!(tab.writes.is_empty(), "{name}: {:?}", tab.writes);
+    }
+}
+
+#[test]
 fn outlived_for_agy_requires_a_matching_running_agy_and_job() {
     let mut agy = FakeAgy::default();
     agy.working = true;

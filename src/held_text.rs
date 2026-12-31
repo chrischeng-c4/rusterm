@@ -1878,4 +1878,123 @@ while (1) {{
         let after = std::fs::read_to_string(&shell_log).unwrap_or_default();
         assert_eq!(after, before, "shell got unexpected bytes after refusal");
     }
+
+    /// Item 3: a cached `agy` conversation lock from an earlier run must not
+    /// unlock a refusal when the shell is in front and only the old report
+    /// stays on screen.
+    #[test]
+    fn a_stale_cached_agy_lock_does_not_unlock_refusal_after_old_report() {
+        let home = Home::new();
+        let bin = home.root.join("bin");
+        let shell_log = home.root.join("stale-lock-shell.log");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = format!(
+            "stty raw -echo\n\
+             printf '\\033]7501;state=done:app=antigravity\\033\\\\'\n\
+             exec cat >> '{}'\n",
+            shell_log.display()
+        );
+        std::fs::write(bin.join("prompt.sh"), script).unwrap();
+        let (mut window, state, sessions) = open_with_starts(
+            rusterm(vec![agy_tab("56565656-2222-3333-4444-555555555555")]),
+            bin,
+        );
+        let id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+        state.1.update(|h| {
+            h.start_tab(&id, None, &sessions);
+            h.pending_resume.clear();
+            let tab = &mut h.workspaces[0].sessions[0];
+            tab.starting = None;
+            tab.typed_agy();
+        });
+        let until = Instant::now() + Duration::from_secs(10);
+        while !state.0.with(|h| h.workspaces[0].sessions[0].reported) {
+            assert!(Instant::now() < until, "no stale report");
+            if let Some(live) = state.0.with(|h| h.workspaces[0].sessions[0].live) {
+                crate::apply_claude(state, &sessions, live);
+            }
+            window.draw();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let live = live_of(state, &sessions);
+        // Simulate a stale cached conversation lock left over from before the
+        // shell returned to the foreground.
+        live.agy_slot().lock().unwrap().look =
+            crate::agy_scan::Look::Conversation("56565656-2222-3333-4444-555555555555".to_owned());
+        state.1.update(|h| {
+            h.await_pressed(&id, &sessions);
+            h.press_typed(&id);
+            h.press_failed(&id);
+            h.awaited.get_mut(&id).unwrap().texts.push(held(1030));
+            h.move_texts(&sessions);
+        });
+        let fate = state.0.with(|h| h.text_for(&id, &sessions));
+        assert!(
+            matches!(fate, TextFor::Refused(_)),
+            "stale cached agy lock unlocked refusal: {fate:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&shell_log).unwrap_or_default(), "");
+    }
+
+    /// Item 4: even if Rusterm's own `type_untouched` callback never calls
+    /// `resume_line_typed` (or runs after `move_texts`), the resume line must
+    /// never count as user input or lift a refusal. A real user key still must.
+    #[test]
+    fn a_resume_line_typed_without_own_writes_does_not_lift_refusal() {
+        let agy_id = "78787878-2222-3333-4444-555555555555";
+        let home = Home::new();
+        let bin = home.root.join("bin");
+        let shell_log = home.root.join("no-own-writes-shell.log");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = format!(
+            "stty raw -echo\n\
+             printf '\\033]133;A\\007$ \\033]133;B\\007\\033[?2004h'\n\
+             exec cat >> '{}'\n",
+            shell_log.display()
+        );
+        std::fs::write(bin.join("prompt.sh"), script).unwrap();
+        let (_window, state, sessions) = open(rusterm(vec![agy_tab(agy_id)]), Some(bin));
+        let id = state.0.with(|h| h.workspaces[0].sessions[0].tab_id.clone());
+        state.1.update(|h| {
+            h.start_tab(&id, None, &sessions);
+            h.pending_resume.clear();
+            h.await_pressed(&id, &sessions);
+        });
+        let live = live_of(state, &sessions);
+        let until = Instant::now() + Duration::from_secs(10);
+        while live.transport().prompt() != crate::terminal::Prompt::Ready {
+            assert!(Instant::now() < until, "no ready prompt");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let line = format!("agy --no-server --conversation {agy_id}\r");
+        let (tx, rx) = std::sync::mpsc::channel();
+        live.type_untouched(
+            line,
+            0,
+            Box::new(move |ok| {
+                let _ = tx.send(ok);
+            }),
+        );
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        // Intentionally do NOT call `press_typed` or `resume_line_typed` before
+        // `move_texts` creates the refusal.
+        state.1.update(|h| {
+            h.workspaces[0].sessions[0].starting = None;
+            h.workspaces[0].sessions[0].other_agent = None;
+            h.press_failed(&id);
+            h.awaited.get_mut(&id).unwrap().texts.push(held(1040));
+            h.move_texts(&sessions);
+        });
+        let fate = state.0.with(|h| h.text_for(&id, &sessions));
+        assert!(
+            matches!(fate, TextFor::Refused(_)),
+            "resume line typed by Rusterm lifted refusal: {fate:?}"
+        );
+        // One real user keypress must still lift the refusal.
+        live.transport().write_user(b"l").unwrap();
+        assert_eq!(
+            state.0.with(|h| h.text_for(&id, &sessions)),
+            TextFor::Goes
+        );
+    }
 }
