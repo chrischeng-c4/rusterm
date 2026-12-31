@@ -2547,3 +2547,175 @@ fn without_rustermd_a_folder_that_is_gone_does_not_hide_the_older_closed_tabs() 
     assert!(next["shell_error"].is_null(), "{next}");
     assert_eq!(win.rpc_ok("tab.closed", json!({}))["closed"], json!([]));
 }
+
+// ---- Profile role defaults (#519) ----
+// Socket tests: compiled with `cargoq test --tests --no-run`, run outside sandbox.
+
+#[test]
+fn profile_roles_read_set_reset_and_running_tabs_stay_untouched() {
+    let mut win = ControlWindow::open("roles", None);
+    let before = win.rpc_ok("profile.current", json!({}));
+    assert_eq!(before["roles"]["console"]["agent"], "claude");
+    assert_eq!(before["roles"]["worker"]["agent"], "agy");
+    assert_eq!(before["roles"]["reviewer"]["agent"], "codex");
+    assert_eq!(before["roles"]["reviewer"]["read_only"], false);
+
+    let tabs_before = win.rpc_ok("tab.list", json!({}))["tabs"].clone();
+    let set = win.rpc_ok(
+        "profile.roles",
+        json!({
+            "action": "set",
+            "role": "worker",
+            "agent": "codex",
+            "model": "gpt-6.3-astra",
+            "effort": "high"
+        }),
+    );
+    assert_eq!(set["roles"]["worker"]["agent"], "codex");
+    assert_eq!(set["roles"]["worker"]["model"], "gpt-6.3-astra");
+    assert_eq!(set["roles"]["worker"]["effort"], "high");
+    assert_eq!(set["roles"]["worker"]["source"], "profile");
+
+    // Existing running tabs are completely untouched.
+    assert_eq!(win.rpc_ok("tab.list", json!({}))["tabs"], tabs_before);
+
+    // Reset returns to built-in default.
+    let reset = win.rpc_ok(
+        "profile.roles",
+        json!({
+            "action": "reset",
+            "role": "worker"
+        }),
+    );
+    assert_eq!(reset["roles"]["worker"]["agent"], "agy");
+    assert_eq!(reset["roles"]["worker"]["source"], "default");
+}
+
+#[test]
+fn profile_roles_managed_caller_cannot_edit_other_profile() {
+    let mut win = ControlWindow::open("roles-scope", None);
+    let default_id = win.rpc_ok("profile.current", json!({}))["profile_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let first_tab = win.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"].clone();
+    let caller = json!({"session_id": first_tab, "profile_id": default_id});
+
+    let err = win
+        .rpc(
+            "profile.roles",
+            json!({
+                "_caller": caller,
+                "profile": "other-profile"
+            }),
+        )
+        .unwrap_err();
+    assert!(err.contains("own profile"), "{err}");
+}
+
+#[test]
+fn review_point_2_profile_roles_rejects_non_string_profile() {
+    let mut win = ControlWindow::open("roles-bad-profile", None);
+    let err = win.rpc("profile.roles", json!({"profile": 1})).unwrap_err();
+    assert!(err.contains("string"), "{err}");
+
+    let err = win
+        .rpc(
+            "profile.roles",
+            json!({"profile": true, "action": "set", "role": "worker", "agent": "claude"}),
+        )
+        .unwrap_err();
+    assert!(err.contains("string"), "{err}");
+
+    let err = win.rpc("profile.roles", json!({"action": 1})).unwrap_err();
+    assert!(err.contains("string"), "{err}");
+}
+
+#[test]
+fn review_point_10_cross_profile_role_write_is_refused_and_leaves_other_profile_intact() {
+    let mut win = ControlWindow::open("roles-cross-write", None);
+    let default_id = win.rpc_ok("profile.current", json!({}))["profile_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let first_tab = win.rpc_ok("tab.list", json!({}))["tabs"][0]["session_id"].clone();
+    let caller = json!({"session_id": first_tab, "profile_id": default_id});
+
+    // Create a second profile ("Work") through the real UI switcher.
+    fn click(win: &mut ControlWindow, id: &str) {
+        assert!(
+            win.harness.runtime().dom().by_id(id).is_some(),
+            "missing {id}"
+        );
+        win.harness.runtime_mut().activate(id).unwrap();
+        win.harness.draw();
+        win.harness.draw();
+    }
+    click(&mut win, "profile-menu-button");
+    click(&mut win, "profile-add");
+    win.harness
+        .runtime_mut()
+        .dispatch(surface_app::Event::Text("Work".into()))
+        .unwrap();
+    win.harness.draw();
+    click(&mut win, "profile-confirm");
+    click(&mut win, "profile-close");
+    let work_id = win.rpc_ok("profile.current", json!({}))["profile_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(default_id, work_id);
+
+    // Managed caller from Default attempts to mutate Work's roles -> refused.
+    let err = win
+        .rpc(
+            "profile.roles",
+            json!({
+                "_caller": caller,
+                "profile": "Work",
+                "action": "set",
+                "role": "worker",
+                "agent": "codex"
+            }),
+        )
+        .unwrap_err();
+    assert!(err.contains("own profile"), "{err}");
+
+    // Work's roles must remain at built-in defaults.
+    let work_roles = win.rpc_ok("profile.roles", json!({"profile": work_id}));
+    assert_eq!(work_roles["roles"]["worker"]["agent"], "agy");
+    assert_eq!(work_roles["roles"]["worker"]["source"], "default");
+
+    // External caller pinning `profile_id` targets the pinned profile even when
+    // another profile is currently selected.
+    win.rpc_ok(
+        "profile.roles",
+        json!({"profile": default_id, "action": "set", "role": "worker", "agent": "claude"}),
+    );
+    let pinned_ws = win.rpc_ok("workspace.list", json!({"profile_id": default_id}));
+    let work_ws = win.rpc_ok("workspace.list", json!({"profile_id": work_id}));
+    let default_names: Vec<_> = pinned_ws["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap_or(""))
+        .collect();
+    let work_names: Vec<_> = work_ws["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap_or(""))
+        .collect();
+    assert!(!default_names.is_empty(), "Default has a workspace");
+    assert!(
+        work_names.is_empty(),
+        "new Work profile has no workspaces: {work_names:?}"
+    );
+    assert_ne!(default_names, work_names);
+    assert!(win
+        .rpc("workspace.list", json!({"profile_id": 123}))
+        .is_err());
+    assert!(win
+        .rpc("workspace.list", json!({"profile_id": "unknown-id"}))
+        .is_err());
+}

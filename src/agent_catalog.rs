@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -266,8 +267,14 @@ pub fn format_utc_date(unix_secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+pub fn is_executable(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
 /// Resolves an agent executable using the existing rules: `claude` with a
-/// non-native auth source uses `claude_program` when set, otherwise `PATH`.
+/// non-native auth source uses `claude_program` when set (checking it directly
+/// when it contains `/`, or searching `PATH` for a bare name, without falling
+/// back to a different `claude`), otherwise searches `PATH` for `agent_name`.
 pub fn lookup_program(
     agent_name: &str,
     path: Option<&OsStr>,
@@ -277,16 +284,19 @@ pub fn lookup_program(
     let own = auth_source.is_some_and(|source| source != "native");
     if agent_name == "claude" && own {
         if let Some(program) = claude_program.filter(|p| !p.as_os_str().is_empty()) {
-            return Some(program.to_path_buf());
+            if program.as_os_str().as_bytes().contains(&b'/') {
+                return is_executable(program).then(|| program.to_path_buf());
+            }
+            let path = path?;
+            return std::env::split_paths(path)
+                .map(|dir| dir.join(program))
+                .find(|candidate| is_executable(candidate));
         }
     }
     let path = path?;
     std::env::split_paths(path)
         .map(|dir| dir.join(agent_name))
-        .find(|candidate| {
-            fs::metadata(candidate)
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        })
+        .find(|candidate| is_executable(candidate))
 }
 
 fn valid_model_id(id: &str) -> bool {
@@ -1117,6 +1127,47 @@ fn check_effort_syntax(agent: AgentKind, effort: &str) -> Result<(), String> {
     }
 }
 
+/// Checks effort syntax that must hold for every supported agent (lowercase
+/// ASCII letters only) before the concrete agent is resolved from a Profile.
+pub fn check_effort_syntax_any(effort: &str) -> Result<(), String> {
+    if !valid_effort_token(effort) {
+        return Err(format!(
+            "{effort:?} is not a valid effort (use lowercase ASCII letters only)."
+        ));
+    }
+    Ok(())
+}
+
+/// Checks model name syntax without needing an agent name or catalog query.
+pub fn check_model_syntax(model: &str) -> Result<(), String> {
+    if !valid_model_id(model) {
+        return Err(format!("{model:?} is not a valid model."));
+    }
+    Ok(())
+}
+
+/// Checks `(agent, model, effort)` syntax without loading catalogs or running
+/// any subprocess. Used both before catalog lookup and on synchronous RPC paths.
+pub fn check_syntax(
+    agent_name: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<AgentKind, String> {
+    let agent = AgentKind::parse(agent_name).ok_or_else(|| {
+        format!(
+            "unknown agent {agent_name:?}. Supported: {}.",
+            AgentKind::ALL.map(AgentKind::as_str).join(", ")
+        )
+    })?;
+    if let Some(m) = model {
+        check_model_syntax(m)?;
+    }
+    if let Some(e) = effort {
+        check_effort_syntax(agent, e)?;
+    }
+    Ok(agent)
+}
+
 /// Validates `(agent, model, effort)`. Without `effort`, only checks the model
 /// name syntax and never invokes any agent binary.
 pub fn validate(
@@ -1125,17 +1176,7 @@ pub fn validate(
     effort: Option<&str>,
     env: &Env,
 ) -> Result<Validation, String> {
-    let agent = AgentKind::parse(agent_name).ok_or_else(|| {
-        format!(
-            "unknown agent {agent_name:?}. Supported: {}.",
-            AgentKind::ALL.map(AgentKind::as_str).join(", ")
-        )
-    })?;
-    if let Some(m) = model {
-        if !valid_model_id(m) {
-            return Err(format!("{m:?} is not a valid model."));
-        }
-    }
+    let agent = check_syntax(agent_name, model, effort)?;
     let Some(e) = effort else {
         return Ok(Validation {
             agent,
@@ -1144,7 +1185,6 @@ pub fn validate(
             warnings: Vec::new(),
         });
     };
-    check_effort_syntax(agent, e)?;
     let catalog = load(agent, env, false);
     validate_against(&catalog, model, Some(e))
 }

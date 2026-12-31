@@ -46,6 +46,7 @@ Not written yet (listed without links to avoid broken references):
 - [open-files.md](open-files.md) — `active` (`zh-Hant`) — Why `rustermd` raises its open-file soft limit to 1,024.
 - [preview.md](preview.md) — `active` (`zh-Hant`) — Short overview of side-by-side Stable and Preview channels.
 - [profiles.md](profiles.md) — `active` (`zh-Hant`) — Short overview of profile directories and v2 format.
+- [profile-roles.md](profile-roles.md) — `active` — Profile role defaults (`console`, `worker`, `reviewer`), `--role` launch, and compatibility (#519).
 - [profile-shortcuts.md](profile-shortcuts.md) — `active` — Profile keyboard shortcuts and width thresholds.
 - [app-nap.md](app-nap.md) — `active` — Keeping hidden windows awake against macOS App Nap.
 - [slow-record.md](slow-record.md) — `active` — Formats for `slow.jsonl` and `turns.jsonl` latency diagnostics.

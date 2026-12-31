@@ -133,8 +133,9 @@ If a selector matches more than one tab, Rusterm returns an `ambiguous_target` e
 
 | Method | Parameters | Result | Notes |
 |---|---|---|---|
-| `profile.current` | `{}` | `profile_id`, `name`, `auth_source`, `workspace_count`, `waiting`, `auto_nudge` | Reports the default for new tabs. |
+| `profile.current` | `{}` | `profile_id`, `name`, `auth_source`, `workspace_count`, `waiting`, `auto_nudge`, `roles` | Reports the default for new tabs and role defaults ([profile-roles.md](profile-roles.md)). |
 | `profile.list` | `{}` | `profiles` and `selected` | Managed callers see only their own profile. |
+| `profile.roles` | optional `profile`; optional `action` (`"set"` / `"reset"`), `role`, `agent`, `model`, `effort` | `profile_id`, `name`, `roles`, optional `warnings` | Read-only without `action`. `set`/`reset` are user-controlled updates; never touch running tabs. |
 | `profile.select` | `profile` (ID or name) | Selected profile | External clients only. Close any open dialog first. |
 | `config.auto_nudge` | `enabled` (`"on" \| "off"`, optional; omit to read) | `{ "auto_nudge": bool }` | Reads or updates the Global Auto-Ask default (`On` / `Off`, default `Off`) and syncs effective per-session flags to `rustermd`. |
 | `workspace.list` | `{}` | `{ "workspace_sort", "auto_nudge", "workspaces": [ { "index", "name", "folder", "selected", "pinned", "tab_sort", "worktree_layout", "auto_nudge", "tab_count", "failed", "waiting", "running", "done", "kind" } ] }` | `kind` is `"repo"`, `"group"`, or `"folder"` via zero-spawn inspection. `workspace_sort` and `tab_sort` are `"manual"`, `"status"`, `"name"`, or `"recent"`. Workspace `auto_nudge` is `"inherit" \| "on" \| "off"`. |
@@ -228,6 +229,9 @@ In a script: `rusterm inside >/dev/null 2>&1 && …`. Where Rusterm is not insta
 rusterm help agent
 rusterm tty -- <program> [args...]
 rusterm profile list | current | select <name-or-id> [--json]
+rusterm profile roles [--profile <name-or-id>] [--json]
+rusterm profile roles set <console|worker|reviewer> --agent <claude|agy|codex> [--model <model>] [--effort <level>] [--profile <name-or-id>] [--json]
+rusterm profile roles reset <console|worker|reviewer> [--profile <name-or-id>] [--json]
 rusterm config auto-nudge [on|off] [--json]
 
 rusterm ws list [--json]
@@ -242,6 +246,7 @@ rusterm ws discover [workspace] [--json]
 
 rusterm tab list [--ws <ws>] [--json]
 rusterm tab open [--ws <ws>] [--auth-source native|oauth|api_key] [--cwd <dir>]
+                [--role console|worker|reviewer]
                 [--agent claude|agy|codex] [--model <model>] [--effort <level>]
                 [--prompt <text> | --prompt-file <file>]
                 [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>]

@@ -1048,4 +1048,105 @@ mod tests {
 
         fs::remove_dir_all(folder).unwrap();
     }
+
+    #[test]
+    fn profile_roles_round_trip_and_malformed_roles_never_quarantine() {
+        let folder = scratch("profile-roles");
+        let file = folder.join("workspaces.json");
+
+        // Malformed top-level `roles` (string instead of object) must load cleanly,
+        // create no `.damaged-*` quarantine file, and preserve the raw JSON value.
+        let malformed = serde_json::json!({
+            "version": 2,
+            "profile": {
+                "id": "default",
+                "name": "Default",
+                "roles": "corrupt-value"
+            },
+            "selected": 0,
+            "workspaces": [{
+                "name": "home",
+                "folder": "/tmp",
+                "selected": 0,
+                "tabs": [{ "folder": "/tmp" }]
+            }]
+        });
+        fs::write(&file, malformed.to_string()).unwrap();
+        let Loaded::Saved(loaded) = load(&file) else {
+            panic!("malformed roles must never quarantine workspaces.json");
+        };
+        assert!(!loaded.active.profile.roles.warnings().is_empty());
+        let damaged: Vec<_> = fs::read_dir(&folder)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("damaged"))
+            .collect();
+        assert!(damaged.is_empty(), "unexpected quarantine: {damaged:?}");
+
+        write(&file, &loaded).unwrap();
+        let saved_back: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved_back["profile"]["roles"], "corrupt-value");
+
+        // Valid roles + unknown future role + extra field round-trip verbatim.
+        let future = serde_json::json!({
+            "version": 2,
+            "profile": {
+                "id": "default",
+                "name": "Default",
+                "roles": {
+                    "console": { "agent": "claude", "model": "sonnet", "effort": "medium", "auth_slot": "x" },
+                    "reviewer": { "agent": "codex", "model": "gpt-6.3-astra", "effort": "persistent" },
+                    "planner": { "agent": "agy" }
+                }
+            },
+            "selected": 0,
+            "workspaces": [{
+                "name": "home",
+                "folder": "/tmp",
+                "selected": 0,
+                "tabs": [{ "folder": "/tmp" }]
+            }]
+        });
+        fs::write(&file, future.to_string()).unwrap();
+        let Loaded::Saved(loaded_future) = load(&file) else {
+            panic!("future roles must load cleanly");
+        };
+        write(&file, &loaded_future).unwrap();
+        let future_back: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(future_back["profile"]["roles"], future["profile"]["roles"]);
+
+        // Explicit `"roles": null` warns, never quarantines, and preserves `null` on save.
+        let explicit_null = serde_json::json!({
+            "version": 2,
+            "profile": {
+                "id": "default",
+                "name": "Default",
+                "roles": null
+            },
+            "selected": 0,
+            "workspaces": [{
+                "name": "home",
+                "folder": "/tmp",
+                "selected": 0,
+                "tabs": [{ "folder": "/tmp" }]
+            }]
+        });
+        fs::write(&file, explicit_null.to_string()).unwrap();
+        let Loaded::Saved(loaded_null) = load(&file) else {
+            panic!("explicit null roles must never quarantine workspaces.json");
+        };
+        assert!(!loaded_null.active.profile.roles.warnings().is_empty());
+        write(&file, &loaded_null).unwrap();
+        let null_back: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            null_back["profile"].get("roles"),
+            Some(&serde_json::Value::Null),
+            "{null_back}"
+        );
+
+        fs::remove_dir_all(folder).unwrap();
+    }
 }
