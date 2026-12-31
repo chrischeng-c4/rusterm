@@ -268,7 +268,14 @@ without depending on `agy`'s exact soft-wrap break positions inside a paragraph:
 Limit: a few unseen characters typed on the same first line of a tall wrapped
 paragraph cannot be detected from the screen alone when the hidden line count
 stays inside `[min, max]`. The pre-paste quiet checks and `now.typed != writes`
-still guard against keys arriving in that window.
+still guard against keys arriving in that window. A tab (`\t`) that falls
+exactly at a soft-wrap boundary can also cause a complete message to be refused
+when `agy` expands it to 8 columns on the next line (for example,
+`甲×32 + "  " + 乙×5 + "\t" + 丙×34` before `丁` at 80 columns and wrap width
+76): the character-wrap plausibility check drops `\t` at the break and the
+word-wrap check counts an extra line. That case has not been measured on real
+`agy`; if it occurs, Enter is not pressed, the message stays in the input box,
+the failure reports that it can still be there, and it is never sent wrongly.
 
 When either check fails, Enter is not pressed, the failure reason states that
 the message can still be in the input box, and the message queue
