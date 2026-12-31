@@ -664,6 +664,171 @@ fn closing_window_cancels_running_check_process() {
 }
 
 #[test]
+fn reopening_settings_during_signout_keeps_logout_and_never_uses_old_check() {
+    let bins = TempDir::new("signout-reopen");
+    let state_file = bins.path().join("claude-state");
+    let logout_started = bins.path().join("logout-started");
+    let release_logout = bins.path().join("release-logout");
+    let status_during_logout = bins.path().join("status-during-logout");
+    fs::write(&state_file, "in").unwrap();
+
+    write_script(
+        bins.path(),
+        "claude",
+        &format!(
+            r#"case "$*" in
+  'auth status --json')
+    if [ -f '{logout_started}' ] && [ ! -f '{release_logout}' ]; then
+      echo yes > '{during}'
+    fi
+    if [ "$(cat '{state}')" = "in" ]; then
+      echo '{{"loggedIn":true,"authMethod":"claude.ai"}}'
+    else
+      echo '{{"loggedIn":false}}'; exit 1
+    fi;;
+  'auth logout')
+    echo started > '{logout_started}'
+    while [ ! -f '{release_logout}' ]; do /bin/sleep 0.05; done
+    echo out > '{state}'
+    exit 0;;
+esac"#,
+            logout_started = logout_started.display(),
+            release_logout = release_logout.display(),
+            during = status_during_logout.display(),
+            state = state_file.display(),
+        ),
+    );
+    write_script(
+        bins.path(),
+        "agy",
+        r#"echo "Signed in as dev@example.invalid (Google OAuth).""#,
+    );
+    write_script(
+        bins.path(),
+        "codex",
+        r#"echo "Logged in using ChatGPT" >&2"#,
+    );
+
+    let mut win = LiveWin::open(
+        "signout-reopen",
+        vec![bins.path().to_path_buf()],
+        Duration::from_secs(12),
+        None,
+    );
+    click(&mut win.harness, "profile-menu-button");
+    click(&mut win.harness, "profile-manage");
+    win.wait_for("initial signed in", Duration::from_secs(15), |h| {
+        said(h, "Claude Code · Signed in")
+            && said(h, "agy · Signed in")
+            && said(h, "Codex · Signed in")
+    });
+
+    // Start sign-out and wait until it is really running.
+    click(&mut win.harness, "profile-logout");
+    click(&mut win.harness, "profile-confirm");
+    win.wait_for("logout running", Duration::from_secs(15), |h| {
+        logout_started.is_file() && said(h, "Claude Code · Checking…")
+    });
+
+    // Close and reopen settings while sign-out is still running.
+    click(&mut win.harness, "profile-close");
+    click(&mut win.harness, "profile-menu-button");
+    click(&mut win.harness, "profile-manage");
+    win.wait_for("agy and codex rechecked while logout still running", Duration::from_secs(15), |h| {
+        said(h, "agy · Signed in")
+            && said(h, "Codex · Signed in")
+            && said(h, "Claude Code · Checking…")
+    });
+    assert!(
+        !status_during_logout.is_file(),
+        "a Claude status check ran while sign-out was still running"
+    );
+
+    // Release sign-out and verify Claude settles as Not signed in (logout won).
+    fs::write(&release_logout, "go").unwrap();
+    win.wait_for("claude signed out after logout", Duration::from_secs(15), |h| {
+        said(h, "Claude Code · Not signed in")
+    });
+}
+
+#[test]
+fn reopening_settings_after_cancel_waits_for_late_login_exit() {
+    let bins = TempDir::new("cancel-reopen");
+    let codex_state = bins.path().join("codex-state");
+    let login_started = bins.path().join("login-started");
+    let codex_exited = bins.path().join("codex-exited");
+    let codex_saw_exited = bins.path().join("codex-saw-exited");
+    fs::write(&codex_state, "out").unwrap();
+
+    write_script(
+        bins.path(),
+        "claude",
+        r#"echo '{"loggedIn":true,"authMethod":"claude.ai"}'"#,
+    );
+    write_script(
+        bins.path(),
+        "agy",
+        r#"echo "Signed in as dev@example.invalid (Google OAuth).""#,
+    );
+    write_script(
+        bins.path(),
+        "codex",
+        &format!(
+            r#"case "$*" in
+  'login status')
+    if [ "$(cat '{state}')" = "in" ]; then
+      if [ -f '{exited}' ]; then echo yes >> '{saw}'; else echo no >> '{saw}'; fi
+      echo "Logged in using ChatGPT" >&2; exit 0
+    else
+      echo "Not logged in" >&2; exit 1
+    fi;;
+  'login')
+    trap '/bin/sleep 0.35; echo done > "{exited}"; exit 143' HUP TERM INT
+    echo started > '{started}'
+    /bin/sleep 10;;
+esac"#,
+            state = codex_state.display(),
+            exited = codex_exited.display(),
+            saw = codex_saw_exited.display(),
+            started = login_started.display(),
+        ),
+    );
+
+    let mut win = LiveWin::open(
+        "cancel-reopen",
+        vec![bins.path().to_path_buf()],
+        Duration::from_secs(12),
+        None,
+    );
+    click(&mut win.harness, "profile-menu-button");
+    click(&mut win.harness, "profile-manage");
+    win.wait_for("initial codex signed out", Duration::from_secs(15), |h| {
+        said(h, "Codex · Not signed in")
+    });
+
+    fs::write(&codex_state, "in").unwrap();
+    click(&mut win.harness, "codex-login");
+    win.wait_for("codex login started", Duration::from_secs(15), |h| {
+        login_started.is_file() && h.runtime().dom().by_id("login-cancel").is_some()
+    });
+
+    // Cancel sign-in, immediately close and reopen settings while login exits late.
+    click(&mut win.harness, "login-cancel");
+    click(&mut win.harness, "profile-close");
+    click(&mut win.harness, "profile-menu-button");
+    click(&mut win.harness, "profile-manage");
+
+    win.wait_for("codex signed in after reopen", Duration::from_secs(15), |h| {
+        said(h, "Codex · Signed in")
+    });
+    let seen = fs::read_to_string(&codex_saw_exited).unwrap_or_default();
+    assert!(
+        !seen.is_empty() && seen.lines().all(|l| l.trim() == "yes"),
+        "a status check ran before cancelled login exited: {seen:?}"
+    );
+}
+
+#[test]
 fn agy_and_codex_have_no_sign_out_and_shared_state_across_profiles() {
     let bins = TempDir::new("shared");
     write_script(
