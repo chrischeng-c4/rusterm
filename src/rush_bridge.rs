@@ -33,7 +33,7 @@ const STATUS_LIMIT: Duration = Duration::from_secs(5);
 const SOCKET_PATH_MAX: usize = 103;
 /// How often the shims and the daemon are checked while tabs run.
 pub(crate) const REPAIR_INTERVAL: Duration = Duration::from_secs(2);
-const SHIM_NAMES: [&str; 5] = ["rush-agent", "rush", "sh", "bash", "zsh"];
+pub(crate) const SHIM_NAMES: [&str; 5] = ["rush-agent", "rush", "sh", "bash", "zsh"];
 
 /// Full telemetry & concurrency gate snapshot returned by `rush --daemon`
 /// on `rpc.sock` for `{"op":"status"}\n` (Frozen Contract v1).

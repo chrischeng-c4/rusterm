@@ -26,6 +26,8 @@ struct AgyTab {
     pauses: usize,
     /// The program in front of the terminal is `agy`.
     in_front: bool,
+    /// Optional explicit foreground classification override.
+    front: Option<agent::Front>,
     /// The job in front: 0 is the one that the stand-in reports from.
     job: u32,
     /// Its `rustermd` does not say which job sent a report.
@@ -58,7 +60,8 @@ impl AgyTab {
             no_paste: false,
             during: None,
             pauses: 0,
-            in_front: true,
+            in_front: false,
+            front: None,
             job: 0,
             old_rustermd: false,
             at: Vec::new(),
@@ -164,6 +167,16 @@ impl Tab for AgyTab {
 
     fn front_job(&mut self) -> Option<u32> {
         Some(self.job)
+    }
+
+    fn front(&mut self) -> agent::Front {
+        if let Some(front) = self.front {
+            front
+        } else if self.in_front {
+            agent::Front::Agent(Program::Agy)
+        } else {
+            agent::Front::Other
+        }
     }
 }
 
@@ -636,6 +649,7 @@ fn no_paste_when_agy_exits_to_shell_before_paste() {
             // The agy job ended and the shell is back in front, keeping the
             // stale report and box on screen without a prompt mark.
             tab.in_front = false;
+            tab.front = Some(agent::Front::Shell);
             tab.job = 77;
         }
     });
@@ -655,6 +669,7 @@ fn no_enter_when_agy_exits_to_shell_before_enter() {
         if tab.writes.len() == 1 {
             // Exited to the shell right after paste, before Enter.
             tab.in_front = false;
+            tab.front = Some(agent::Front::Shell);
             tab.job = 77;
         }
     });
@@ -680,6 +695,7 @@ fn no_paste_when_agy_exits_to_shell_on_old_rustermd() {
     tab.during = Some(|tab, pause| {
         if pause == 1 {
             tab.in_front = false;
+            tab.front = Some(agent::Front::Shell);
             tab.job = 0;
         }
     });
@@ -699,6 +715,7 @@ fn no_enter_when_agy_exits_to_shell_on_old_rustermd() {
     tab.during = Some(|tab, _| {
         if tab.writes.len() == 1 {
             tab.in_front = false;
+            tab.front = Some(agent::Front::Shell);
             tab.job = 0;
         }
     });
@@ -710,6 +727,167 @@ fn no_enter_when_agy_exits_to_shell_on_old_rustermd() {
     let enters = tab.writes.iter().filter(|w| *w == ENTER).count();
     assert_eq!(enters, 0, "{:?}", tab.writes);
     assert!(tab.agy.sent.is_empty());
+}
+
+/// Review-3 rule 1: when a shell is in front, never send — even on an old
+/// `rustermd` with a stale report and stale box still on screen.
+#[test]
+fn rule1_shell_in_front_never_sends_even_on_old_rustermd() {
+    for shell in [
+        &b"sh"[..],
+        b"bash",
+        b"zsh",
+        b"-zsh",
+        b"fish",
+        b"dash",
+        b"csh",
+        b"tcsh",
+        b"ksh",
+        b"nu",
+        b"rush",
+        b"rush-agent",
+        b"login",
+    ] {
+        assert!(
+            agent::is_shell_name(shell),
+            "expected shell: {}",
+            String::from_utf8_lossy(shell)
+        );
+    }
+    for other in [&b"agy"[..], b"codex", b"message_draft-abc"] {
+        assert!(
+            !agent::is_shell_name(other),
+            "expected non-shell: {}",
+            String::from_utf8_lossy(other)
+        );
+    }
+
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.old_rustermd = true;
+    tab.front = Some(agent::Front::Shell);
+    tab.job = 0;
+    let message = Message {
+        whom: For::Agent(Program::Agy),
+        ..tab.message("never to shell")
+    };
+    refused(&mut tab, &message, Why::Ended);
+}
+
+/// Review-3 rule 2: when the foreground job is unknown or the process ended,
+/// never send — even on an old `rustermd` with a stale report and box on screen.
+#[test]
+fn rule2_unknown_front_or_ended_never_sends_even_on_old_rustermd() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.old_rustermd = true;
+    tab.front = Some(agent::Front::Unknown);
+    tab.job = 0;
+    let message = Message {
+        whom: For::Agent(Program::Agy),
+        ..tab.message("never when unknown")
+    };
+    refused(&mut tab, &message, Why::Ended);
+
+    struct EndedAgyTab(AgyTab);
+    impl Tab for EndedAgyTab {
+        fn look(&mut self) -> io::Result<Now> {
+            let mut now = self.0.look()?;
+            now.exit = Some(crate::terminal::ExitStatus::Code(0));
+            Ok(now)
+        }
+        fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.0.write(bytes)
+        }
+        fn pause(&mut self, pause: Duration) -> io::Result<()> {
+            self.0.pause(pause)
+        }
+        fn now(&self) -> Instant {
+            self.0.now()
+        }
+        fn half_written(&self) -> bool {
+            self.0.half_written()
+        }
+        fn at_prompt(&mut self) -> bool {
+            self.0.at_prompt()
+        }
+        fn to_bottom(&mut self) {
+            self.0.to_bottom()
+        }
+        fn front_job(&mut self) -> Option<u32> {
+            Some(0)
+        }
+        fn front(&mut self) -> agent::Front {
+            agent::Front::Other
+        }
+    }
+    let mut ended = EndedAgyTab(AgyTab::new(FakeAgy::default()));
+    ended.0.old_rustermd = true;
+    let message = Message {
+        whom: For::Agent(Program::Agy),
+        ..ended.0.message("never when exited")
+    };
+    assert_eq!(try_now(&mut ended, &message), not(Why::Ended));
+    assert!(ended.0.writes.is_empty());
+}
+
+/// Review-3 rule 3: when both `status.job` and `front_job` exist and differ,
+/// never send.
+#[test]
+fn rule3_mismatched_job_never_sends() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.front = Some(agent::Front::Other);
+    tab.job = 0;
+    tab.during = Some(|tab, pause| {
+        if pause == 1 {
+            tab.job = 77;
+        }
+    });
+    let message = Message {
+        whom: For::Agent(Program::Agy),
+        ..tab.message("wrong job")
+    };
+    refused(&mut tab, &message, Why::Ended);
+}
+
+/// Review-3 rule 4: a recognized foreground agent sends only when it matches
+/// the recipient; another recognized agent is refused.
+#[test]
+fn rule4_recognized_agent_sends_only_to_matching_recipient() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.front = Some(agent::Front::Agent(Program::Agy));
+    let message = Message {
+        whom: For::Agent(Program::Agy),
+        ..tab.message("for agy")
+    };
+    assert_eq!(try_now(&mut tab, &message), Answer::Sent(Draft::None));
+    assert_eq!(tab.agy.sent, ["for agy"]);
+
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.front = Some(agent::Front::Agent(Program::Codex));
+    let message = Message {
+        whom: For::Agent(Program::Agy),
+        ..tab.message("wrong recipient")
+    };
+    refused(&mut tab, &message, Why::Ended);
+}
+
+/// Review-3 rule 5: an unrecognized non-shell foreground process sends when
+/// the agent report is valid and the input box is readable; when the box cannot
+/// be read it waits (`Why::NoBox`) instead of failing with `Why::Ended`.
+#[test]
+fn rule5_unrecognized_non_shell_sends_when_report_and_box_valid() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.front = Some(agent::Front::Other);
+    let message = Message {
+        whom: For::Agent(Program::Agy),
+        ..tab.message("for stand-in")
+    };
+    assert_eq!(try_now(&mut tab, &message), Answer::Sent(Draft::None));
+    assert_eq!(tab.agy.sent, ["for stand-in"]);
+
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.front = Some(agent::Front::Other);
+    tab.screen = Some("\x1b[?2004h\x1b]7501;app=antigravity:state=idle\x07> ".into());
+    held_back(&mut tab, Why::NoBox);
 }
 
 #[test]

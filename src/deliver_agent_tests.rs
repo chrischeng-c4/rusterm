@@ -39,7 +39,7 @@ impl CodexTab {
             time: Instant::now(),
             writes: Vec::new(),
             screen: None,
-            in_front: true,
+            in_front: false,
             old_rustermd: false,
             wrapped: false,
             job: 0,
@@ -116,6 +116,13 @@ impl Tab for CodexTab {
     fn in_front(&mut self) -> Option<&'static Agent> {
         let codex = |agent: &&Agent| agent.program == Program::Codex;
         self.agents.iter().find(codex).filter(|_| self.in_front)
+    }
+    fn front(&mut self) -> agent::Front {
+        if self.in_front {
+            agent::Front::Agent(Program::Codex)
+        } else {
+            agent::Front::Other
+        }
     }
 }
 

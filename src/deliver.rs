@@ -102,6 +102,10 @@ pub(crate) trait Tab {
     fn front_job(&mut self) -> Option<u32> {
         None
     }
+    /// Classification of the foreground process (shell, agent, other, unknown).
+    fn front(&mut self) -> agent::Front {
+        agent::Front::Unknown
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1369,6 +1373,9 @@ impl Tab for Direct<'_> {
     fn front_job(&mut self) -> Option<u32> {
         agent::front_job(self.to.pid())
     }
+    fn front(&mut self) -> agent::Front {
+        agent::front(self.agents(), self.to.pid())
+    }
 }
 
 /// A tab that is only looked at, each time in its turn of the queue. The screen
@@ -1443,6 +1450,9 @@ impl Tab for Watched<'_> {
     }
     fn front_job(&mut self) -> Option<u32> {
         agent::front_job(self.to.pid())
+    }
+    fn front(&mut self) -> agent::Front {
+        agent::front(self.agents(), self.to.pid())
     }
 }
 

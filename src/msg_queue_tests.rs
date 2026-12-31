@@ -3073,6 +3073,12 @@ fn agy_queue_delivers_with_tasks_and_tall_message_without_stalling() {
                 fn at_prompt(&mut self) -> bool {
                     false
                 }
+                fn front_job(&mut self) -> Option<u32> {
+                    Some(0)
+                }
+                fn front(&mut self) -> deliver::agent::Front {
+                    deliver::agent::Front::Other
+                }
                 fn to_bottom(&mut self) {}
             }
             deliver::try_now(&mut Handle(self), &message)

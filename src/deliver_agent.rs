@@ -56,6 +56,68 @@ pub(crate) fn of(agents: &'static [Agent], now: &Now) -> Option<&'static Agent> 
     agents.iter().find(|agent| agent.reports(now))
 }
 
+/// What runs in front of the terminal of a shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Front {
+    /// The foreground process is a shell (not an agent).
+    Shell,
+    /// The foreground process is a recognized reporting agent (directly or
+    /// under a recognized wrapper for that agent).
+    Agent(Program),
+    /// A non-shell foreground process runs whose name is not recognized
+    /// (for example a wrapper, renamed binary, or test stand-in).
+    Other,
+    /// The foreground job cannot be determined or the process has ended.
+    Unknown,
+}
+
+/// Whether a foreground process name is an interactive shell, reusing
+/// `rush_bridge::SHIM_NAMES` plus common POSIX/login shells.
+pub(crate) fn is_shell_name(name: &[u8]) -> bool {
+    let Ok(name) = std::str::from_utf8(name) else {
+        return false;
+    };
+    let name = name.strip_prefix('-').unwrap_or(name);
+    crate::rush_bridge::SHIM_NAMES.contains(&name)
+        || matches!(
+            name,
+            "fish" | "dash" | "csh" | "tcsh" | "ksh" | "nu" | "login"
+        )
+}
+
+/// Classifies the foreground process of `shell`.
+pub(crate) fn front(agents: &'static [Agent], shell: Option<u32>) -> Front {
+    let Some(shell_info) = shell.and_then(process) else {
+        return Front::Unknown;
+    };
+    let group = shell_info.e_tpgid;
+    if group == 0 {
+        return Front::Unknown;
+    }
+    let Some(leader_name) = name(group) else {
+        return Front::Unknown;
+    };
+    if is_shell_name(&leader_name) {
+        return Front::Shell;
+    }
+    if let Some(found) = agents
+        .iter()
+        .find(|agent| agent.names.contains(&leader_name.as_slice()))
+    {
+        return Front::Agent(found.program);
+    }
+    let wrapped = agents.iter().find(|agent| {
+        agent.wrappers.contains(&leader_name.as_slice())
+            && members(group)
+                .into_iter()
+                .any(|member| name(member).is_some_and(|n| agent.names.contains(&n.as_slice())))
+    });
+    if let Some(found) = wrapped {
+        return Front::Agent(found.program);
+    }
+    Front::Other
+}
+
 /// The one of `agents` that runs in front of the terminal of this shell. It
 /// tells before the first report, where a question can be on the screen.
 pub(crate) fn in_front(agents: &'static [Agent], shell: Option<u32>) -> Option<&'static Agent> {
@@ -133,10 +195,14 @@ pub(super) fn has_box(agent: &Agent, now: &Now) -> bool {
     read(agent, now).is_some()
 }
 
-/// Whether `agent` is still the foreground process of `tab`, rather than a
-/// shell that kept an earlier report and screen. When the foreground process
-/// cannot be named (`in_front` is `None`), fail closed unless a matching
-/// non-shell `status.job` proves the same job is still in front.
+/// Whether `agent` is still in front of `tab`, rather than a shell or ended
+/// process that kept an earlier report and screen:
+/// 1. Foreground is a shell -> `false`.
+/// 2. Foreground is unknown or process exited -> `false`.
+/// 3. Reported job and foreground job both exist and differ -> `false`.
+/// 4. Foreground is a recognized agent -> `true` iff it matches `agent`.
+/// 5. Foreground is a non-shell unrecognized process -> `true` (callers also
+///    require a valid agent report and readable input box before writing).
 fn same_front_agent(agent: &Agent, tab: &mut dyn Tab, now: &Now) -> bool {
     if now.exit.is_some() || !agent.reports(now) || tab.at_prompt() {
         return false;
@@ -146,9 +212,10 @@ fn same_front_agent(agent: &Agent, tab: &mut dyn Tab, now: &Now) -> bool {
     if other.is_some_and(|of| job.is_some_and(|job| job != of)) {
         return false;
     }
-    match tab.in_front() {
-        Some(front) => front.program == agent.program || tab.wrapped(),
-        None => matches!((other, job), (Some(of), Some(front)) if of == front && front != 0),
+    match tab.front() {
+        Front::Shell | Front::Unknown => false,
+        Front::Agent(program) => program == agent.program,
+        Front::Other => true,
     }
 }
 

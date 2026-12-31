@@ -766,6 +766,9 @@ impl Tab for InTurn<'_> {
     fn front_job(&mut self) -> Option<u32> {
         agent::front_job(self.course.shell)
     }
+    fn front(&mut self) -> agent::Front {
+        agent::front(self.agents(), self.course.shell)
+    }
 }
 
 #[cfg(test)]
