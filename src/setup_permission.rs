@@ -502,6 +502,31 @@ fn merge_vec_unique(dst: &mut Vec<String>, extra: &[String]) {
     }
 }
 
+fn manifest_entry_key(manifest: &Manifest, agent: Agent, path: &Path) -> String {
+    let path_str = path.to_string_lossy();
+    let prefix = format!("{}:", agent.as_str());
+    if let Some((key, _)) = manifest.entries.iter().find(|(k, e)| {
+        (k.as_str() == agent.as_str() || k.starts_with(&prefix)) && e.path == path_str
+    }) {
+        return key.clone();
+    }
+    if !manifest.entries.contains_key(agent.as_str()) {
+        agent.as_str().to_owned()
+    } else {
+        format!("{prefix}{path_str}")
+    }
+}
+
+fn manifest_keys_for_agent(manifest: &Manifest, agent: Agent) -> Vec<String> {
+    let prefix = format!("{}:", agent.as_str());
+    manifest
+        .entries
+        .keys()
+        .filter(|k| k.as_str() == agent.as_str() || k.starts_with(&prefix))
+        .cloned()
+        .collect()
+}
+
 fn merge_manifest_entry(existing: Option<&ManifestEntry>, fresh: ManifestEntry) -> ManifestEntry {
     let Some(prev) = existing else {
         return fresh;
@@ -1571,6 +1596,7 @@ enum UndoItem {
     },
     Planned {
         agent: Agent,
+        key: String,
         base_dir: PathBuf,
         path: PathBuf,
         mode: u32,
@@ -1634,11 +1660,7 @@ fn plan_json_undo(entry: &ManifestEntry, current: &[u8]) -> Result<UndoAction, S
     })
 }
 
-fn plan_codex_undo(
-    entry: &ManifestEntry,
-    current: &[u8],
-    path_env: &OsStr,
-) -> Result<UndoAction, String> {
+fn plan_codex_undo(entry: &ManifestEntry, current: &[u8]) -> Result<UndoAction, String> {
     let path = Path::new(&entry.path);
     let text = std::str::from_utf8(current)
         .map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
@@ -1667,12 +1689,8 @@ fn plan_codex_undo(
         return Ok(UndoAction::Noop);
     }
     let out: String = kept.concat();
-    let is_empty = out.trim().is_empty();
     let bytes = out.into_bytes();
     check_output_size(&bytes, path)?;
-    if !is_empty {
-        validate_codex_bytes(&bytes, path_env, "updated Codex rules")?;
-    }
     Ok(UndoAction::Rewrite {
         bytes,
         removed_count,
@@ -1996,11 +2014,10 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
             _ => None,
         };
 
-        // Write-ahead: save the manifest entry BEFORE changing the settings file,
-        // so a failure in between leaves an entry that `--undo` can clean up.
+        // Write-ahead: save the manifest entry BEFORE changing the settings file.
         let mut entry = fresh;
         entry.backup_path = backup_path;
-        let key = agent.as_str().to_owned();
+        let key = manifest_entry_key(&manifest, agent, path);
         let prev = manifest.entries.get(&key).cloned();
         manifest
             .entries
@@ -2024,6 +2041,21 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
             .and_then(|()| verify_snapshot(path, snapshot))
             .and_then(|()| write_atomic(path, new_bytes, mode).map(|_| ()))
         {
+            // Settings file was not changed; restore previous manifest entry so we
+            // do not claim rules that were never added.
+            match prev {
+                Some(old) => {
+                    manifest.entries.insert(key, old);
+                }
+                None => {
+                    manifest.entries.remove(&key);
+                }
+            }
+            if let Err(merr) =
+                save_manifest_checked(env, &manifest, &mut manifest_snap, manifest_mode)
+            {
+                let _ = writeln!(stderr, "{CLI} setup permission: {merr}");
+            }
             let _ = writeln!(stderr, "{}: {err}", agent.as_str());
             write_error = true;
         }
@@ -2107,90 +2139,98 @@ fn run_undo<R: BufRead, W: Write, E: Write>(
     let mut has_changes = false;
 
     for agent in selected_agents(options) {
-        let Some(entry) = manifest.entries.get(agent.as_str()) else {
+        let keys = manifest_keys_for_agent(&manifest, agent);
+        if keys.is_empty() {
             items.push(UndoItem::Skipped {
                 agent,
                 reason: "nothing recorded to undo",
             });
             continue;
-        };
-        let path = PathBuf::from(&entry.path);
-        let base_dir = entry
-            .base_dir
-            .as_deref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| agent.base_dir(env));
-        if let Err(error) = check_no_symlinks_under(&base_dir, &path) {
-            has_error = true;
-            items.push(UndoItem::Failed { agent, path, error });
-            continue;
         }
-        let file = if writable {
-            read_checked(&path)
-        } else {
-            read_checked_readonly(&path).map(|opt| match opt {
-                Some(bytes) => ExistingFile::Present {
-                    snapshot: FileSnapshot {
-                        existed: true,
-                        dev: 0,
-                        ino: 0,
-                        mode: 0o600,
-                        sha256: Some(sha256_hex(&bytes)),
-                    },
-                    bytes,
-                    mode: 0o600,
-                },
-                None => ExistingFile::Missing,
-            })
-        };
-        let (bytes, mode, snapshot) = match file {
-            Ok(ExistingFile::Missing) => {
-                items.push(UndoItem::Planned {
-                    agent,
-                    base_dir,
-                    path,
-                    mode: 0o600,
-                    snapshot: missing_snapshot(),
-                    backup_path: entry.backup_path.clone(),
-                    action: UndoAction::Noop,
-                });
-                continue;
-            }
-            Ok(ExistingFile::Present {
-                bytes,
-                mode,
-                snapshot,
-            }) => (bytes, mode, snapshot),
-            Err(error) => {
+        for key in keys {
+            let entry = &manifest.entries[&key];
+            let path = PathBuf::from(&entry.path);
+            let base_dir = entry
+                .base_dir
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| agent.base_dir(env));
+            if let Err(error) = check_no_symlinks_under(&base_dir, &path) {
                 has_error = true;
                 items.push(UndoItem::Failed { agent, path, error });
                 continue;
             }
-        };
-
-        let action = match agent {
-            Agent::Claude | Agent::Agy => plan_json_undo(entry, &bytes),
-            Agent::Codex => plan_codex_undo(entry, &bytes, &env.path),
-        };
-
-        match action {
-            Ok(act) => {
-                if !matches!(act, UndoAction::Noop) {
+            let file = if writable {
+                read_checked(&path)
+            } else {
+                read_checked_readonly(&path).map(|opt| match opt {
+                    Some(bytes) => ExistingFile::Present {
+                        snapshot: FileSnapshot {
+                            existed: true,
+                            dev: 0,
+                            ino: 0,
+                            mode: 0o600,
+                            sha256: Some(sha256_hex(&bytes)),
+                        },
+                        bytes,
+                        mode: 0o600,
+                    },
+                    None => ExistingFile::Missing,
+                })
+            };
+            let (bytes, mode, snapshot) = match file {
+                Ok(ExistingFile::Missing) => {
+                    // Stale manifest entry for a missing file: clear it on undo.
                     has_changes = true;
+                    items.push(UndoItem::Planned {
+                        agent,
+                        key,
+                        base_dir,
+                        path,
+                        mode: 0o600,
+                        snapshot: missing_snapshot(),
+                        backup_path: entry.backup_path.clone(),
+                        action: UndoAction::Noop,
+                    });
+                    continue;
                 }
-                items.push(UndoItem::Planned {
-                    agent,
-                    base_dir,
-                    path,
+                Ok(ExistingFile::Present {
+                    bytes,
                     mode,
                     snapshot,
-                    backup_path: entry.backup_path.clone(),
-                    action: act,
-                });
-            }
-            Err(error) => {
-                has_error = true;
-                items.push(UndoItem::Failed { agent, path, error });
+                }) => (bytes, mode, snapshot),
+                Err(error) => {
+                    has_error = true;
+                    items.push(UndoItem::Failed { agent, path, error });
+                    continue;
+                }
+            };
+
+            let action = match agent {
+                Agent::Claude | Agent::Agy => plan_json_undo(entry, &bytes),
+                Agent::Codex => plan_codex_undo(entry, &bytes),
+            };
+
+            match action {
+                Ok(act) => {
+                    // Even a Noop entry is cleared from the manifest so stale entries
+                    // do not claim rules the user adds later.
+                    has_changes = true;
+                    items.push(UndoItem::Planned {
+                        agent,
+                        key,
+                        base_dir,
+                        path,
+                        mode,
+                        snapshot,
+                        backup_path: entry.backup_path.clone(),
+                        action: act,
+                    });
+                }
+                Err(error) => {
+                    has_error = true;
+                    items.push(UndoItem::Failed { agent, path, error });
+                }
             }
         }
     }
@@ -2310,6 +2350,7 @@ fn run_undo<R: BufRead, W: Write, E: Write>(
     for item in &items {
         let UndoItem::Planned {
             agent,
+            key,
             base_dir,
             path,
             mode,
@@ -2340,7 +2381,7 @@ fn run_undo<R: BufRead, W: Write, E: Write>(
             write_error = true;
             continue;
         }
-        manifest.entries.remove(agent.as_str());
+        manifest.entries.remove(key);
         if let Err(err) = save_manifest_checked(env, &manifest, &mut manifest_snap, manifest_mode) {
             let _ = writeln!(stderr, "{CLI} setup permission --undo: {err}");
             write_error = true;

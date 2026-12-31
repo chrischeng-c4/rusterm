@@ -1540,11 +1540,21 @@ fn recheck_c_second_codex_home_keeps_first_manifest_entry() {
         .filter_map(|v| v["path"].as_str().map(str::to_owned))
         .collect();
     assert!(
-        paths.contains(&codex_a.join("rules/rusterm.rules").to_string_lossy().into_owned()),
+        paths.contains(
+            &codex_a
+                .join("rules/rusterm.rules")
+                .to_string_lossy()
+                .into_owned()
+        ),
         "manifest lost first CODEX_HOME entry: {paths:?}"
     );
     assert!(
-        paths.contains(&codex_b.join("rules/rusterm.rules").to_string_lossy().into_owned()),
+        paths.contains(
+            &codex_b
+                .join("rules/rusterm.rules")
+                .to_string_lossy()
+                .into_owned()
+        ),
         "manifest missing second CODEX_HOME entry: {paths:?}"
     );
 
@@ -1581,7 +1591,10 @@ fn recheck_c_codex_undo_works_without_codex_or_with_old_codex() {
         json: false,
     };
     let (code, out, err) = run_cmd(&undo, &env, "y\n");
-    assert_eq!(code, 0, "codex undo must not need codex binary: out={out}\nerr={err}");
+    assert_eq!(
+        code, 0,
+        "codex undo must not need codex binary: out={out}\nerr={err}"
+    );
     assert_eq!(fs::read_to_string(codex_path(&env)).unwrap(), user_rule);
 
     // 2. Old codex that fails `execpolicy check`: apply again with working stub, then undo with failing stub.
@@ -1592,11 +1605,18 @@ fn recheck_c_codex_undo_works_without_codex_or_with_old_codex() {
     let old_bin = root.join("old-bin");
     fs::create_dir_all(&old_bin).unwrap();
     let old_codex = old_bin.join("codex");
-    fs::write(&old_codex, "#!/bin/sh\necho 'unknown subcommand execpolicy' >&2\nexit 2\n").unwrap();
+    fs::write(
+        &old_codex,
+        "#!/bin/sh\necho 'unknown subcommand execpolicy' >&2\nexit 2\n",
+    )
+    .unwrap();
     fs::set_permissions(&old_codex, fs::Permissions::from_mode(0o755)).unwrap();
     env.path = OsString::from(&old_bin);
 
     let (code2, out2, err2) = run_cmd(&undo, &env, "y\n");
-    assert_eq!(code2, 0, "codex undo must not call execpolicy check: out={out2}\nerr={err2}");
+    assert_eq!(
+        code2, 0,
+        "codex undo must not call execpolicy check: out={out2}\nerr={err2}"
+    );
     assert_eq!(fs::read_to_string(codex_path(&env)).unwrap(), user_rule);
 }
