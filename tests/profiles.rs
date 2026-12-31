@@ -373,7 +373,9 @@ fn a_new_profile_shows_that_it_needs_setup() {
         assert!(said(&w, words), "{words}");
     }
     for id in ["profile-logout", "profile-key-remove"] {
-        click(&mut w, id);
+        assert!(w.runtime().dom().by_id(id).is_some(), "missing {id}");
+        let _ = w.runtime_mut().activate(id);
+        w.draw();
         let dom = w.runtime().dom();
         assert!(dom.by_id("profile-confirm").is_none(), "{id} is disabled");
     }
@@ -384,7 +386,8 @@ fn the_default_profile_does_not_claim_to_be_signed_out() {
     let mut w = open(model(1), 720.);
     click(&mut w, "profile-menu-button");
     click(&mut w, "profile-manage");
-    assert!(said(&w, "OAuth"));
+    assert!(said(&w, "Claude Code · Not known"));
+    assert!(!said(&w, "Claude Code · Not signed in"));
     assert!(!said(&w, "OAuth · Not signed in"));
 }
 

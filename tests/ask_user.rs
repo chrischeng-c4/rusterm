@@ -71,6 +71,7 @@ impl Window {
         let clipboard = Clipboard::memory();
         let held = clipboard.clone();
         let harness = Harness::open(1200., 800., move |wake| {
+            rusterm::sign_in_env_of_the_next_window(vec![], Duration::from_secs(1));
             rusterm::live_app_with_daemon_and_control(
                 move || wake.wake(),
                 || {

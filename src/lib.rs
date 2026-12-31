@@ -16,6 +16,7 @@ use crate::strip::StripController;
 extern crate self as rusterm;
 
 pub mod agent_catalog;
+pub mod agent_signin;
 mod agy_resume;
 mod agy_scan;
 mod agy_shell;
@@ -3466,6 +3467,27 @@ fn take_next_window_clock() -> Option<WindowClock> {
     NEXT_WINDOW_CLOCK.with(|slot| slot.borrow_mut().take())
 }
 
+thread_local! {
+    static NEXT_WINDOW_SIGN_IN_ENV: RefCell<Option<agent_signin::SignInEnv>> = const { RefCell::new(None) };
+}
+
+/// Installs sign-in search folders and timeout for the next window created on
+/// this thread (for tests, so real agent binaries are never started).
+#[doc(hidden)]
+pub fn sign_in_env_of_the_next_window(search_dirs: Vec<PathBuf>, timeout: std::time::Duration) {
+    NEXT_WINDOW_SIGN_IN_ENV.with(|slot| {
+        *slot.borrow_mut() = Some(agent_signin::SignInEnv {
+            search_dirs,
+            timeout,
+        });
+    });
+}
+
+#[allow(dead_code)]
+fn take_next_window_sign_in_env() -> Option<agent_signin::SignInEnv> {
+    NEXT_WINDOW_SIGN_IN_ENV.with(|slot| slot.borrow_mut().take())
+}
+
 /// [`live_app_with_daemon`] with the control socket given by the caller, so
 /// that a test can use its own socket and not the one of the user's Rusterm.
 pub fn live_app_with_daemon_and_control(
@@ -3927,6 +3949,9 @@ fn window(
             h
         };
         rusterm.panel.tx = Some(profile_tx);
+        if let Some(env) = take_next_window_sign_in_env() {
+            rusterm.panel.sign_in_env = env;
+        }
         if let Some(clock) = take_next_window_clock() {
             rusterm.clock = clock;
         }
@@ -4593,7 +4618,10 @@ fn view_of(
             let end = Instant::now() + resume_look::AT_THE_END;
             sessions.flush();
             resume_look::last_answers((state, set_state), sessions, end);
-            set_state.update(|h| h.tabs_end(true));
+            set_state.update(|h| {
+                profile_view::cancel_all_checks(h);
+                h.tabs_end(true);
+            });
             return CloseDecision::Allow;
         }
         let daemon_connected = sessions.is_daemon_connected();

@@ -1777,6 +1777,7 @@ fn background_notification(other_profile: bool) {
     let held = clipboard.clone();
     let mut harness = weave_desktop::testing::Harness::open(1000., 600., move |wake| {
         let sink = Arc::clone(&sink);
+        rusterm::sign_in_env_of_the_next_window(vec![], Duration::from_secs(1));
         rusterm::live_app_with_notifier(
             move || wake.wake(),
             move || {
@@ -1910,6 +1911,7 @@ fn hidden_tab_of_agy(
     let clipboard = surface_platform::Clipboard::memory();
     let mut harness = weave_desktop::testing::Harness::open(1000., 600., move |wake| {
         let sink = Arc::clone(&sink);
+        rusterm::sign_in_env_of_the_next_window(vec![], Duration::from_secs(1));
         rusterm::live_app_with_notifier(
             move || wake.wake(),
             move || {

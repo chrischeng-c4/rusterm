@@ -98,6 +98,10 @@ impl ControlWindow {
         let _ = fs::remove_file(&socket);
         let sock_for_app = socket.clone();
         let harness = Harness::open(1000., 600., move |wake| {
+            rusterm::sign_in_env_of_the_next_window(
+                vec![home::home().join(".local/bin")],
+                Duration::from_secs(12),
+            );
             rusterm::live_app_with_control(
                 move || wake.wake(),
                 || {
@@ -1785,6 +1789,20 @@ esac
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        let fake_agy = bin.join("agy");
+        fs::write(
+            &fake_agy,
+            "#!/bin/sh\necho 'Signed in as test@example.invalid (Google OAuth).'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o700)).unwrap();
+        let fake_codex = bin.join("codex");
+        fs::write(
+            &fake_codex,
+            "#!/bin/sh\necho 'Logged in using ChatGPT' >&2\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o700)).unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap());
         child
             .alone()
@@ -1822,7 +1840,7 @@ esac
             let dom = w.runtime().dom();
             let mut stack = vec![dom.by_id("window").expect("window node")];
             while let Some(node) = stack.pop() {
-                if dom.get(node).unwrap().name() == "Checking Claude Code…" {
+                if dom.get(node).unwrap().name().contains("Checking…") {
                     return false;
                 }
                 stack.extend(dom.children(node));
@@ -1873,10 +1891,12 @@ esac
         .unwrap();
     w.harness.draw();
     click(&mut w, "profile-confirm");
+    wait_button(&mut w, "profile-login");
     click(&mut w, "profile-login");
     wait_button(&mut w, "login-cancel");
     assert!(w.rpc("tab.list", json!({})).is_err());
     click(&mut w, "login-cancel");
+    wait_button(&mut w, "profile-login");
     click(&mut w, "profile-login");
     wait_button(&mut w, "login-cancel");
     assert!(!w.harness.runtime_mut().request_close().unwrap());
@@ -1965,6 +1985,7 @@ esac
     let tty = wait_for_tty(&mut w, &root.path().join("tty-ready"));
     click(&mut w, "profile-menu-button");
     click(&mut w, "profile-manage");
+    wait_button(&mut w, "profile-login");
     click(&mut w, "profile-login");
     wait_button(&mut w, "login-cancel");
     child.kill().unwrap();
