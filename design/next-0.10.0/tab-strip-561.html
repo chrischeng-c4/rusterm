@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>#561 分頁列不顯示前綴</title>
+<style>
+  /* Colours of the app today: src/look.rs. The app has only this dark theme. */
+  @font-face { font-family: "Roboto Flex"; font-weight: 400; src: local("Roboto Flex"), url("../../assets/fonts/RobotoFlex-Regular.ttf"); }
+  @font-face { font-family: "Roboto Flex"; font-weight: 500 700; src: local("Roboto Flex Medium"), url("../../assets/fonts/RobotoFlex-Medium.ttf"); }
+  @font-face { font-family: "JetBrains Mono"; font-weight: 400; src: local("JetBrains Mono"), url("../../assets/fonts/JetBrainsMono-Regular.ttf"); }
+  :root {
+    --stage: #070d11; --lowest: #091115; --surface: #0f1d23; --dialog: #14252c; --high: #1a2f38; --hover: #213a45;
+    --sec: #1e3a4a; --on-sec: #cde7f5; --ink: #e1e8ec; --dim: #8b9da7; --outline: #52646e; --line: #253944;
+    --primary: #38bdf8; --primary-box: #123548; --on-primary: #091115; --waiting: #ffb95f; --waiting-box: #3a2a12;
+    --done: #4ee6aa; --claude: #f0916c;
+    --ui: "Roboto Flex", -apple-system, "SF Pro Text", "PingFang TC", sans-serif; --mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 18px; background: var(--stage); color: var(--ink); font: 13px/17px var(--ui); display: flex; flex-direction: column; align-items: center; gap: 12px; }
+  button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
+  button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+  input { font: inherit; color: inherit; background: none; border: 0; outline: 0; padding: 0; min-width: 0; width: 100%; }
+  ::selection { background: #2b6a8a; }
+
+  /* Notes for the reader, not part of the product */
+  .review { width: 1180px; max-width: 100%; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 9px; }
+  .review h1 { margin: 0; font-size: 15px; font-weight: 500; }
+  .rv { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .rv-pill { font-size: 11px; padding: 2px 8px; border-radius: 99px; background: var(--waiting-box); color: var(--waiting); }
+  .rv-group { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 8px; }
+  .rv button { font-size: 12px; padding: 4px 9px; border-radius: 6px; color: var(--dim); } .rv button:hover { background: var(--high); } .rv button.on { background: var(--primary-box); color: var(--primary); }
+  .rv-note { font-size: 12.5px; line-height: 19px; padding: 7px 11px; border-left: 3px solid var(--primary); background: var(--dialog); border-radius: 8px; color: var(--dim); } .rv-note b { color: var(--ink); font-weight: 500; }
+  .is-capture { padding: 0; } .is-capture .review { display: none; }
+
+  /* The window as it is today */
+  .win { width: 1180px; height: 720px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; position: relative; display: flex; flex-direction: column; flex-shrink: 0; }
+  .win.narrow { width: 760px; }
+  .bar { height: 46px; display: flex; align-items: center; gap: 8px; padding: 0 14px; flex-shrink: 0; } .bar b { font-size: 14px; font-weight: 500; }
+  .chip { height: 30px; border-radius: 15px; background: var(--high); padding: 0 12px; display: flex; align-items: center; gap: 7px; font-size: 12px; white-space: nowrap; }
+  .narrow .chip.opt { display: none; }
+  .body { flex: 1; min-height: 0; display: flex; }
+  .side { width: 250px; padding: 4px 10px 10px 12px; display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; } .narrow .side { width: 200px; }
+  .ws { border-radius: 24px; padding: 8px 16px; display: flex; align-items: center; gap: 8px; } .ws.on { background: var(--sec); } .ws small { display: block; font-size: 11px; color: var(--dim); }
+  .main { flex: 1; min-width: 0; padding: 0 10px 10px 8px; display: flex; flex-direction: column; gap: 8px; }
+  .strip { display: flex; align-items: center; gap: 6px; height: 38px; flex-shrink: 0; position: relative; }
+  .tabs { display: flex; gap: 2px; min-width: 0; overflow: hidden; }
+  .tab { height: 36px; border-radius: 8px; display: flex; align-items: center; gap: 6px; padding: 0 9px; white-space: nowrap; position: relative; font-size: 12.5px; font-weight: 500; flex-shrink: 0; }
+  .tab.pin { gap: 5px; padding: 0 7px; } .tab.on { background: var(--high); } .tab.on::after { content: ""; position: absolute; left: 12px; right: 12px; bottom: 0; height: 3px; border-radius: 2px; background: var(--primary); }
+  .tab.hit { box-shadow: inset 0 0 0 1px var(--waiting); }
+  .x { color: var(--dim); width: 18px; text-align: center; }
+  .count { height: 32px; border-radius: 16px; background: var(--high); padding: 0 14px; display: flex; gap: 8px; align-items: center; flex-shrink: 0; }
+  .round { width: 32px; height: 32px; display: grid; place-items: center; color: var(--dim); font-size: 17px; flex-shrink: 0; }
+  .ctx { height: 28px; display: flex; align-items: center; gap: 8px; color: var(--dim); font: 12px var(--mono); padding: 0 4px; flex-shrink: 0; }
+  .pill { font: 500 11px/22px var(--ui); height: 22px; padding: 0 9px; border-radius: 8px; background: var(--high); color: var(--ink); white-space: nowrap; }
+  .term { flex: 1; min-height: 0; background: var(--lowest); border-radius: 16px; padding: 14px 16px; font: 12.5px/19px var(--mono); overflow: hidden; } .d { color: var(--dim); } .g { color: var(--done); }
+  .cursor { display: inline-block; width: 8px; height: 15px; background: var(--primary); vertical-align: -3px; }
+  svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.7; flex-shrink: 0; }
+  .run { color: var(--primary); } .wait { color: var(--waiting); } .ok { color: var(--done); } .idle { color: var(--outline); } .claude { color: var(--claude); } .codex { color: var(--ink); } .agy { color: #8fb4ff; } .shell { color: var(--dim); }
+  .row { display: flex; align-items: center; gap: 8px; min-width: 0; } .sp { flex: 1; min-width: 0; } .small { font-size: 12px; line-height: 16px; color: var(--dim); } .med { font-weight: 500; } .pre { color: var(--dim); font-weight: 400; }
+  .kick { font: 11px/15px var(--mono); color: var(--dim); }
+  .warn { color: var(--waiting); display: flex; gap: 7px; align-items: flex-start; font-size: 12px; line-height: 16px; } .warn svg { margin-top: 1px; }
+
+  /* The name field */
+  .field { height: 26px; width: 168px; border-radius: 8px; border: 2px solid var(--primary); background: var(--lowest); display: flex; align-items: center; padding: 0 7px; font-weight: 400; } .narrow .field { width: 120px; }
+  .field.bad, .big.bad { border-color: var(--waiting); }
+  .under { position: absolute; left: 0; top: 42px; z-index: 3; width: 310px; background: var(--dialog); border: 1px solid var(--waiting); border-radius: 10px; padding: 9px 11px; white-space: normal; font-weight: 400; box-shadow: 0 10px 28px rgba(0,0,0,.6); display: flex; flex-direction: column; gap: 5px; }
+  .big { height: 36px; border-radius: 12px; border: 1px solid var(--outline); background: var(--lowest); display: flex; align-items: center; padding: 0 11px; }
+
+  /* Over the window */
+  .scrim { position: absolute; inset: 0; background: rgba(0,0,0,.6); display: grid; place-items: center; z-index: 5; }
+  .dlg { background: var(--dialog); border-radius: 16px; padding: 24px; width: 460px; max-width: calc(100% - 32px); display: flex; flex-direction: column; gap: 14px; } .dlg h2 { margin: 0; font-size: 20px; line-height: 25px; font-weight: 500; }
+  .tag { font: 12px/26px var(--mono); background: var(--high); border-radius: 8px; padding: 0 10px; white-space: nowrap; }
+  .prim { height: 36px; border-radius: 18px; padding: 0 18px; background: var(--primary); color: var(--on-primary); font-weight: 500; } .ghost { height: 36px; border-radius: 18px; padding: 0 14px; color: var(--primary); font-weight: 500; }
+  .menu { position: absolute; z-index: 4; width: 340px; background: var(--dialog); border: 1px solid var(--line); border-radius: 12px; padding: 8px; box-shadow: 0 12px 34px rgba(0,0,0,.6); }
+  .mi { min-height: 40px; border-radius: 8px; padding: 4px 9px; display: flex; align-items: center; gap: 8px; width: 100%; } .mi.on { background: var(--sec); color: var(--on-sec); } .mi small { display: block; font: 10px/13px var(--mono); color: var(--dim); }
+  .go { width: 560px; padding: 14px; gap: 6px; align-self: start; margin-top: 84px; } .go .mi { min-height: 46px; } .go .mi small { font-size: 11px; line-height: 15px; } .hl { color: var(--primary); font-weight: 600; }
+  .banner { border-radius: 12px; background: var(--sec); color: var(--on-sec); padding: 8px 8px 8px 14px; display: flex; align-items: center; gap: 10px; flex-shrink: 0; } .banner .ghost { height: 30px; white-space: nowrap; }
+  .chg { display: grid; grid-template-columns: minmax(0, 1fr) 16px minmax(0, 1fr); gap: 1px 8px; padding: 7px 0; border-top: 1px solid var(--line); font: 12px/17px var(--mono); } .chg > span { overflow-wrap: anywhere; } .chg .small { grid-column: 1 / 4; font-family: var(--ui); }
+  .scroll { overflow-y: auto; scrollbar-width: none; max-height: 400px; display: flex; flex-direction: column; gap: 12px; }
+
+  /* Comparison */
+  .cmp { width: 1180px; background: var(--surface); border-radius: 14px; padding: 22px 20px; display: flex; flex-direction: column; gap: 26px; } .cmp .cap { color: var(--dim); font-size: 12.5px; margin-bottom: 8px; } .cmp .cap b { color: var(--ink); font-weight: 500; }
+</style>
+</head>
+<body>
+<div class="review" role="region" aria-label="設計稿說明">
+  <div class="rv"><h1>#561 分頁列不顯示前綴</h1><span class="rv-pill">草稿 · 待核准 · 不在 Folio</span>
+    <span class="rv-group"><button data-win="wide">一般寬度</button><button data-win="narrow">窄視窗</button></span></div>
+  <div class="rv" id="states"></div>
+  <div class="rv-note" id="note"></div>
+</div>
+<div id="stage"></div>
+<script>
+(function() {
+  const I = {
+    run: `<svg class="run" viewBox="0 0 16 16"><path d="M5 3.5v9l7-4.5z"/></svg>`, wait: `<svg class="wait" viewBox="0 0 16 16"><path d="M4 2h8M4 14h8M5 2c0 4 6 4 6 6s-6 2-6 6M11 2c0 4-6 4-6 6s6 2 6 6"/></svg>`,
+    ok: `<svg class="ok" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M5.3 8.2l2 2 3.6-4"/></svg>`, idle: `<svg class="idle" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5"/></svg>`,
+    claude: `<svg class="claude" viewBox="0 0 16 16"><path d="M8 1.8l1.9 4 4.3.5-3.2 3 .9 4.3L8 11.4l-3.9 2.2.9-4.3-3.2-3 4.3-.5z"/></svg>`, codex: `<svg class="codex" viewBox="0 0 16 16"><path d="M6 4L2.5 8 6 12M10 4l3.5 4L10 12"/></svg>`,
+    agy: `<svg class="agy" viewBox="0 0 16 16"><path d="M8 2l6 11H2z"/></svg>`, shell: `<svg class="shell" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M4.5 6.5l2 1.7-2 1.7"/></svg>`,
+    pin: `<svg class="shell" viewBox="0 0 16 16"><path d="M4.5 2h7v12L8 11l-3.5 3z"/></svg>`, warn: `<svg viewBox="0 0 16 16"><path d="M8 2.2l6.3 11.3H1.7zM8 6.5v3.4M8 11.3v.6"/></svg>`, info: `<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 7.3v3.8M8 4.9v.5"/></svg>`
+  };
+  const AGENT = { claude: "Claude Code", codex: "Codex", agy: "agy", shell: "Shell" };
+  const P = "checkout:";
+  // name: what the tab is called. Without one it shows its folder.
+  const TABS = [
+    { n: P + "console", a: "claude", s: "run", pin: 1, f: "checkout", b: "main" }, { n: P + "login", a: "claude", s: "run", f: "checkout-login", b: "login" },
+    { n: P + "worker-payment-form", a: "agy", s: "run", f: "payment-form", b: "payment-form" }, { n: P + "worker-payment-tests", a: "codex", s: "wait", f: "payment-tests", b: "payment-tests" },
+    { n: P + "reviewer", a: "codex", s: "ok", f: "checkout", b: "main" }, { n: "", a: "shell", s: "idle", f: "scripts", b: "main" }];
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const cut = (s, n) => s.length > n ? s.slice(0, n) + "…" : s;
+  const short = t => t.n ? t.n.slice(P.length) : t.f;
+  const whole = t => t.n || t.f;
+  const warn = t => `<div class="warn">${I.warn}<span>${t}</span></div>`;
+
+  const note = (kind) => kind === "taken" ? warn(`Another tab of checkout is called “reviewer”.`) : warn(`“docs” is another workspace. Leave out “docs:”.`);
+  function tab(t, i, name) {
+    const on = S.sel === i, edit = on && S.edit;
+    const label = edit ? `<span class="field ${S.bad ? "bad" : ""}"><input id="name" aria-label="Tab name" value="${esc(S.text)}"></span>` : `<span>${esc(cut(name(t), t.pin ? 14 : 22))}</span>`;
+    return `<span class="tab ${t.pin ? "pin" : ""} ${on ? "on" : ""} ${S.hit && S.hit.includes(i) ? "hit" : ""}" role="tab" aria-label="${esc(whole(t))}" data-tab="${i}">${I[t.s]}${t.pin ? I.pin : ""}${I[t.a]}${label}${on && !t.pin ? `<span class="x">✕</span>` : ""}</span>`;
+  }
+  const strip = (name, tabs = S.tabs) => `<div class="strip"><div class="tabs" role="tablist">${tabs.map((t, i) => tab(t, i, name)).join("")}</div><button class="count" data-go="list">${tabs.length} ⌄</button><span class="round">+</span>${S.edit && S.bad ? `<div class="under" role="alert">${note(S.bad)}<span class="small">Enter tries again · Esc keeps “${esc(short(tabs[S.sel]))}”</span></div>` : ""}</div>`;
+
+  function settings() {
+    const bad = S.bad;
+    return `<div class="scrim"><div class="dlg" role="dialog" aria-label="Tab settings"><h2>Tab settings</h2><div class="row"><span class="tag">checkout:login · Claude Code</span><span class="kick">~/checkout-login</span></div>
+      <span class="kick">NAME</span><div class="big ${bad ? "bad" : ""}"><span class="pre">checkout:</span><input id="name" aria-label="Tab name, after checkout:" value="${esc(S.text)}"></div>
+      ${bad ? note(bad) : `<span class="small">The tab strip shows “login”. Other tabs send messages to “checkout:login”. Empty: the folder name.</span>`}
+      <span class="kick">FEATURE FLAGS</span><div class="row"><span class="sp"><span class="med">Auto-Ask Nudge</span><br><span class="small">Inherits Workspace (Off) · Nudge Claude Code to use AskUserQuestion</span></span><span class="tag" style="font-family:var(--ui)">Inherit · On · Off</span></div>
+      <div class="row"><span class="sp"></span><button class="prim" data-go="strip">Close</button></div></div></div>`;
+  }
+  const list = () => `<div class="menu" role="menu" style="top:88px;right:${S.win === "narrow" ? 14 : 40}px"><div class="row" style="padding:2px 9px 8px"><span class="small">Sort</span><span class="sp"></span><span class="small">Manual ⌄</span></div>${S.tabs.map((t, i) => `<div class="mi ${S.sel === i ? "on" : ""}" role="menuitem" aria-label="${esc(whole(t))}">${I[t.s]}${t.pin ? I.pin : ""}${I[t.a]}<span class="sp"><span class="med">${esc(short(t))}</span>${t.n ? `<small>${t.f} · ${t.b}</small>` : ""}</span><span class="small">${AGENT[t.a]}</span></div>`).join("")}</div>`;
+  const GO = [[P, "login", "claude", "run", "~/checkout-login", "login"], ["docs:", "login", "agy", "ok", "~/docs", "login-guide"], ["admin:", "login", "codex", "idle", "~/admin", "main"], ["", "login", "shell", "idle", "~/old/login", "main", "checkout"]];
+  const go = () => `<div class="scrim" style="align-items:start"><div class="dlg go" role="dialog" aria-label="Go to tab"><div class="big"><input value="login" aria-label="Go to tab"></div>${GO.map((g, i) => `<div class="mi ${i ? "" : "on"}">${I[g[3]]}<span class="sp"><span class="row"><span><span class="pre" ${i ? "" : 'style="color:inherit"'}>${g[0]}</span><span class="hl">${g[1]}</span></span>${g[6] ? `<span class="small">${g[6]}</span>` : ""}</span><small>${g[4]} · ${g[5]}</small></span><span class="small">${AGENT[g[2]]}</span></div>`).join("")}</div></div>`;
+  const MORE = [["Workspace api (profile Work)", "api-2", "Another workspace is called “api”."], ["Workspace web:old", "web-old", "A workspace name has no colon."], ["tests", "checkout:tests-2", "Two tabs of checkout were called “tests”."], ["shop:prices", "checkout:shop:prices", "“shop” is not a workspace."]];
+  const ONLY = [["console", "checkout:console"], ["login", "checkout:login"], ["worker-payment-form", "checkout:worker-payment-form"], ["guide", "docs:guide"], ["links", "docs:links"]];
+  const chg = c => `<div class="chg"><span class="d">${esc(c[0])}</span><span class="d">→</span><span>${esc(c[1])}</span>${c[2] ? `<span class="small">${c[2]}</span>` : ""}</div>`;
+  const names = () => `<div class="scrim"><div class="dlg" role="dialog" aria-label="Changed names" style="width:580px"><h2>Changed names</h2><span class="small">Every tab name now begins with its workspace, and no two are the same. The tab strip leaves the workspace out. Use the new names in your scripts.</span>
+      <div class="scroll"><div><div class="kick" style="padding-bottom:6px">MORE THAN THE WORKSPACE WAS ADDED (4)</div>${MORE.map(chg).join("")}</div>
+      <div><button class="kick" data-fold style="padding-bottom:6px">${S.fold ? "▶" : "▼"} ONLY THE WORKSPACE WAS ADDED (5)</button>${S.fold ? "" : ONLY.map(chg).join("")}</div></div>
+      <div class="row"><span class="small sp">This list is gone after “Done”.</span><button class="ghost" data-go="notice">Later</button><button class="prim" data-go="strip">Done</button></div></div></div>`;
+  const wsdlg = () => `<div class="scrim"><div class="dlg" role="dialog" aria-label="Edit workspace" style="width:520px"><h2>Edit workspace</h2><span class="kick">FOLDER</span><div class="big"><input value="~/checkout" aria-label="Folder"></div><span class="kick">NAME</span>
+      <div class="big ${S.bad ? "bad" : ""}"><input id="name" aria-label="Workspace name" value="${esc(S.text)}"></div>${S.bad ? warn(S.bad === "colon" ? "A workspace name cannot have a colon." : "A workspace in the profile “Work” is called “docs”.") : `<span class="small">Its 5 named tabs change too, for example “checkout:login” to “shop:login”.</span>`}
+      <div class="row"><span class="sp"></span><button class="ghost" data-go="strip">Cancel</button><button class="prim" data-go="strip" ${S.bad ? 'disabled style="opacity:.4"' : ""}>Save</button></div></div></div>`;
+  const OVER = { settings, list, go, names, wsdlg };
+
+  function win() {
+    const ws = (n, c, on) => `<div class="ws ${on ? "on" : ""}"><span class="sp">${n}<small>${c}</small></span></div>`, t = S.tabs[S.sel];
+    return `<div class="win ${S.win}"><div class="bar"><b>checkout</b><span class="d">✎</span><span class="sp"></span><span class="chip">${I.wait}1 waiting</span><span class="chip">${I.run}3 running</span><span class="chip opt">${I.ok}1 done</span></div>
+      <div class="body"><div class="side">${ws("checkout", "6 sessions", 1)}${ws("docs", "3 sessions")}${ws("admin", "1 session")}</div><div class="main">${strip(short)}
+      <div class="ctx"><span>~/${t.f}</span><span class="pill">${t.b}</span></div>
+      ${S.banner ? `<div class="banner" role="status">${I.info}<span class="sp">Tab names now begin with their workspace. Rusterm changed 7 tab names and 2 workspace names.</span><button class="ghost" data-go="names">Show changes</button></div>` : ""}
+      <div class="term"><span class="d">❯</span> Refactor the login form<br><br><span class="g">●</span> I split the form into three parts.<br><span class="g">●</span> cargo test --workspace<br><span class="d">&nbsp;&nbsp;⎿ 214 passed</span><br><br><span class="d">❯</span> <i class="cursor"></i></div></div></div>${S.over ? OVER[S.over]() : ""}</div>`;
+  }
+  function compare() {
+    const cap = (a, b) => `<div class="cap"><b>${a}</b>　${b}</div>`;
+    const hit = S.hit; S.hit = [2, 3]; const a = strip(whole); S.hit = null; const b = strip(short); S.hit = hit;
+    return `<div class="cmp"><div>${cap("只加前綴", "名稱在 22 欄處截斷，黃框的兩個分頁看起來一樣，整列也變寬。")}${a}</div><div>${cap("建議：分頁列不顯示前綴", "工作區已經寫在左邊和左上角。名稱的後半段看得到。")}${b}</div></div>`;
+  }
+
+  const STATES = {
+    compare: ["為什麼", "上面是每個名稱都加前綴之後直接顯示的樣子，下面是建議的樣子。", s => { s.pair = 1; }],
+    strip: ["分頁列", "只顯示冒號後面的部分。截斷的長度不變（22 欄，釘選 14 欄）。沒有名稱的分頁（最右邊的 scripts）和現在一樣顯示資料夾，0.11.0 才處理。螢幕報讀仍唸完整名稱。", s => {}],
+    edit: ["改名", "在名稱上按兩下，和現在一樣。欄位裡只有後半段，所以刪不掉前綴。貼上「checkout:login」也可以，前綴會自動去掉。", s => { s.edit = 1; s.text = "login"; }],
+    taken: ["名稱已被使用", "按 Enter 後欄位留著，下面說明原因。Esc 或點別處就保留舊名。前綴不會重複，所以撞名的一定是同一個工作區的分頁。", s => { s.edit = 1; s.text = "reviewer"; s.bad = "taken"; }],
+    other: ["寫了別的工作區", "分頁不會因為改名而換工作區，所以拒絕並說明。", s => { s.edit = 1; s.text = "docs:login"; s.bad = "other"; }],
+    settings: ["Tab settings", "這裡有空間，所以前綴以灰字顯示在欄位前面，不能改。下面說明兩個名稱各用在哪裡。", s => { s.over = "settings"; s.text = "login"; }],
+    "settings-taken": ["Tab settings：已被使用", "和分頁列同一句話。現在的文字是「另一個分頁有這個名稱，用名稱送訊息時會問是哪一個」，之後不會再發生。", s => { s.over = "settings"; s.text = "reviewer"; s.bad = "taken"; }],
+    list: ["分頁清單", "只列這個工作區的分頁，所以也不顯示前綴。", s => { s.over = "list"; }],
+    goto: ["Go to tab（⌘P）", "會跨工作區，所以顯示完整名稱，前綴用灰字。右邊原本重複的工作區名稱拿掉，只有沒名稱的分頁保留。", s => { s.over = "go"; }],
+    workspace: ["工作區改名", "先說明分頁名稱會一起改。", s => { s.over = "wsdlg"; s.text = "shop"; }],
+    "workspace-taken": ["工作區名稱已被使用", "另一個 Profile 的工作區也算。", s => { s.over = "wsdlg"; s.text = "docs"; s.bad = "taken"; }],
+    notice: ["第一次開新版", "提示留在終端機上方，每個分頁都看得到，直到你看過清單並按「Done」。不擋住工作。", s => { s.banner = 1; }],
+    names: ["改了哪些名稱", "先列需要注意的：加了編號、去掉冒號、舊前綴。只加前綴的放在下面，可收合。「Later」保留提示。", s => { s.banner = 1; s.over = "names"; }]
+  };
+  let S = null;
+  function load(k, w) { S = { view: k, win: w || (S ? S.win : "wide"), sel: 1, tabs: TABS }; STATES[k][2](S); render(); }
+  function render() {
+    document.getElementById("stage").innerHTML = S.pair ? compare() : win();
+    document.getElementById("note").innerHTML = `<b>${STATES[S.view][0]}：</b>${STATES[S.view][1]}`;
+    document.querySelectorAll("[data-state]").forEach(b => b.classList.toggle("on", b.dataset.state === S.view));
+    document.querySelectorAll("[data-win]").forEach(b => b.classList.toggle("on", b.dataset.win === S.win));
+    const f = document.getElementById("name"); if (f) { f.focus(); f.select(); }
+    // Under its tab, and never out of the window.
+    const u = document.querySelector(".under"), at = u && document.querySelector(".tab.on").offsetLeft; if (u) u.style.left = `${Math.max(0, Math.min(at, u.parentNode.clientWidth - u.offsetWidth))}px`;
+  }
+  // In the page a name can be tried: the three answers of the product.
+  function tryName(v) {
+    let n = v.trim(); if (n.toLowerCase().startsWith(P)) n = n.slice(P.length);
+    const colon = n.indexOf(":"), before = n.slice(0, colon).toLowerCase();
+    S.text = n; S.bad = colon > 0 && ["docs", "admin"].includes(before) ? "other" : S.tabs.some((t, i) => i !== S.sel && t.n && short(t).toLowerCase() === n.toLowerCase()) ? "taken" : "";
+    if (!S.bad && n) { S.tabs = S.tabs.map((t, i) => i === S.sel ? { ...t, n: P + n } : t); S.edit = 0; }
+    render();
+  }
+  document.addEventListener("click", e => {
+    const b = e.target.closest("button, [data-tab]"); if (!b) return; const d = b.dataset;
+    if (d.state) load(d.state); else if (d.win) { S.win = d.win; render(); } else if (d.go) load(d.go); else if ("fold" in d) { S.fold = !S.fold; render(); } else if (d.tab && !S.edit && !S.over && !S.pair) { S.sel = Number(d.tab); render(); }
+  });
+  document.addEventListener("dblclick", e => { const t = e.target.closest("[data-tab]"); if (t && !S.edit && !S.pair) { S.sel = Number(t.dataset.tab); S.edit = 1; S.text = short(S.tabs[S.sel]); render(); } });
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && (S.edit || S.over)) load(S.banner ? "notice" : "strip");
+    if (e.key === "Enter" && e.target.id === "name" && S.edit) tryName(e.target.value);
+  });
+  const Q = new URLSearchParams(location.search);
+  document.getElementById("states").innerHTML = Object.keys(STATES).map(k => `<button data-state="${k}">${STATES[k][0]}</button>`).join("");
+  if (Q.get("capture") === "1") document.body.classList.add("is-capture");
+  load(STATES[Q.get("state")] ? Q.get("state") : "compare", Q.get("win") === "narrow" ? "narrow" : "wide");
+})();
+</script>
+</body>
+</html>
