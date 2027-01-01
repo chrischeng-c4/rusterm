@@ -3,7 +3,7 @@
 檔案：[tab-strip-561.html](./tab-strip-561.html)，圖片在 [pictures](./pictures/)（`561-*.png`）  
 對象：Rusterm 0.10.0  
 狀態：**草稿，待擁有者核准。** 核准前不寫測試和程式。  
-Folio：**草稿不在 Folio。** 2027-01-01 查過：這台 Mac 沒有 Folio 伺服器，也沒有 **Rusterm Design** 的資料；原本的資料在舊的 Mac，有沒有備份不明，等擁有者決定。在那之前以 Git 的檔案為準。草稿的檔案是 commit `b5e2ac3` 的 `tab-strip-561.html`，SHA-256 `b096377681e4f6bdaba9f01b51fba48cfa1fee961d4cd7ca6eec17d75ed4ede0`。
+Folio：程式庫 **Rusterm Design 2027**，asset `design-rusterm-tab-strip-561`，**v1 = 草稿，尚未核准**。2027-01-01 放入，檔案是 commit `b5e2ac3` 的 `tab-strip-561.html`，SHA-256 `b096377681e4f6bdaba9f01b51fba48cfa1fee961d4cd7ca6eec17d75ed4ede0`。這是新的程式庫，版本從 1 開始。檔案從 `../../assets/fonts` 載入三個字型，Folio 的檢視器改用系統字型顯示；準確的外觀以 `pictures/` 的圖片為準。
 
 規則已在 [#561](https://github.com/chrischeng-c4/rusterm/issues/561) 核准，這裡只決定畫面。產品畫面是英文，畫面外的說明是中文。
 

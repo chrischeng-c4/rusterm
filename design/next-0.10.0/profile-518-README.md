@@ -3,7 +3,7 @@
 檔案：[profile-518.html](./profile-518.html)  
 對象：Rusterm 0.10.0（對話框寬 `528 px`，高度 `420 / 570 / 720 px`）  
 狀態：**第 4 版，擁有者已於 2026-12-31 核准**（version 4, approved by the owner）。核准的檔案是 commit `b465b64` 的 `profile-518.html`，SHA-256 `45e87613504da83fb91f3353cdec326f2a9b34f466210d9812673d88f591b317`。  
-Folio：**第 4 版不在 Folio。** 2027-01-01 查過：這台 Mac 沒有 Folio 伺服器，也沒有 **Rusterm Design** 的資料；原本的資料在舊的 Mac，有沒有備份不明，等擁有者決定。在那之前以 Git 的檔案為準。之前放過第 1 版（`design-rusterm-profile-518`）。上面的 commit 和 SHA-256 就是要放上去的檔案。
+Folio：程式庫 **Rusterm Design 2027**，asset `design-rusterm-profile-518`，**v1 = 設計第 4 版（已核准）**。2027-01-01 放入，SHA-256 與上面核准的檔案相同。這是新的程式庫，版本從 1 開始；舊的 **Rusterm Design** 沒有還原，裡面的第 1 版不在這裡。
 
 核准後沒有再改 `profile-518.html`，所以頁面上方仍寫著「待核准」，頁面下方仍寫著高度尚未決定。以這份說明為準。
 
