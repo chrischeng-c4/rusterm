@@ -3991,3 +3991,302 @@ fn queue_560_agy_survey_dismissed_by_0_delivers_after_10s_from_retry() {
         (BoxCheck::Empty, None)
     );
 }
+
+#[test]
+fn review_564_1_queued_reasons_name_only_the_obstacle() {
+    use crate::deliver::fake_codex::FakeCodex;
+    use crate::terminal::snapshot_from_vt;
+
+    // 1. Codex with open menu: queued reason must not mention a stashed draft.
+    let menu = FakeCodex {
+        menu_stays: true,
+        ..FakeCodex::default()
+    };
+    let menu_snap = snapshot_from_vt(100, 40, menu.screen().as_bytes());
+    let now = Instant::now();
+    let (check, reason) = check_box_state(Program::Codex, &menu_snap, &LastKeys::default(), now, now);
+    assert_eq!(check, BoxCheck::HasDraft);
+    let reason = reason.expect("menu reason");
+    assert_eq!(reason, "a menu is open at the input box");
+    assert!(!reason.contains("stashed"), "{reason}");
+
+    // 2. Empty Codex box with recent `0` key: queued reason must not ask to send again.
+    let empty = FakeCodex::default();
+    let empty_snap = snapshot_from_vt(100, 40, empty.screen().as_bytes());
+    let mut keys = LastKeys::default();
+    keys.note(b"0", now);
+    let (check, reason) = check_box_state(Program::Codex, &empty_snap, &keys, now, now);
+    assert_eq!(check, BoxCheck::HasDraft);
+    let reason = reason.expect("not drawn reason");
+    assert_eq!(
+        reason,
+        "what the user typed last is not to be seen in the input box yet"
+    );
+    assert!(!reason.contains("send it again"), "{reason}");
+    assert!(!reason.contains("wait 10 s"), "{reason}");
+
+    // 3. Real queued delivery path (`spawn_queued_delivery`) replies and records
+    // the obstacle-only sentence for `NotDrawn`, while `Answer::reason()` for
+    // non-queued callers (`tab send`) keeps the original sentence.
+    let tab_send_not_drawn = deliver::Answer::Not {
+        why: deliver::Why::NotDrawn,
+        stashed: false,
+    }
+    .reason()
+    .expect("tab send reason");
+    assert!(
+        tab_send_not_drawn.contains("wait 10 s and send it again"),
+        "{tab_send_not_drawn}"
+    );
+    let tab_send_menu = deliver::Answer::Not {
+        why: deliver::Why::Menu,
+        stashed: false,
+    }
+    .reason()
+    .expect("tab send menu reason");
+    assert!(tab_send_menu.contains("stashed"), "{tab_send_menu}");
+
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-r564-1".to_owned();
+    session.live = Some(10);
+    session.program = Program::Codex;
+    session.reported = true;
+    session.status = Status::Idle;
+    let rusterm = crate::resume_guard::tests::rusterm(vec![session]);
+    let woke = Arc::new(AtomicUsize::new(0));
+    let woke_tx = Arc::clone(&woke);
+    let (mut harness, state, sessions) =
+        crate::resume_guard::tests::open_with(rusterm, None, move |cx, state| {
+            let (tx, rx) = cx.channel();
+            cx.receive(rx, move |told| {
+                if matches!(told, Told::TextsAreLate) {
+                    woke_tx.fetch_add(1, Ordering::AcqRel);
+                }
+            });
+            state.1.update(|r| r.starts.tx = Some(tx));
+        });
+    let transport = Arc::new(FakeTransport {
+        calls: AtomicUsize::new(0),
+        working: AtomicBool::new(false),
+        flip_working_after_first: false,
+        answer: deliver::Answer::Not {
+            why: deliver::Why::NotDrawn,
+            stashed: false,
+        },
+    });
+    sessions.insert_test_transport(
+        10,
+        "tab-r564-1",
+        Arc::clone(&transport) as Arc<dyn SessionTransport>,
+    );
+    let msg_id = crate::keep_message(crate::MsgRecord {
+        profile_id: "default".to_owned(),
+        id: 0,
+        from_session_id: Some(1),
+        from_label: "sender".to_owned(),
+        tab_id: "tab-r564-1".to_owned(),
+        to_session_id: Some(10),
+        workspace: "ws".to_owned(),
+        message: "hi".to_owned(),
+        status: "queued".to_owned(),
+        reason: None,
+    });
+    let (reply_tx, reply_rx) = DirectReplyHandle::channel();
+    let mut msg = sample(msg_id, "tab-r564-1", Some(1), "hi");
+    msg.expected_program = ProgramKind::Codex;
+    msg.direct_reply = Some(reply_tx);
+    let idle_codex = TabState {
+        exists: true,
+        program: Program::Codex,
+        reported: true,
+        status: Status::Idle,
+        exited: false,
+        live: Some(10),
+    };
+    state.1.update(|r| {
+        r.msg_queue.enqueue(msg.clone()).unwrap();
+        let effs = r
+            .msg_queue
+            .apply_event("tab-r564-1", StepEvent::Tick, idle_codex, now);
+        assert!(effs
+            .iter()
+            .any(|e| matches!(e, StepEffect::SaveForHandover(_))));
+        let effs = r.msg_queue.apply_event(
+            "tab-r564-1",
+            StepEvent::Saved {
+                msg_id,
+                result: Ok(()),
+            },
+            idle_codex,
+            now,
+        );
+        r.execute_queue_effects("tab-r564-1", effs, idle_codex, &sessions, now);
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while woke.load(Ordering::Acquire) < 1 && Instant::now() < deadline {
+        harness.take_wake(Duration::from_millis(20));
+    }
+    state.1.update(|r| r.move_queued_messages(&sessions));
+    let reply = reply_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let reply_reason = reply["reason"].as_str().expect("reply reason");
+    assert_eq!(reply["status"], "queued");
+    assert_eq!(
+        reply_reason,
+        "what the user typed last is not to be seen in the input box yet"
+    );
+    let hist = crate::msg_hub()
+        .lock()
+        .unwrap()
+        .history
+        .iter()
+        .find(|r| r.id == msg_id)
+        .map(|r| (r.status.clone(), r.reason.clone()))
+        .unwrap();
+    assert_eq!(
+        hist,
+        (
+            "queued".to_owned(),
+            Some("what the user typed last is not to be seen in the input box yet".to_owned())
+        )
+    );
+}
+
+#[test]
+fn review_564_2_busy_during_save_replies_busy_but_clears_history_reason() {
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-r564-2".to_owned();
+    session.live = Some(10);
+    session.program = Program::Agy;
+    session.reported = true;
+    session.status = Status::Idle;
+    let rusterm = crate::resume_guard::tests::rusterm(vec![session]);
+    let (_harness, state, sessions) = crate::resume_guard::tests::open(rusterm, None);
+
+    let msg_id = crate::keep_message(crate::MsgRecord {
+        profile_id: "default".to_owned(),
+        id: 0,
+        from_session_id: Some(1),
+        from_label: "sender".to_owned(),
+        tab_id: "tab-r564-2".to_owned(),
+        to_session_id: Some(10),
+        workspace: "ws".to_owned(),
+        message: "hello".to_owned(),
+        status: "queued".to_owned(),
+        reason: Some("the input box cannot be read".to_owned()),
+    });
+    let (reply_tx, reply_rx) = DirectReplyHandle::channel();
+    let mut msg = sample(msg_id, "tab-r564-2", Some(1), "hello");
+    msg.expected_program = ProgramKind::Agy;
+    msg.direct_reply = Some(reply_tx);
+    let now = Instant::now();
+    let idle_agy = TabState {
+        exists: true,
+        program: Program::Agy,
+        reported: true,
+        status: Status::Idle,
+        exited: false,
+        live: Some(10),
+    };
+    let busy_agy = TabState {
+        status: Status::Running,
+        ..idle_agy
+    };
+    state.1.update(|r| {
+        r.msg_queue.enqueue(msg).unwrap();
+        let _ = r
+            .msg_queue
+            .apply_event("tab-r564-2", StepEvent::Tick, idle_agy, now);
+        // Agent starts working before Save completes.
+        let effs = r.msg_queue.apply_event(
+            "tab-r564-2",
+            StepEvent::Saved {
+                msg_id,
+                result: Ok(()),
+            },
+            busy_agy,
+            now,
+        );
+        r.execute_queue_effects("tab-r564-2", effs, busy_agy, &sessions, now);
+        assert_eq!(r.msg_queue.phase_of("tab-r564-2"), Phase::Ready);
+    });
+    let reply = reply_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(reply["status"], "queued");
+    assert_eq!(reply["reason"], "the agent is working");
+    let hist = crate::msg_hub()
+        .lock()
+        .unwrap()
+        .history
+        .iter()
+        .find(|r| r.id == msg_id)
+        .map(|r| (r.status.clone(), r.reason.clone()))
+        .unwrap();
+    assert_eq!(hist, ("queued".to_owned(), None));
+}
+
+#[test]
+fn review_564_3_retry_switching_between_draft_and_scrolled_up_does_not_write_disk() {
+    let dir = temp_dir("rusterm-mq-r564-3");
+    let writes = Arc::new(AtomicUsize::new(0));
+    let writes_cb = Arc::clone(&writes);
+    let writer = QueueWriter::with_hooks(
+        Arc::new(move |_, _, _| {
+            writes_cb.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }),
+        Arc::new(|job| {
+            std::thread::Builder::new()
+                .name("mq-test-r564-3".into())
+                .spawn(job)
+                .map(|_| ())
+        }),
+    );
+
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-r564-3".to_owned();
+    session.live = Some(10);
+    session.program = Program::Agy;
+    session.reported = true;
+    session.status = Status::Idle;
+    let rusterm = crate::resume_guard::tests::rusterm(vec![session]);
+    let (_harness, state, sessions) = crate::resume_guard::tests::open(rusterm, None);
+
+    state.1.update(|r| {
+        r.msg_queue.set_writer(writer);
+        r.msg_queue.store = StoreOwner {
+            candidate_dir: Some(dir.clone()),
+            dir: Some(dir.clone()),
+            _lock: None,
+        };
+        let mut msg = sample(1, "tab-r564-3", Some(1), "wait");
+        msg.expected_program = ProgramKind::Agy;
+        r.msg_queue.enqueue(msg).unwrap();
+        r.msg_queue.tabs.get_mut("tab-r564-3").unwrap().phase = Phase::Retry {
+            at: Instant::now() + Duration::from_secs(30),
+            reason: RetryReason::Blocked,
+            delay: RETRY_DELAY,
+        };
+        for (result, reason) in [
+            (BoxCheck::ScrolledUp, "the tab is scrolled up"),
+            (BoxCheck::HasDraft, "the input box has a draft"),
+            (BoxCheck::ScrolledUp, "the tab is scrolled up"),
+        ] {
+            r.msg_queue
+                .pending_events
+                .lock()
+                .unwrap()
+                .push(PendingEvent {
+                    tab_id: "tab-r564-3".to_owned(),
+                    event: StepEvent::BoxChecked { result },
+                    reason: Some(reason.to_owned()),
+                });
+            r.move_queued_messages(&sessions);
+        }
+        let _ = r.msg_queue.flush_persist();
+    });
+    assert_eq!(
+        writes.load(Ordering::Acquire),
+        0,
+        "switching retry reason between draft and scrolled up must not write disk"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
