@@ -363,8 +363,6 @@ fn changing_all_four_roles_updates_rpc_and_preserves_unknown_fields() {
             "future_field": "keep-me"
         }
     }));
-    let initial_file = fs::read_to_string(&file).unwrap();
-
     let mut win = LiveWin::open(
         "change",
         (900., 720.),
@@ -373,6 +371,34 @@ fn changing_all_four_roles_updates_rpc_and_preserves_unknown_fields() {
         Some(file.clone()),
     );
     let tabs_before = win.rpc("tab.list", json!({}));
+
+    // The minimal fixture omits generated/default fields (`tab_id`, `features`,
+    // `compact`, `source`, `configured`, `worktree_layout`), so the window's
+    // normal startup save normalizes workspaces.json before Profile settings
+    // is ever opened. Wait for that save to settle and use it as the baseline.
+    win.wait_for(
+        "initial startup save settled",
+        Duration::from_secs(10),
+        |_| {
+            fs::read_to_string(&file)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .is_some_and(|v| {
+                    v["profile"].get("features").is_some()
+                        && v["profile"].get("compact").is_some()
+                        && v["profile"].get("source").is_some()
+                        && v["profile"].get("configured").is_some()
+                        && v["workspaces"][0].get("worktree_layout").is_some()
+                        && v["workspaces"][0]["tabs"][0].get("tab_id").is_some()
+                })
+        },
+    );
+    let settled_file = fs::read_to_string(&file).unwrap();
+    let settled_json: Value = serde_json::from_str(&settled_file).unwrap();
+    assert_eq!(
+        settled_json["profile"]["roles"]["console"]["future_field"],
+        "keep-me"
+    );
 
     click(&mut win.harness, "profile-menu-button");
     click(&mut win.harness, "profile-manage");
@@ -402,13 +428,20 @@ fn changing_all_four_roles_updates_rpc_and_preserves_unknown_fields() {
     // Codex persistent shows queue note.
     assert!(said(&win.harness, "persistent: messages wait in the queue"));
 
-    // Opening, refreshing and checking must leave workspaces.json unchanged.
-    assert_eq!(fs::read_to_string(&file).unwrap(), initial_file);
+    // Opening, refreshing and checking must leave workspaces.json byte-for-byte unchanged.
     click(&mut win.harness, "role-worker-model");
     click(&mut win.harness, "role-menu-refresh");
+    win.wait_for("catalog refresh finished", Duration::from_secs(15), |h| {
+        said(h, "Model lists updated.")
+    });
     let _ = win.harness.runtime_mut().dispatch(Event::Cancel);
     win.harness.draw();
-    assert_eq!(fs::read_to_string(&file).unwrap(), initial_file);
+    let settle_until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < settle_until {
+        win.harness.take_wake(Duration::from_millis(20));
+        win.harness.draw();
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), settled_file);
 
     // 1. Console: change model to sonnet, effort to max (keeps future_field).
     click(&mut win.harness, "role-console-model");
@@ -658,6 +691,49 @@ fn close_is_reachable_and_nothing_overflows_across_sizes() {
                 && close.y + close.height <= dlg.y + dlg.height + 0.5,
             "{label}: close={close:?} outside dlg={dlg:?}"
         );
+        if width >= 600. {
+            // Wider windows keep the exact design widths (62, 112, rest=182, 104, gap 8).
+            let a = bounds(&win.harness, "role-console-agent");
+            let m = bounds(&win.harness, "role-console-model");
+            let e = bounds(&win.harness, "role-console-effort");
+            assert!((a.width - 112.).abs() < 0.5, "{label}: agent={a:?}");
+            assert!((e.width - 104.).abs() < 0.5, "{label}: effort={e:?}");
+            assert!((m.width - 182.).abs() < 0.5, "{label}: model={m:?}");
+        } else {
+            // Narrow width (420 px): Agent and Effort shrink so Opus, low, high,
+            // and persistent remain readable; long model names end with "…".
+            let a = bounds(&win.harness, "role-console-agent");
+            let m = bounds(&win.harness, "role-console-model");
+            let e = bounds(&win.harness, "role-console-effort");
+            assert!(a.width < 112., "{label}: agent should narrow: {a:?}");
+            assert!(e.width < 104., "{label}: effort should narrow: {e:?}");
+            assert!(m.width >= 100., "{label}: model too narrow: {m:?}");
+            assert!(said(&win.harness, "Opus"), "{label}: Opus must be readable");
+            assert!(said(&win.harness, "low"), "{label}: low must be readable");
+            assert!(said(&win.harness, "high"), "{label}: high must be readable");
+            assert!(
+                said(&win.harness, "persistent"),
+                "{label}: persistent must be readable"
+            );
+            win.rpc(
+                "profile.roles",
+                json!({
+                    "action": "set",
+                    "role": "worker",
+                    "agent": "claude",
+                    "model": "claude-sonnet-4-9-very-long-custom",
+                    "effort": "high"
+                }),
+            );
+            win.harness.draw();
+            assert!(
+                all_names(&win.harness)
+                    .iter()
+                    .any(|s| s.starts_with("claude-") && s.ends_with('…')),
+                "{label}: long model name should end with ellipsis; saw {:?}",
+                all_names(&win.harness)
+            );
+        }
         // Also ensure opening a menu keeps Close reachable and within bounds.
         click(&mut win.harness, "role-console-agent");
         let close_open = bounds(&win.harness, "profile-close");

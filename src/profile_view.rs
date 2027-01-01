@@ -1704,57 +1704,79 @@ fn role_mini_button(id: &str, label: &str, press: Action) -> V {
     .on_press(press)
 }
 
+/// Column widths `(role, agent, effort, gap)` for the ROLES grid.
+/// Dialogs >= 480 px wide (including the default 528 px dialog) keep the exact
+/// approved design widths; narrower dialogs tighten Role/Agent/Effort/gap so
+/// Model can fit names like `"Opus"` alongside `"low"`, `"high"`, and
+/// `"persistent"`.
+fn role_grid_widths(dialog_width: f32) -> (f32, f32, f32, f32) {
+    if dialog_width < 480. {
+        (56., 94., 84., 4.)
+    } else {
+        (62., 112., 104., 8.)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SelectorLayout {
+    text_room: f32,
+    compact: bool,
+    is_open: bool,
+    border_tone: BorderTone,
+    enabled: bool,
+}
+
 fn role_selector_button(
     id: &str,
     aria_label: &str,
     value: &str,
-    is_open: bool,
-    border_tone: BorderTone,
-    enabled: bool,
+    layout: SelectorLayout,
     press: Action,
 ) -> V {
-    let border_color = if is_open {
+    let border_color = if layout.is_open {
         PRIMARY
     } else {
-        match border_tone {
+        match layout.border_tone {
             BorderTone::None => OUTLINE,
             BorderTone::Warn => WAITING,
             BorderTone::Error => ERROR,
         }
     };
-    let border_width = if is_open { 2. } else { 1. };
-    let ink = if enabled {
+    let border_width = if layout.is_open { 2. } else { 1. };
+    let ink = if layout.enabled {
         ON_SURFACE
     } else {
         ON_SURFACE_VARIANT
     };
+    let (pad_x, inner_gap) = if layout.compact { (3., 3.) } else { (4., 5.) };
+    let shown = fitted(value, layout.text_room, 12.);
     let mut style = Style::row()
         .height(Length::Px(28.))
         .grow(1.)
         .radius(8.)
         .align(Align::Center)
-        .gap(5.)
+        .gap(inner_gap)
         .border(border_width, border_color)
         .foreground(ink)
         .clip(true);
-    if enabled {
+    if layout.enabled {
         style = style.state_layer(ON_SURFACE);
     }
     let node = crate::look::focusable(Role::Button, aria_label, style)
         .id(id)
-        .disabled(!enabled);
+        .disabled(!layout.enabled);
     let view = View::new(node.shrink_to_fit_width()).children([
-        pad(4.),
+        pad(pad_x),
         View::new(
             Node::new(Role::Group, "")
                 .styled(Style::row().grow(1.).align(Align::Center).clip(true))
                 .shrink_to_fit_width(),
         )
-        .children([text(value, 12., ink)]),
+        .children([text(&shown, 12., ink)]),
         text("▼", 9., ON_SURFACE_VARIANT),
-        pad(4.),
+        pad(pad_x),
     ]);
-    if enabled {
+    if layout.enabled {
         view.cursor(CursorStyle::Pointer).on_press(press)
     } else {
         view
@@ -2175,6 +2197,17 @@ fn role_menu_view(
 }
 
 fn roles_section_view(h: &Rusterm, s: Shared, ui: &Ui) -> V {
+    let dialog_width = (h.window.0 - 24.).clamp(280., 528.);
+    let compact = dialog_width < 480.;
+    let (role_w, agent_w, effort_w, col_gap) = role_grid_widths(dialog_width);
+    let content_width = (dialog_width - 36. - 8.).max(0.);
+    let model_w = (content_width - 3. * col_gap - role_w - agent_w - effort_w).max(0.);
+    // Chrome inside a selector: left pad, gap, caret (~9 px), gap, right pad, 1 px borders.
+    let chrome = if compact { 20. } else { 28. };
+    let agent_room = (agent_w - chrome).max(0.);
+    let model_room = (model_w - chrome).max(0.);
+    let effort_room = (effort_w - chrome).max(0.);
+
     let catalogs = CatalogSlots {
         claude: Some(claude_builtin_catalog()),
         agy: h.panel.catalogs[0].as_ref(),
@@ -2190,16 +2223,16 @@ fn roles_section_view(h: &Rusterm, s: Shared, ui: &Ui) -> V {
     );
     let mut children: Vec<V> = vec![group(
         "",
-        Style::row().align(Align::Center).gap(8.),
+        Style::row().align(Align::Center).gap(col_gap),
         [
             group(
                 "",
-                Style::row().width(Length::Px(62.)),
+                Style::row().width(Length::Px(role_w)),
                 [mono("ROLES", 11., ON_SURFACE_VARIANT)],
             ),
             group(
                 "",
-                Style::row().width(Length::Px(112.)),
+                Style::row().width(Length::Px(agent_w)),
                 [text("Agent", 11., ON_SURFACE_VARIANT)],
             ),
             View::new(
@@ -2210,7 +2243,7 @@ fn roles_section_view(h: &Rusterm, s: Shared, ui: &Ui) -> V {
             .children([text("Model", 11., ON_SURFACE_VARIANT)]),
             group(
                 "",
-                Style::row().width(Length::Px(104.)),
+                Style::row().width(Length::Px(effort_w)),
                 [text("Effort", 11., ON_SURFACE_VARIANT)],
             ),
         ],
@@ -2286,23 +2319,27 @@ fn roles_section_view(h: &Rusterm, s: Shared, ui: &Ui) -> V {
         };
         let grid = group(
             "",
-            Style::row().align(Align::Center).gap(8.),
+            Style::row().align(Align::Center).gap(col_gap),
             [
                 group(
                     "",
-                    Style::row().width(Length::Px(62.)),
+                    Style::row().width(Length::Px(role_w)),
                     [medium(row.title, 13., ON_SURFACE)],
                 ),
                 group(
                     "",
-                    Style::row().width(Length::Px(112.)),
+                    Style::row().width(Length::Px(agent_w)),
                     [role_selector_button(
                         &selector_id(row.role, RoleField::Agent),
                         &format!("{} agent", row.title),
                         &row.agent_display,
-                        open_field == Some(RoleField::Agent),
-                        row.agent_border,
-                        row.agent_enabled,
+                        SelectorLayout {
+                            text_room: agent_room,
+                            compact,
+                            is_open: open_field == Some(RoleField::Agent),
+                            border_tone: row.agent_border,
+                            enabled: row.agent_enabled,
+                        },
                         toggle_role_menu_action(s, ui, row.role, RoleField::Agent, agent_focus),
                     )],
                 ),
@@ -2315,9 +2352,13 @@ fn roles_section_view(h: &Rusterm, s: Shared, ui: &Ui) -> V {
                     &selector_id(row.role, RoleField::Model),
                     &format!("{} model", row.title),
                     &row.model_display,
-                    open_field == Some(RoleField::Model),
-                    row.model_border,
-                    row.model_enabled,
+                    SelectorLayout {
+                        text_room: model_room,
+                        compact,
+                        is_open: open_field == Some(RoleField::Model),
+                        border_tone: row.model_border,
+                        enabled: row.model_enabled,
+                    },
                     toggle_role_menu_action(
                         s,
                         ui,
@@ -2328,14 +2369,18 @@ fn roles_section_view(h: &Rusterm, s: Shared, ui: &Ui) -> V {
                 )]),
                 group(
                     "",
-                    Style::row().width(Length::Px(104.)),
+                    Style::row().width(Length::Px(effort_w)),
                     [role_selector_button(
                         &selector_id(row.role, RoleField::Effort),
                         &format!("{} effort", row.title),
                         &row.effort_display,
-                        open_field == Some(RoleField::Effort),
-                        row.effort_border,
-                        row.effort_enabled,
+                        SelectorLayout {
+                            text_room: effort_room,
+                            compact,
+                            is_open: open_field == Some(RoleField::Effort),
+                            border_tone: row.effort_border,
+                            enabled: row.effort_enabled,
+                        },
                         toggle_role_menu_action(s, ui, row.role, RoleField::Effort, effort_focus),
                     )],
                 ),

@@ -446,8 +446,17 @@ fn profile_settings_518_in_pictures() {
     shot.act("profile-manage");
     shot.write(&folder, "profile-518-only-598");
 
-    // Narrow window (width 420)
+    // Narrow window (width 420) — top and scrolled (showing persistent + long model ellipsis)
     let mut h = custom_sample();
+    h.profile
+        .roles
+        .set(
+            AgentRole::Worker,
+            "claude",
+            Some("claude-sonnet-4-9-custom"),
+            Some("high"),
+        )
+        .unwrap();
     rusterm::seed_profile_roles_preview(
         &mut h,
         Some(CheckOutcome::SIGNED_IN),
@@ -460,6 +469,8 @@ fn profile_settings_518_in_pictures() {
     shot.act("profile-menu-button");
     shot.act("profile-manage");
     shot.write(&folder, "profile-518-narrow-420");
+    shot.scroll("profile-content", 420.);
+    shot.write(&folder, "profile-518-narrow-420-scrolled");
 
     // Dropdown open (worker model list)
     let mut h = custom_sample();
