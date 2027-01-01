@@ -3,7 +3,7 @@
 檔案：[questions-537.html](./questions-537.html)，圖片在 [pictures](./pictures/)（`537-*.png`）  
 對象：Rusterm 0.10.0，Tab Inspector 寬 `320 px`  
 狀態：**第 2 版，擁有者已於 2027-01-01 核准**（version 2, approved by the owner）。核准的檔案是 commit `c99305f` 的 `questions-537.html`，SHA-256 `8fa6587a69eabf2379c12b788d4c836664dab19fea896ad59eb4210ca1aa6a4a`。  
-Folio：**第 2 版尚未放上 Folio**，Folio 上仍是第 1 版（`design-rusterm-questions-537`）。
+Folio：**第 2 版不在 Folio。** 2027-01-01 查過：這台 Mac 沒有 Folio 伺服器，也沒有 **Rusterm Design** 的資料；原本的資料在舊的 Mac，有沒有備份不明，等擁有者決定。在那之前以 Git 的檔案為準。之前放過第 1 版（`design-rusterm-questions-537`）。上面的 commit 和 SHA-256 就是要放上去的檔案。
 
 核准後沒有再改 `questions-537.html`，所以頁面上方仍寫著「待核准」。以這份說明為準。
 
