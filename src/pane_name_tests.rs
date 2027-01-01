@@ -1060,8 +1060,9 @@ fn name_owner_table_in_window_and_old_tab_inner_claude() {
                         // Never named in Rusterm, owner is "in" (claude_name == same, OR absent && held == same).
                         (false, SeenKind::Same, _, FoundKind::Given)
                         | (false, SeenKind::Absent, true, FoundKind::Given) => Some("g"),
-                        (false, SeenKind::Same, _, _)
-                        | (false, SeenKind::Absent, true, _) => Some("curr"),
+                        (false, SeenKind::Same, _, _) | (false, SeenKind::Absent, true, _) => {
+                            Some("curr")
+                        }
                         // Never named in Rusterm, owner is NOT "in".
                         (false, _, _, FoundKind::None) => None,
                         (false, _, _, FoundKind::Derived) => Some("d"),

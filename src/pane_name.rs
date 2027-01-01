@@ -24,13 +24,41 @@ pub(crate) struct ClaudeName {
     pub(crate) source: NameSource,
 }
 
+/// Of which conversation the current name of the tab is: the one in
+/// `claude_name` when there is one, otherwise the id that the tab holds.
+pub(crate) fn name_owner<'a>(
+    seen: Option<&'a ClaudeName>,
+    held_id: Option<&'a str>,
+) -> Option<&'a str> {
+    seen.map(|seen| seen.conversation.as_str()).or(held_id)
+}
+
+/// Remembers which conversation owns an unnamed tab's existing name before an
+/// inner `claude` replaces `claude_session_id`.
+pub(crate) fn keep_owner_for_inner(
+    current: Option<&str>,
+    here: bool,
+    held_id: Option<&str>,
+    seen: Option<&ClaudeName>,
+) -> Option<ClaudeName> {
+    if here || seen.is_some() {
+        return None;
+    }
+    Some(ClaudeName {
+        conversation: held_id?.to_owned(),
+        name: Some(current?.to_owned()),
+        source: NameSource::Given,
+    })
+}
+
 /// What a pane has after the conversation `id` was seen in it with the name
 /// `found`: its name, and what was seen. `here` says that Rusterm named it,
-/// `own` that it held this conversation before.
+/// `held_id` is the conversation id the tab held before this look (used only
+/// when `seen` is `None`; see [`name_owner`]).
 pub(crate) fn follow(
     current: Option<&str>,
     here: bool,
-    own: bool,
+    held_id: Option<&str>,
     seen: Option<&ClaudeName>,
     id: &str,
     found: Option<&str>,
@@ -45,6 +73,7 @@ pub(crate) fn follow(
         name: found.clone(),
         source,
     };
+    let own = name_owner(seen, held_id) == Some(id);
     let before = seen.filter(|seen| seen.conversation == id);
     let kept_none = || ClaudeName {
         conversation: id.to_owned(),
@@ -217,22 +246,34 @@ impl Rusterm {
 /// Returns `true` when `tab` changed.
 #[cfg(test)]
 pub(crate) fn apply_saved(tab: &mut Value, claude: &ClaudeSessionInfo) -> bool {
-    let own = tab["claude_session_id"].as_str() == Some(claude.id.as_str());
-    apply_saved_for(tab, claude, own)
+    let held_id = tab["claude_session_id"].as_str().map(str::to_owned);
+    apply_saved_for(tab, claude, held_id.as_deref())
 }
 
-/// As [`apply_saved`], with `own` saying whether the tab already held
-/// `claude.id` before this look (used by `save_ids_at` after updating the id).
-pub(crate) fn apply_saved_for(tab: &mut Value, claude: &ClaudeSessionInfo, own: bool) -> bool {
-    if claude.inner {
-        return false;
-    }
+/// As [`apply_saved`], with `held_id` being the conversation id the tab held
+/// before this look (used by `save_ids_at` after updating the id).
+pub(crate) fn apply_saved_for(
+    tab: &mut Value,
+    claude: &ClaudeSessionInfo,
+    held_id: Option<&str>,
+) -> bool {
     let here = tab["named_here"] == true;
     let seen = serde_json::from_value::<ClaudeName>(tab["claude_name"].clone()).ok();
+    if claude.inner {
+        if let Some(owner) =
+            keep_owner_for_inner(tab["session_name"].as_str(), here, held_id, seen.as_ref())
+        {
+            if let Ok(owner) = serde_json::to_value(owner) {
+                tab["claude_name"] = owner;
+                return true;
+            }
+        }
+        return false;
+    }
     let (name, seen) = follow(
         tab["session_name"].as_str(),
         here,
-        own,
+        held_id,
         seen.as_ref(),
         &claude.id,
         claude.name.as_deref(),

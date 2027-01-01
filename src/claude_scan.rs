@@ -973,13 +973,13 @@ pub(crate) fn save_ids_at(
             }
             continue;
         };
-        let same = tab["claude_session_id"] == claude.id.as_str();
-        if !same {
+        let held = tab["claude_session_id"].as_str().map(str::to_owned);
+        if held.as_deref() != Some(claude.id.as_str()) {
             keep_the_replaced(tab, claude);
             tab["claude_session_id"] = claude.id.clone().into();
             changed = true;
         }
-        changed |= crate::pane_name::apply_saved_for(tab, claude, same);
+        changed |= crate::pane_name::apply_saved_for(tab, claude, held.as_deref());
     }
     name_the_doubles(&saved, &mut missing);
     if changed {
