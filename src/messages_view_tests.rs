@@ -1010,7 +1010,7 @@ fn messages_539_in_pictures() {
             .map(|i| HistoryEntryView {
                 id: 100 + i,
                 other_tab_id: None,
-                stored_other_name: ["checkout:tests", "checkout:docs", "checkout:api"]
+                stored_other_name: ["checkout:tests", "checkout:notes", "checkout:api"]
                     [i as usize % 3]
                     .to_owned(),
                 sent_at_ms: now - (i * 7 + 5) * 60_000,

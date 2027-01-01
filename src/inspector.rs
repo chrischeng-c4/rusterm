@@ -43,8 +43,12 @@ pub(crate) const CONTENT: f32 = WIDTH - 2. * 8. - 2. * 10.;
 /// The width inside the Inspector header / status line.
 const STATUS_CONTENT: f32 = WIDTH - 2. * PADDING;
 /// Minimum comfortable height for a pinned `Questions` section card when
-/// keeping the outer column non-scrolling.
-const MIN_PINNED_Q_HEIGHT: f32 = 250.;
+/// keeping all folded headers visible below it without outer scrolling
+/// (enough for header, footer, prompt, and first option at 320×640).
+const MIN_PINNED_Q_HEIGHT: f32 = 330.;
+/// Lower clamp for a pinned `Questions` card in very short windows when the
+/// outer column scrolls.
+const MIN_SCROLL_PINNED_Q_HEIGHT: f32 = 250.;
 /// Height of top bar + tab bar + bottom shortcut bar + gap.
 const WINDOW_CHROME_HEIGHT: f32 = 48. + 40. + 32. + 4.;
 /// Outer horizontal/bottom padding of the sections column (`inspector-539.html`).
@@ -1032,8 +1036,13 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
         let open = app.section_open(session, section);
         let is_pinned_q = section == process_page::InspectorSection::Questions && has_live_ask;
         let grow = is_pinned_q && pin_fixed_layout;
-        let explicit_height =
-            (is_pinned_q && !pin_fixed_layout).then(|| avail.clamp(MIN_PINNED_Q_HEIGHT, 380.));
+        let one_below = if below_count > 0 {
+            process_page::FOLDED_SLOT_HEIGHT
+        } else {
+            0.
+        };
+        let explicit_height = (is_pinned_q && !pin_fixed_layout)
+            .then(|| (avail - one_below).clamp(MIN_SCROLL_PINNED_Q_HEIGHT, 380.));
         let body = if !open {
             None
         } else {
