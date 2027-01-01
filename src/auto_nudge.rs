@@ -1430,6 +1430,105 @@ mod tests {
         daemon.shutdown();
         drop(handle);
     }
+
+    #[test]
+    fn stopped_tab_in_asking_suppresses_nudge_and_judge_until_cleared() {
+        let mut engine = AutoNudgeEngine::default();
+        engine.set_debounce(Duration::from_millis(10));
+        engine.set_enabled(true);
+        let t0 = Instant::now();
+        let turn = AssistantTurn {
+            turn_key: "turn-after-stop".into(),
+            text: "Stopped waiting. Which format should I use? Option A or Option B?".into(),
+            used_ask_user_question: false,
+        };
+
+        // Tab 7 is marked as asking (same path as after `stopped`).
+        engine.set_asking(&[7]);
+        engine.observe(7, Program::Claude, State::Working, None, 0, t0);
+        engine.observe(
+            7,
+            Program::Claude,
+            State::Done,
+            None,
+            0,
+            t0 + Duration::from_millis(5),
+        );
+        assert_eq!(engine.next_due(), None);
+        assert_eq!(
+            engine.due(
+                7,
+                t0 + Duration::from_millis(50),
+                State::Done,
+                None,
+                0,
+                Some(&turn),
+                false,
+            ),
+            Due::Nothing
+        );
+
+        // Even with judge enabled, nothing is asked while 7 stays in asking.
+        engine.set_judge(JudgeSettings {
+            judge: JudgeChoice::Haiku,
+            ..JudgeSettings::default()
+        });
+        engine.observe(
+            7,
+            Program::Claude,
+            State::Working,
+            None,
+            0,
+            t0 + Duration::from_millis(60),
+        );
+        engine.observe(
+            7,
+            Program::Claude,
+            State::Done,
+            None,
+            0,
+            t0 + Duration::from_millis(65),
+        );
+        assert_eq!(engine.next_due(), None);
+
+        // Once the window clears 7 after next user input / message, Auto-Ask resumes.
+        engine.set_asking(&[]);
+        engine.set_judge(JudgeSettings::default());
+        engine.observe(
+            7,
+            Program::Claude,
+            State::Working,
+            None,
+            1,
+            t0 + Duration::from_millis(100),
+        );
+        engine.observe(
+            7,
+            Program::Claude,
+            State::Done,
+            None,
+            1,
+            t0 + Duration::from_millis(105),
+        );
+        assert!(engine.next_due().is_some());
+        let next_turn = AssistantTurn {
+            turn_key: "turn-after-user-input".into(),
+            text: "Which format should I use? Option A or Option B?".into(),
+            used_ask_user_question: false,
+        };
+        assert!(matches!(
+            engine.due(
+                7,
+                t0 + Duration::from_millis(200),
+                State::Done,
+                None,
+                1,
+                Some(&next_turn),
+                false,
+            ),
+            Due::Send(_)
+        ));
+    }
 }
 
 #[cfg(test)]

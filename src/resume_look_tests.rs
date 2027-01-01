@@ -83,6 +83,8 @@ fn info(id: &str, resumed: Option<&str>) -> ClaudeSessionInfo {
         name: Some(format!("name-{id}")),
         resumed: resumed.map(str::to_owned),
         derived: false,
+        auto: false,
+        inner: false,
     }
 }
 
@@ -1097,5 +1099,62 @@ fn a_quit_waits_a_moment_for_the_disk() {
             // These shells end with their window.
             assert_eq!(saved, both(Some("y"), Some("x")));
         }
+    }
+}
+
+#[test]
+fn first_auto_title_and_later_given_name_while_waiting_keeps_the_rename() {
+    let home = Home::new();
+    chains(&home);
+
+    for rename_words in ["Real rename", "Auto title"] {
+        let mut shown = window_of(Some("own"), Some("x"));
+        shown.name_pane(1, "rusterm:worker").unwrap();
+        let disk = Disk::under(&mut shown);
+
+        let first_auto: ClaudeSessionInfo = serde_json::from_value(serde_json::json!({
+            "id": "new",
+            "name": "Auto title",
+            "auto": true
+        }))
+        .unwrap();
+        let later_given: ClaudeSessionInfo = serde_json::from_value(serde_json::json!({
+            "id": "new",
+            "name": rename_words
+        }))
+        .unwrap();
+
+        // Both looks arrive before the disk answers.
+        assert!(shown.is_outdated(1, None, None, Some(&first_auto)));
+        shown.session_changed(1, None, None, Some(&first_auto), false);
+        assert!(shown.is_outdated(1, None, None, Some(&later_given)));
+        shown.session_changed(1, None, None, Some(&later_given), false);
+        assert_eq!(
+            disk.questions(),
+            1,
+            "must not ask disk twice for {rename_words}"
+        );
+
+        // When the disk answers, the first look established "new" (skipping the
+        // auto title), so the second look counts as a `/rename` and wins.
+        disk.answer(0);
+        assert_eq!(shown.take_answers(), [1]);
+        assert_eq!(disk.questions(), 1, "must share chains for {rename_words}");
+        let tab = first(&shown);
+        assert_eq!(
+            tab.session_name.as_deref(),
+            Some(rename_words),
+            "{rename_words}"
+        );
+        assert_eq!(
+            tab.claude_name.as_ref().and_then(|c| c.name.as_deref()),
+            Some(rename_words),
+            "{rename_words}"
+        );
+        assert_eq!(
+            tab.claude_name.as_ref().map(|c| c.conversation.as_str()),
+            Some("new"),
+            "{rename_words}"
+        );
     }
 }

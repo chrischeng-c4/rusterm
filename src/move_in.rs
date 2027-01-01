@@ -1885,7 +1885,7 @@ impl Mover {
         };
         let asked = Arc::clone(&machine);
         let start = move |pid| i64::try_from(asked.start(pid)? / 1_000_000).ok();
-        let result = crate::claude_scan::save_ids_at(
+        let result = save_move_ids(
             status,
             target,
             &|_| places.clone(),
@@ -2885,6 +2885,27 @@ fn counts(saved: &Saved) -> (usize, usize) {
     (with.len(), without.len())
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn save_move_ids(
+    status: &DaemonStatus,
+    file: &Path,
+    at: &dyn Fn(&[&serde_json::Value]) -> HashMap<SessionId, (usize, usize, usize)>,
+    sessions_dir: &dyn Fn(&crate::profiles::Binding) -> Option<PathBuf>,
+    table: Arc<dyn Fn() -> Vec<(u32, u32)> + Send + Sync>,
+    args: &dyn Fn(u32) -> Vec<String>,
+    starts: crate::claude_session::Starts,
+) -> Result<Vec<String>, String> {
+    crate::claude_scan::save_ids_at_keeping_names(
+        status,
+        file,
+        at,
+        sessions_dir,
+        table,
+        args,
+        starts,
+    )
+}
+
 fn folder_name(folder: &Path) -> String {
     folder
         .file_name()
@@ -3772,6 +3793,75 @@ mod tests {
             merge_tab(&mut mine, &tab(theirs), newer);
             assert_eq!(id(&mine).as_deref(), Some(kept), "{ours:?} {theirs:?}");
         }
+    }
+
+    #[test]
+    fn save_move_ids_keeps_old_app_name_when_new_conversation_has_no_name() {
+        let dir = std::env::temp_dir().join(format!("rusterm-move-name-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sessions_dir = dir.join("sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        fs::write(
+            sessions_dir.join("101.json"),
+            r#"{"sessionId":"new-conv","startedAt":200}"#,
+        )
+        .unwrap();
+        let target = dir.join("workspaces.json");
+        fs::write(
+            &target,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "selected": 0,
+                "workspaces": [{
+                    "name": "ws",
+                    "tabs": [{
+                        "folder": "/p",
+                        "claude_session_id": "old-conv",
+                        "session_name": "named-old"
+                    }]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let status: DaemonStatus = serde_json::from_value(serde_json::json!({
+            "protocol_version": 1,
+            "daemon_pid": 1,
+            "uptime_secs": 1,
+            "sessions": [{
+                "id": 1,
+                "workspace": "ws",
+                "folder": "/p",
+                "branch": null,
+                "fallback": null,
+                "pid": 100,
+                "exit": null,
+                "status": null,
+                "user_input_seq": 0
+            }],
+            "layout": null
+        }))
+        .unwrap();
+        let places = HashMap::from([(1, (0, 0, 0))]);
+        let res = save_move_ids(
+            &status,
+            &target,
+            &|_| places.clone(),
+            &|_| Some(sessions_dir.clone()),
+            Arc::new(|| vec![(100, 1), (101, 100)]),
+            &|_| Vec::new(),
+            Arc::new(|_| Some(0)),
+        );
+        assert_eq!(res, Ok(Vec::new()));
+        let after: serde_json::Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        let tab = &after["workspaces"][0]["tabs"][0];
+        assert_eq!(tab["claude_session_id"], "new-conv");
+        assert_eq!(
+            tab["session_name"], "named-old",
+            "move must keep old app name when new conversation has no name"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

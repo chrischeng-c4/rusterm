@@ -36,9 +36,9 @@ Top edge aligns with the context row (`WIDTH = 320.`). The Inspector header (plu
 
 When `Questions` is pinned and unfolded, the other sections are folded, and the window is tall enough, the `Questions` card fills the space above the folded headers and contains three stacked zones:
 
-1. **Fixed header**: section header (`Questions`, `1 waits` amber pill) and question meta header separating **request queue position** (`Pending 1 / N`, source badge, next-source preview, `Close`, optional `Forward to console` on local worker; never `Re-forward` in console) from **question step** (`Q M / K` + step pills).
+1. **Fixed header**: section header (`Questions`, `1 waits` amber pill) and question meta header separating **request queue position** (`Pending 1 / N`, source badge, next-source preview, `Close` / `Tell the agent to stop`, optional `Forward to console` on local worker; never `Re-forward` in console) from **question step** (`Q M / K` + step pills).
 2. **Scrollable body** (`flex: 1`, `overflow-y: auto`): notices, wrapped prompt (up to 600 chars), hint, vertical single-column option cards (label up to 60 chars, description up to 300 chars, `overflow-wrap: anywhere`), or review summary rows. Focused option scrolls into view without moving header or footer.
-3. **Fixed footer**: custom answer field (up to 2000 chars, IME-safe), `Back`/`Cancel`, primary button (`Answer`/`Next`/`Send answers`), and adaptive shortcut line stay pinned even in short windows.
+3. **Fixed footer**: custom answer field (up to 2000 chars, IME-safe), `Back`/`Cancel`, `Ask the agent first`, primary button (`Answer`/`Next`/`Send answers`), and adaptive shortcut line stay pinned even in short windows.
 
 If another section is unfolded while `Questions` is pinned, or the window is too short to fit the pinned question alongside the folded headers, the outer column (`inspector-scroll`) scrolls so nothing is cut off and out of reach.
 

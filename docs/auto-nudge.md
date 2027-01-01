@@ -84,6 +84,7 @@ Legacy v1 workspaces migrate to Default with profile overrides set to Inherit. R
   - Never nudges the same `turn_key` (JSONL `uuid` / `message.id` or tail hash) twice.
   - At most **1 nudge between human inputs** (`nudged_since_human_input`), reset only when the user types or Claude enters `BlockKind::Question`.
   - Never nudges if `turn.used_ask_user_question == true`.
+  - Never nudges (and asks no judge) after a user confirms **Tell the agent to stop** (`stopped`, #537) on a question from that tab, until the next user input (`user_input_seq` increment) or next message delivered/taken on that tab. The window keeps stopped originating tabs in the existing `asking` list sent to `rustermd` via `SetAutoNudge`, so no new daemon message is required and older `rustermd` processes keep working.
 - **The user's draft**: types only when the input box of Claude Code is empty. With a draft in it, or when it cannot be read, this nudge is skipped ([message-and-draft.md](message-and-draft.md)).
 - **Fail-closed exclusions (checked first)**:
   - Manual terminal command checklists (`! <cmd>`, `run manually`, `手動執行`, `請在終端機執行`).

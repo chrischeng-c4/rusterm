@@ -24,6 +24,8 @@ use crate::names::{APP, CLI};
 pub(crate) const METHOD: &str = "ask.user";
 /// What the window sends to itself when the caller of a question left.
 pub(crate) const LEFT: &str = "ask.left";
+/// What the server tells the window after writing `asked_back` or `stopped` to the socket (#537).
+pub(crate) const SENT: &str = "ask.sent";
 /// The MCP tool.
 pub(crate) const TOOL: &str = "rusterm_ask_user";
 
@@ -244,8 +246,41 @@ pub(crate) fn is_refused(c: char) -> bool {
         || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// The instruction returned with `asked_back` (measured in #557, 3/3).
+pub(crate) const ASKED_BACK_NEXT: &str =
+    "The user has not decided yet. Answer this in a few sentences, then ask again with the same tool. This is no answer and no approval.";
+/// The instruction returned with `stopped` (text 2 measured in #557, 3/3).
+pub(crate) const STOPPED_NEXT: &str =
+    "The user closed the question and wants you to stop. Do not decide by yourself, do not go on with other work, do not ask the question again (not even in plain text), and do not list or offer the options again. Reply with one short sentence saying you stopped and are waiting for the next message, then end your turn.";
+
+/// Cleans free text entered by the user using the same rules and 2000-char limit as own answers.
+pub(crate) fn clean_user_text(raw: &str) -> String {
+    let text = blanks(raw);
+    text.chars().filter(|c| !is_refused(*c)).take(OWN).collect()
+}
+
 pub(crate) fn not_answered(reason: &str) -> Value {
     json!({ "result": "not_answered", "reason": reason })
+}
+
+pub(crate) fn stopped() -> Value {
+    json!({ "result": "not_answered", "reason": "stopped", "next": STOPPED_NEXT })
+}
+
+pub(crate) fn asked_back(name: Option<&str>, message: &str) -> Value {
+    match name {
+        Some(name) => json!({
+            "result": "asked_back",
+            "name": name,
+            "message": message,
+            "next": ASKED_BACK_NEXT,
+        }),
+        None => json!({
+            "result": "asked_back",
+            "message": message,
+            "next": ASKED_BACK_NEXT,
+        }),
+    }
 }
 
 /// The text of the MCP tool, and what it takes.
@@ -274,14 +309,17 @@ pub(crate) fn tool_definition() -> Value {
     json!({
         "name": TOOL,
         "description": format!(
-            "Asks the user 1 to 4 questions of choices in the {APP} window, below the terminal \
-             of this tab, and waits for the answer. The user can always write an own answer. \
-             Only for decisions that are the user's: never ask for a permission with it, and an \
-             answer is never the approval of a command or of anything a permission is needed for. \
-             The answer can take long. If this call moves to the background, go on with other \
-             work only: Do not decide the question by yourself while it waits. A result \
-             not_answered is no answer and no approval. If the tool says that it cannot tell \
-             the tab, run `{CLI} ask` in the shell with the same JSON on stdin."
+            "Asks the user 1 to 4 questions of choices in the Tab Inspector's Questions section \
+             of the {APP} window, and waits for the answer. The user can always write an own \
+             answer. Only for decisions that are the user's: never ask for a permission with it, \
+             and an answer is never the approval of a command or of anything a permission is \
+             needed for. The answer can take long. If this call moves to the background, go on \
+             with other work only: Do not decide the question by yourself while it waits. A \
+             result asked_back means the user wants an explanation first: answer in a few \
+             sentences and ask again with the same tool. A result not_answered with reason \
+             stopped means the user closed the question and wants you to end your turn and wait. \
+             Both asked_back and not_answered are no answer and no approval. If the tool says \
+             that it cannot tell the tab, run `{CLI} ask` in the shell with the same JSON on stdin."
         ),
         "inputSchema": {
             "type": "object",
@@ -394,5 +432,31 @@ mod tests {
         ok["extra"] = serde_json::json!(true);
         ok["to"] = serde_json::json!("console");
         assert!(super::parse(&ok).is_err());
+    }
+
+    #[test]
+    fn tool_definition_describes_inspector_and_both_new_results() {
+        let def = super::tool_definition();
+        let desc = def["description"].as_str().expect("description");
+        assert!(
+            !desc.contains("below the terminal"),
+            "description still says below the terminal: {desc}"
+        );
+        assert!(desc.contains("Tab Inspector"), "{desc}");
+        assert!(desc.contains("asked_back"), "{desc}");
+        assert!(desc.contains("stopped"), "{desc}");
+        assert!(desc.contains("no answer and no approval"), "{desc}");
+    }
+
+    #[test]
+    fn existing_not_answered_results_are_unchanged() {
+        assert_eq!(
+            super::not_answered("timeout"),
+            serde_json::json!({ "result": "not_answered", "reason": "timeout" })
+        );
+        assert_eq!(
+            super::not_answered("tab_closed"),
+            serde_json::json!({ "result": "not_answered", "reason": "tab_closed" })
+        );
     }
 }

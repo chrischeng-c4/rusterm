@@ -2275,6 +2275,9 @@ impl Rusterm {
                     to_session_id,
                     reply_json,
                 } => {
+                    if let Some(id) = to_session_id {
+                        crate::ask::window::clear_stopped(self, id);
+                    }
                     settle_message_status(msg.id, to_session_id, "delivered", None);
                     if let Some(reply) = msg.direct_reply {
                         reply.send_once(reply_json);
