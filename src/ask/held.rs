@@ -648,4 +648,212 @@ mod tests {
             assert_eq!(events[1].0, super::super::LEFT);
         }
     }
+
+    #[test]
+    fn held_back_while_writer_writes_always_reports_left_back_true_and_incomplete_back_stays_as_today(
+    ) {
+        // Case 1: Complete BACK sent while writer writes `stopped` (even when write succeeds):
+        // must always dispatch `ask.left` with `back: true`, never `ask.sent`.
+        {
+            let (server, mut client) = UnixStream::pair().expect("pair");
+            let mut reader = BufReader::new(server.try_clone().expect("clone"));
+            let (events_tx, events_rx) = mpsc::channel();
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let (wrote_tx, wrote_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let req = ControlRequest {
+                id: json!(14),
+                method: super::super::METHOD.into(),
+                params: json!({}),
+            };
+            let shutdown = AtomicBool::new(false);
+            let handle = std::thread::spawn(move || {
+                let dispatch = move |env: ControlEnvelope| {
+                    if env.request.method == super::super::METHOD {
+                        let _ = env.reply.try_send(ControlResponse::ok(
+                            json!(14),
+                            json!({ "state": "waiting" }),
+                        ));
+                        let _ = reply_tx.send(env.reply);
+                    }
+                    let _ = events_tx.send((env.request.method, env.request.params));
+                };
+                hold_with_hooks(
+                    &server,
+                    &mut reader,
+                    req,
+                    &dispatch,
+                    &shutdown,
+                    Duration::from_secs(2),
+                    (),
+                    HoldHooks {
+                        after_write: Some(Box::new(move || {
+                            let _ = wrote_tx.send(());
+                            let _ = release_rx.recv();
+                        })),
+                        after_left_check: None,
+                    },
+                );
+            });
+            let mut line = String::new();
+            BufReader::new(client.try_clone().expect("clone"))
+                .read_line(&mut line)
+                .expect("waiting");
+            let reply = reply_rx.recv().expect("reply");
+            let _ = reply.try_send(ControlResponse::ok(json!(14), super::super::stopped()));
+            wrote_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wrote");
+            // Hook hits its timeout, sends complete BACK, and closes write side without reading.
+            client.write_all(super::super::client::BACK).expect("back");
+            client.shutdown(Shutdown::Write).expect("shutdown write");
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = release_tx.send(());
+            handle.join().expect("hold join");
+            let events: Vec<_> = events_rx.try_iter().collect();
+            assert_eq!(events.len(), 2, "{events:?}");
+            assert_eq!(
+                events[1].0,
+                super::super::LEFT,
+                "complete BACK must override writer success and emit ask.left, got {events:?}"
+            );
+            assert_eq!(events[1].1["back"], json!(true));
+        }
+
+        // Case 2: Incomplete BACK (`b"back"` without `\n`) while writer writes `stopped`:
+        // stays as today (dispatches `ask.sent` with `written: true`).
+        {
+            let (server, mut client) = UnixStream::pair().expect("pair");
+            let mut reader = BufReader::new(server.try_clone().expect("clone"));
+            let (events_tx, events_rx) = mpsc::channel();
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let (wrote_tx, wrote_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let req = ControlRequest {
+                id: json!(15),
+                method: super::super::METHOD.into(),
+                params: json!({}),
+            };
+            let shutdown = AtomicBool::new(false);
+            let handle = std::thread::spawn(move || {
+                let dispatch = move |env: ControlEnvelope| {
+                    if env.request.method == super::super::METHOD {
+                        let _ = env.reply.try_send(ControlResponse::ok(
+                            json!(15),
+                            json!({ "state": "waiting" }),
+                        ));
+                        let _ = reply_tx.send(env.reply);
+                    }
+                    let _ = events_tx.send((env.request.method, env.request.params));
+                };
+                hold_with_hooks(
+                    &server,
+                    &mut reader,
+                    req,
+                    &dispatch,
+                    &shutdown,
+                    Duration::from_secs(2),
+                    (),
+                    HoldHooks {
+                        after_write: Some(Box::new(move || {
+                            let _ = wrote_tx.send(());
+                            let _ = release_rx.recv();
+                        })),
+                        after_left_check: None,
+                    },
+                );
+            });
+            let mut line = String::new();
+            BufReader::new(client.try_clone().expect("clone"))
+                .read_line(&mut line)
+                .expect("waiting");
+            let reply = reply_rx.recv().expect("reply");
+            let _ = reply.try_send(ControlResponse::ok(json!(15), super::super::stopped()));
+            wrote_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("wrote");
+            client
+                .write_all(&super::super::client::BACK[..super::super::client::BACK.len() - 1])
+                .expect("incomplete back");
+            client.shutdown(Shutdown::Write).expect("shutdown write");
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = release_tx.send(());
+            handle.join().expect("hold join");
+            let events: Vec<_> = events_rx.try_iter().collect();
+            assert_eq!(events.len(), 2, "{events:?}");
+            assert_eq!(
+                events[1].0,
+                super::super::SENT,
+                "incomplete BACK must stay as today and report ask.sent, got {events:?}"
+            );
+            assert_eq!(events[1].1["written"], json!(true));
+        }
+
+        // Case 3: Complete BACK arriving while writer is paused in `after_left_check`
+        // (and write fails after client closes) also reports `ask.left` with `back: true`.
+        {
+            let (server, mut client) = UnixStream::pair().expect("pair");
+            let mut reader = BufReader::new(server.try_clone().expect("clone"));
+            let (events_tx, events_rx) = mpsc::channel();
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let (checked_tx, checked_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let req = ControlRequest {
+                id: json!(16),
+                method: super::super::METHOD.into(),
+                params: json!({}),
+            };
+            let shutdown = AtomicBool::new(false);
+            let handle = std::thread::spawn(move || {
+                let dispatch = move |env: ControlEnvelope| {
+                    if env.request.method == super::super::METHOD {
+                        let _ = env.reply.try_send(ControlResponse::ok(
+                            json!(16),
+                            json!({ "state": "waiting" }),
+                        ));
+                        let _ = reply_tx.send(env.reply);
+                    }
+                    let _ = events_tx.send((env.request.method, env.request.params));
+                };
+                hold_with_hooks(
+                    &server,
+                    &mut reader,
+                    req,
+                    &dispatch,
+                    &shutdown,
+                    Duration::from_secs(2),
+                    (),
+                    HoldHooks {
+                        after_write: None,
+                        after_left_check: Some(Box::new(move || {
+                            let _ = checked_tx.send(());
+                            let _ = release_rx.recv();
+                        })),
+                    },
+                );
+            });
+            let mut line = String::new();
+            BufReader::new(client.try_clone().expect("clone"))
+                .read_line(&mut line)
+                .expect("waiting");
+            let reply = reply_rx.recv().expect("reply");
+            let _ = reply.try_send(ControlResponse::ok(json!(16), super::super::stopped()));
+            checked_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("checked");
+            client.write_all(super::super::client::BACK).expect("back");
+            drop(client);
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = release_tx.send(());
+            handle.join().expect("hold join");
+            let events: Vec<_> = events_rx.try_iter().collect();
+            assert_eq!(events.len(), 2, "{events:?}");
+            assert_eq!(
+                events[1].0,
+                super::super::LEFT,
+                "complete BACK before write must emit ask.left, got {events:?}"
+            );
+            assert_eq!(events[1].1["back"], json!(true));
+        }
+    }
 }
