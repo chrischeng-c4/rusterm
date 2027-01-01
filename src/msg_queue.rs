@@ -356,23 +356,34 @@ pub(crate) fn check_box_state(
     match program {
         Program::Claude => {
             if !screen.bracketed_paste {
-                return (BoxCheck::Unreadable, Some(deliver::Why::NoBox.text()));
+                return (
+                    BoxCheck::Unreadable,
+                    Some(deliver::Why::NoBox.queued_text()),
+                );
             }
             match input_box::read(screen) {
                 Some(found) if found.content == Content::Empty && !found.stashed && !found.menu => {
                     (BoxCheck::Empty, None)
                 }
-                Some(found) if found.content == Content::Shell => {
-                    (BoxCheck::HasDraft, Some(deliver::Why::ShellMode.text()))
+                Some(found) if found.content == Content::Shell => (
+                    BoxCheck::HasDraft,
+                    Some(deliver::Why::ShellMode.queued_text()),
+                ),
+                Some(found) if found.stashed && matches!(found.content, Content::Draft(_)) => (
+                    BoxCheck::HasDraft,
+                    Some(deliver::Why::TwoDrafts.queued_text()),
+                ),
+                Some(found) if found.menu => {
+                    (BoxCheck::HasDraft, Some(deliver::Why::Menu.queued_text()))
                 }
-                Some(found) if found.stashed && matches!(found.content, Content::Draft(_)) => {
-                    (BoxCheck::HasDraft, Some(deliver::Why::TwoDrafts.text()))
-                }
-                Some(found) if found.menu && matches!(found.content, Content::Draft(_)) => {
-                    (BoxCheck::HasDraft, Some(deliver::Why::Menu.text()))
-                }
-                Some(_) => (BoxCheck::HasDraft, Some(deliver::Why::HasDraft.text())),
-                None => (BoxCheck::Unreadable, Some(deliver::Why::NoBox.text())),
+                Some(_) => (
+                    BoxCheck::HasDraft,
+                    Some(deliver::Why::HasDraft.queued_text()),
+                ),
+                None => (
+                    BoxCheck::Unreadable,
+                    Some(deliver::Why::NoBox.queued_text()),
+                ),
             }
         }
         Program::Codex | Program::Agy => {
@@ -380,17 +391,24 @@ pub(crate) fn check_box_state(
                 .iter()
                 .find(|agent| agent.program == program)
             else {
-                return (BoxCheck::Unreadable, Some(deliver::Why::NoBox.text()));
+                return (
+                    BoxCheck::Unreadable,
+                    Some(deliver::Why::NoBox.queued_text()),
+                );
             };
             match deliver::agent::check_box(agent, screen, keys, came, now) {
                 Ok(()) => (BoxCheck::Empty, None),
-                Err(deliver::Why::NoBox) => {
-                    (BoxCheck::Unreadable, Some(deliver::Why::NoBox.text()))
-                }
-                Err(why) => (BoxCheck::HasDraft, Some(why.text())),
+                Err(deliver::Why::NoBox) => (
+                    BoxCheck::Unreadable,
+                    Some(deliver::Why::NoBox.queued_text()),
+                ),
+                Err(why) => (BoxCheck::HasDraft, Some(why.queued_text())),
             }
         }
-        Program::Shell => (BoxCheck::Unreadable, Some(deliver::Why::NoBox.text())),
+        Program::Shell => (
+            BoxCheck::Unreadable,
+            Some(deliver::Why::NoBox.queued_text()),
+        ),
     }
 }
 
@@ -883,7 +901,9 @@ enum PersistKey {
     HandingOver(u64, usize),
     AwaitStart(usize),
     Working(usize),
-    Retry(RetryReason, usize),
+    /// `Retry` is not persisted in `PersistedSnapshot`, so changing between
+    /// `Blocked`, `ScrolledUp`, and `SaveFailed` must not trigger a disk write.
+    Retry(usize),
     Hold(HoldReason, usize),
 }
 
@@ -894,7 +914,7 @@ fn phase_persist_key(phase: &Phase, len: usize) -> PersistKey {
         Phase::HandingOver(msg) => PersistKey::HandingOver(msg.id, len),
         Phase::AwaitStart { .. } => PersistKey::AwaitStart(len),
         Phase::Working => PersistKey::Working(len),
-        Phase::Retry { reason, .. } => PersistKey::Retry(*reason, len),
+        Phase::Retry { .. } => PersistKey::Retry(len),
         Phase::Hold { reason, .. } => PersistKey::Hold(*reason, len),
     }
 }
@@ -2292,7 +2312,16 @@ impl Rusterm {
                     }
                 }
                 StepEffect::ReplyQueued { msg, reason } => {
-                    settle_message_status(msg.id, state.live, "queued", Some(&reason));
+                    // When `Saving -> Ready` happened because the agent started
+                    // working, reply "busy" to a waiting sender but clear any
+                    // stale obstacle reason from `msg history`.
+                    let still_retrying = self
+                        .msg_queue
+                        .tabs
+                        .get(tab_id)
+                        .is_some_and(|q| !matches!(q.phase, Phase::Ready));
+                    let history_reason = still_retrying.then_some(reason.as_str());
+                    settle_message_status(msg.id, state.live, "queued", history_reason);
                     if let Some(ref reply) = msg.direct_reply {
                         reply.send_once(queued_reply_json(&msg, &reason));
                     }
@@ -2460,7 +2489,11 @@ impl Rusterm {
                         let delivered = matches!(answer, deliver::Answer::Sent(_));
                         let unclear = !delivered && is_unclear_delivery(answer);
                         let retryable = !delivered && !unclear && is_retryable_delivery(answer);
-                        let reason = answer.reason();
+                        let reason = if retryable {
+                            answer.queued_reason()
+                        } else {
+                            answer.reason()
+                        };
                         let reply_json = delivery_reply_json(answer, &msg_for_reply);
                         (delivered, retryable, unclear, reason, reply_json)
                     }

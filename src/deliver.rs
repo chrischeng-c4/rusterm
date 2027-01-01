@@ -393,6 +393,23 @@ impl Why {
             ),
         }
     }
+
+    /// Obstacle-only wording for a message that stays `queued` and will be
+    /// retried automatically: never asks the sender to send again and never
+    /// mentions a stashed draft for an open menu (which Codex and `agy` do not
+    /// have). Non-queued refusals (`tab send`) keep [`Self::text`].
+    pub(crate) fn queued_text(self) -> &'static str {
+        match self {
+            Self::HalfWritten => "a line may be half written in this program",
+            Self::Menu => "a menu is open at the input box",
+            Self::NotDrawn => "what the user typed last is not to be seen in the input box yet",
+            Self::HasDraft | Self::DraftThere => "the input box has a draft",
+            Self::Slow => concat!(crate::names::daemon!(), " answers too slowly"),
+            Self::QuestionFirst => "a question came up",
+            Self::OtherFirst => "something else typed into the tab",
+            other => other.text(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -427,6 +444,18 @@ impl Answer {
             }
         };
         Some(format!("{}{stashed}", why.text()))
+    }
+
+    /// Obstacle-only waiting reason for a retryable queued message.
+    pub(crate) fn queued_reason(self) -> Option<String> {
+        let Self::Not {
+            why,
+            stashed: false,
+        } = self
+        else {
+            return None;
+        };
+        Some(why.queued_text().to_owned())
     }
 
     /// The same, and whether it can have been sent all the same. Claude Code

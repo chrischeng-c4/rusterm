@@ -3577,7 +3577,11 @@ fn queue_560_read_box_state_matches_delivery_table_for_codex_and_agy() {
     ] {
         let (check, reason) = check_box_state(program, snap, &recent_key, now, now);
         assert_eq!(check, BoxCheck::HasDraft, "{program:?}");
-        assert_eq!(reason, Some(deliver::Why::NotDrawn.text()), "{program:?}");
+        assert_eq!(
+            reason,
+            Some(deliver::Why::NotDrawn.queued_text()),
+            "{program:?}"
+        );
         let (check, reason) = check_box_state(
             program,
             snap,
@@ -3622,7 +3626,7 @@ fn queue_560_msg_history_records_and_clears_queued_reason() {
         why: deliver::Why::NotDrawn,
         stashed: false,
     }
-    .reason()
+    .queued_reason()
     .unwrap();
     let tab_state = TabState {
         exists: true,
@@ -3977,7 +3981,10 @@ fn queue_560_agy_survey_dismissed_by_0_delivers_after_10s_from_retry() {
             now + Duration::from_secs(1),
             now + Duration::from_secs(1),
         ),
-        (BoxCheck::HasDraft, Some(deliver::Why::NotDrawn.text()))
+        (
+            BoxCheck::HasDraft,
+            Some(deliver::Why::NotDrawn.queued_text())
+        )
     );
     // Later retry (t = 10 s) counts from its own `came` -> Empty (gets through!).
     assert_eq!(
@@ -4004,7 +4011,8 @@ fn review_564_1_queued_reasons_name_only_the_obstacle() {
     };
     let menu_snap = snapshot_from_vt(100, 40, menu.screen().as_bytes());
     let now = Instant::now();
-    let (check, reason) = check_box_state(Program::Codex, &menu_snap, &LastKeys::default(), now, now);
+    let (check, reason) =
+        check_box_state(Program::Codex, &menu_snap, &LastKeys::default(), now, now);
     assert_eq!(check, BoxCheck::HasDraft);
     let reason = reason.expect("menu reason");
     assert_eq!(reason, "a menu is open at the input box");
@@ -4045,6 +4053,38 @@ fn review_564_1_queued_reasons_name_only_the_obstacle() {
     .reason()
     .expect("tab send menu reason");
     assert!(tab_send_menu.contains("stashed"), "{tab_send_menu}");
+
+    // Every retryable `Why` variant's queued reason names only the obstacle.
+    for why in [
+        deliver::Why::Question,
+        deliver::Why::TwoDrafts,
+        deliver::Why::ShellMode,
+        deliver::Why::NoBox,
+        deliver::Why::HalfWritten,
+        deliver::Why::Menu,
+        deliver::Why::Typing,
+        deliver::Why::NotDrawn,
+        deliver::Why::Full,
+        deliver::Why::HasDraft,
+        deliver::Why::DraftThere,
+        deliver::Why::Slow,
+        deliver::Why::QuestionFirst,
+        deliver::Why::OtherFirst,
+    ] {
+        let answer = deliver::Answer::Not {
+            why,
+            stashed: false,
+        };
+        assert!(is_retryable_delivery(answer), "{why:?}");
+        let text = answer.queued_reason().expect("queued reason");
+        assert!(!text.contains("send it again"), "{why:?}: {text}");
+        assert!(!text.contains("send again"), "{why:?}: {text}");
+        assert!(!text.contains("wait 10 s"), "{why:?}: {text}");
+        assert!(!text.contains("Ctrl+S"), "{why:?}: {text}");
+        if why != deliver::Why::TwoDrafts {
+            assert!(!text.contains("stashed"), "{why:?}: {text}");
+        }
+    }
 
     let mut session = crate::resume_guard::tests::tab(None, None);
     session.tab_id = "tab-r564-1".to_owned();
