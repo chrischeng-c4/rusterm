@@ -675,7 +675,12 @@ fn raw_prefix_bounds_control_char_flood_and_sanitizes_after() {
     assert_eq!(entry_flood.preview, "");
     assert!(entry_flood.truncated);
     assert_eq!(
-        two_lines(&entry_flood.preview, entry_flood.truncated, BODY_TEXT_WIDTH, BODY_TEXT_SIZE),
+        two_lines(
+            &entry_flood.preview,
+            entry_flood.truncated,
+            BODY_TEXT_WIDTH,
+            BODY_TEXT_SIZE
+        ),
         vec!["…".to_owned()]
     );
 
@@ -683,17 +688,23 @@ fn raw_prefix_bounds_control_char_flood_and_sanitizes_after() {
     let entry_short = snap.entries.iter().find(|e| e.id == 2).unwrap();
     assert_eq!(entry_short.preview, "");
     assert!(!entry_short.truncated);
-    assert!(
-        two_lines(&entry_short.preview, entry_short.truncated, BODY_TEXT_WIDTH, BODY_TEXT_SIZE)
-            .is_empty()
-    );
+    assert!(two_lines(
+        &entry_short.preview,
+        entry_short.truncated,
+        BODY_TEXT_WIDTH,
+        BODY_TEXT_SIZE
+    )
+    .is_empty());
 }
 
 #[test]
 fn status_lines_wrap_and_ellipsize_without_overflowing_width() {
     let medium = "Not certain: handed over before restart; result is not known";
     let lines = status_lines(medium, BODY_TEXT_WIDTH);
-    assert!(lines.len() >= 2, "expected wrapping for long reason: {lines:?}");
+    assert!(
+        lines.len() >= 2,
+        "expected wrapping for long reason: {lines:?}"
+    );
     for line in &lines {
         assert!(
             crate::inspector::width_of(line, STATUS_TEXT_SIZE) <= BODY_TEXT_WIDTH + 0.5,
@@ -704,7 +715,10 @@ fn status_lines_wrap_and_ellipsize_without_overflowing_width() {
 
     let huge = format!("Not certain: {}", "very long reason detail ".repeat(8));
     let huge_lines = status_lines(&huge, BODY_TEXT_WIDTH);
-    assert!(huge_lines.len() <= 2, "must cap status lines: {huge_lines:?}");
+    assert!(
+        huge_lines.len() <= 2,
+        "must cap status lines: {huge_lines:?}"
+    );
     assert!(
         huge_lines.last().unwrap().ends_with('…'),
         "truncated status must end with ellipsis: {huge_lines:?}"
@@ -1052,54 +1066,59 @@ fn messages_539_in_pictures() {
         capture_window_state(&out_dir, &format!("539-{prefix}-shell"), size, app);
     }
 
-    // 8. Waiting and Not certain in Sent
-    let mut app = Rusterm::new(vec![Workspace::new("checkout", vec![make_agent(false)])]);
-    app.inspector_sections
-        .set_open(InspectorSection::Overview, false);
-    app.inspector_sections
-        .set_open(InspectorSection::Messages, true);
-    sample_sent(
-        &mut app,
-        vec![
-            HistoryEntryView {
-                id: 30,
-                other_tab_id: None,
-                stored_other_name: "checkout:tests".to_owned(),
-                sent_at_ms: now - 2 * 60_000,
-                preview: "Please re-run the migration check.".to_owned(),
-                truncated: false,
-                status: "queued".to_owned(),
-                reason: Some("Agent is working.".to_owned()),
-                outcome_unknown: false,
-            },
-            HistoryEntryView {
-                id: 31,
-                other_tab_id: None,
-                stored_other_name: "checkout:api".to_owned(),
-                sent_at_ms: now - 15 * 60_000,
-                preview: "Check if the endpoint responds.".to_owned(),
-                truncated: false,
-                status: "failed".to_owned(),
-                reason: Some("handed over before restart; result is not known".to_owned()),
-                outcome_unknown: true,
-            },
-            HistoryEntryView {
-                id: 32,
-                other_tab_id: None,
-                stored_other_name: "checkout:old".to_owned(),
-                sent_at_ms: now - 3_600_000,
-                preview: "Do you still need the old API?".to_owned(),
-                truncated: false,
-                status: "failed".to_owned(),
-                reason: Some("the tab was closed".to_owned()),
-                outcome_unknown: false,
-            },
-        ],
-    );
-    capture_window_state(
-        &out_dir,
-        "539-wide-sent-waiting-uncertain",
-        (1280., 800.),
-        app,
-    );
+    // 8. Waiting and long Not certain reasons in Sent (wide and narrow)
+    for (prefix, size) in [("wide", (1280., 800.)), ("narrow", (760., 720.))] {
+        let mut app = Rusterm::new(vec![Workspace::new("checkout", vec![make_agent(false)])]);
+        app.inspector_sections
+            .set_open(InspectorSection::Overview, false);
+        app.inspector_sections
+            .set_open(InspectorSection::Messages, true);
+        sample_sent(
+            &mut app,
+            vec![
+                HistoryEntryView {
+                    id: 30,
+                    other_tab_id: None,
+                    stored_other_name: "checkout:tests".to_owned(),
+                    sent_at_ms: now - 2 * 60_000,
+                    preview: "Please re-run the migration check.".to_owned(),
+                    truncated: false,
+                    status: "queued".to_owned(),
+                    reason: Some("Agent is working.".to_owned()),
+                    outcome_unknown: false,
+                },
+                HistoryEntryView {
+                    id: 31,
+                    other_tab_id: None,
+                    stored_other_name: "checkout:api".to_owned(),
+                    sent_at_ms: now - 15 * 60_000,
+                    preview: "Check if the endpoint responds.".to_owned(),
+                    truncated: false,
+                    status: "failed".to_owned(),
+                    reason: Some(
+                        "handed over before restart; result is not known after the tab closed during handover"
+                            .to_owned(),
+                    ),
+                    outcome_unknown: true,
+                },
+                HistoryEntryView {
+                    id: 32,
+                    other_tab_id: None,
+                    stored_other_name: "checkout:old".to_owned(),
+                    sent_at_ms: now - 3_600_000,
+                    preview: "Do you still need the old API?".to_owned(),
+                    truncated: false,
+                    status: "failed".to_owned(),
+                    reason: Some("the tab was closed while the draft check waited".to_owned()),
+                    outcome_unknown: false,
+                },
+            ],
+        );
+        capture_window_state(
+            &out_dir,
+            &format!("539-{prefix}-sent-waiting-uncertain"),
+            size,
+            app,
+        );
+    }
 }

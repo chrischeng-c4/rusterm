@@ -39,6 +39,7 @@ const META_COPY_CHARS: usize = 160;
 /// `320 - 2 * 8 (outer pad) - 2 * 10 (section body pad) = 284`.
 const BODY_TEXT_WIDTH: f32 = 284.;
 const BODY_TEXT_SIZE: f32 = 12.5;
+const STATUS_TEXT_SIZE: f32 = 11.;
 const EMPTY_ALL_TEXT: &str = "No messages. What other tabs send to this tab appears here.";
 const EMPTY_WAITING_TEXT: &str = "No message waits.";
 const RESTART_NOTE: &str = concat!(
@@ -104,6 +105,9 @@ pub(crate) struct MessagesPanelState {
     /// Set to `(tab_id, direction)` while `Show all` is active; cleared when
     /// the user switches tab or direction, or on restart.
     pub(crate) show_all_for: Option<(String, MessageDirection)>,
+    /// Last tab whose `Messages` section was actually shown, so a tab change
+    /// that happens while the section is folded/closed still clears `Show all`.
+    pub(crate) last_shown_tab_id: Option<String>,
     pub(crate) snapshot: Option<HistorySnapshot>,
     /// Tracks how many times `MessageHub` was actually read (for tests).
     #[cfg(test)]
@@ -154,6 +158,22 @@ fn is_forbidden_bidi(c: char) -> bool {
         c,
         '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
     )
+}
+
+/// Slices at most `max_chars` raw Unicode scalar values from `raw` so holding
+/// the history lock is always O(max_chars), even for 64 KiB of control chars.
+fn raw_prefix(raw: &str, max_chars: usize) -> (&str, bool) {
+    match raw.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => (&raw[..byte_idx], true),
+        None => (raw, false),
+    }
+}
+
+/// Wraps and clamps status text (including long `Not certain: ...` reasons) to
+/// at most 2 visual lines fitting `width` at `STATUS_TEXT_SIZE`, ending with
+/// `…` if truncated so nothing is ever cut without a sign.
+pub(crate) fn status_lines(raw: &str, width: f32) -> Vec<String> {
+    two_lines(raw, false, width, STATUS_TEXT_SIZE)
 }
 
 /// Sanitizes at most `max_chars` characters from `raw`, stopping early so a
@@ -234,6 +254,13 @@ pub(crate) fn sanitize_prefix(raw: &str, max_chars: usize, single_line: bool) ->
 /// at `size` px, appending `…` when truncated. Character-safe for UTF-8, CJK,
 /// and emoji.
 pub(crate) fn two_lines(clean: &str, truncated: bool, width: f32, size: f32) -> Vec<String> {
+    if clean.is_empty() {
+        return if truncated {
+            vec!["…".to_owned()]
+        } else {
+            Vec::new()
+        };
+    }
     let mut lines: Vec<String> = Vec::with_capacity(2);
     let mut was_cut = truncated;
     let ellipsis_w = crate::inspector::width_of("…", size);
@@ -401,31 +428,39 @@ pub(crate) fn other_tab_label(
     }
 }
 
-/// Reads the minimal snapshot needed for `key` while holding the `MSG_HUB` lock
-/// only long enough to scan and copy bounded sanitized prefixes (Rule 14).
-pub(crate) fn read_history_snapshot(key: WatchKey) -> HistorySnapshot {
-    match crate::msg_hub().lock() {
-        Ok(hub) => read_history_snapshot_from(&hub, key),
-        Err(_) => HistorySnapshot {
-            key,
-            entries: Vec::new(),
-            total_count: 0,
-            has_any_in_other_direction: false,
-        },
-    }
+struct RawHistoryEntry {
+    id: u64,
+    other_tab_id: Option<String>,
+    raw_other_name: String,
+    other_name_cut: bool,
+    sent_at_ms: u64,
+    raw_message: String,
+    message_cut: bool,
+    status: String,
+    raw_reason: Option<(String, bool)>,
+    outcome_unknown: bool,
 }
 
-fn read_history_snapshot_from(hub: &crate::MessageHub, key: WatchKey) -> HistorySnapshot {
+struct RawHistoryBatch {
+    key: WatchKey,
+    entries: Vec<RawHistoryEntry>,
+    total_count: usize,
+    has_any_in_other_direction: bool,
+}
+
+/// Copies only the top `cap` bounded raw prefixes while holding the `MSG_HUB`
+/// lock, ordered by `(sent_at_ms desc, id desc)` (so a slow earlier message
+/// recorded after newer ones never pushes a newer entry out).
+fn copy_raw_history_from(hub: &crate::MessageHub, key: WatchKey) -> RawHistoryBatch {
     let cap = if key.show_all {
         MAX_HISTORY_CAP
     } else {
         PREVIEW_LIMIT
     };
-    let mut entries = Vec::with_capacity(cap.min(16));
-    let mut total_count = 0usize;
+    let mut matches = Vec::new();
     let mut has_any_in_other_direction = false;
 
-    for r in hub.history.iter().rev() {
+    for r in hub.history.iter() {
         if r.profile_id != key.profile_id {
             continue;
         }
@@ -445,19 +480,22 @@ fn read_history_snapshot_from(hub: &crate::MessageHub, key: WatchKey) -> History
         if matches_other {
             has_any_in_other_direction = true;
         }
-        if !matches_dir {
-            continue;
+        if matches_dir {
+            matches.push((r.sent_at_ms, r.id, r));
         }
-        total_count += 1;
-        if entries.len() < cap {
-            let (preview, truncated) = sanitize_prefix(&r.message, HISTORY_COPY_CHARS, false);
-            let reason = r.reason.as_deref().map(|why| {
-                let (clean, cut) = sanitize_prefix(why, META_COPY_CHARS, true);
-                if cut {
-                    format!("{clean}…")
-                } else {
-                    clean
-                }
+    }
+
+    let total_count = matches.len();
+    matches.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let entries = matches
+        .into_iter()
+        .take(cap)
+        .map(|(_, _, r)| {
+            let (raw_msg, message_cut) = raw_prefix(&r.message, HISTORY_COPY_CHARS);
+            let raw_reason = r.reason.as_deref().map(|why| {
+                let (s, cut) = raw_prefix(why, META_COPY_CHARS);
+                (s.to_owned(), cut)
             });
             let (other_tab_id, raw_other) = match key.direction {
                 MessageDirection::Received => (r.from_tab_id.clone(), r.from_label.as_str()),
@@ -466,32 +504,95 @@ fn read_history_snapshot_from(hub: &crate::MessageHub, key: WatchKey) -> History
                     r.to_name.as_deref().unwrap_or(r.tab_id.as_str()),
                 ),
             };
-            let (stored_other_name, name_cut) = sanitize_prefix(raw_other, META_COPY_CHARS, true);
-            let stored_other_name = if name_cut {
-                format!("{stored_other_name}…")
-            } else {
-                stored_other_name
-            };
-            entries.push(HistoryEntryView {
+            let (raw_name, other_name_cut) = raw_prefix(raw_other, META_COPY_CHARS);
+            RawHistoryEntry {
                 id: r.id,
                 other_tab_id,
-                stored_other_name,
+                raw_other_name: raw_name.to_owned(),
+                other_name_cut,
                 sent_at_ms: r.sent_at_ms,
-                preview,
-                truncated,
+                raw_message: raw_msg.to_owned(),
+                message_cut,
                 status: r.status.clone(),
-                reason,
+                raw_reason,
                 outcome_unknown: r.outcome_unknown,
-            });
-        }
-    }
+            }
+        })
+        .collect();
 
-    HistorySnapshot {
+    RawHistoryBatch {
         key,
         entries,
         total_count,
         has_any_in_other_direction,
     }
+}
+
+/// Sanitizes the copied raw prefixes *after* the `MSG_HUB` lock is released.
+fn finish_history_snapshot(batch: RawHistoryBatch) -> HistorySnapshot {
+    let entries = batch
+        .entries
+        .into_iter()
+        .map(|raw| {
+            let (preview, clean_cut) = sanitize_prefix(&raw.raw_message, HISTORY_COPY_CHARS, false);
+            let reason = raw.raw_reason.map(|(why, raw_cut)| {
+                let (clean, clean_cut) = sanitize_prefix(&why, META_COPY_CHARS, true);
+                if raw_cut || clean_cut {
+                    format!("{clean}…")
+                } else {
+                    clean
+                }
+            });
+            let (name, name_clean_cut) =
+                sanitize_prefix(&raw.raw_other_name, META_COPY_CHARS, true);
+            let stored_other_name = if raw.other_name_cut || name_clean_cut {
+                format!("{name}…")
+            } else {
+                name
+            };
+            HistoryEntryView {
+                id: raw.id,
+                other_tab_id: raw.other_tab_id,
+                stored_other_name,
+                sent_at_ms: raw.sent_at_ms,
+                preview,
+                truncated: raw.message_cut || clean_cut,
+                status: raw.status,
+                reason,
+                outcome_unknown: raw.outcome_unknown,
+            }
+        })
+        .collect();
+
+    HistorySnapshot {
+        key: batch.key,
+        entries,
+        total_count: batch.total_count,
+        has_any_in_other_direction: batch.has_any_in_other_direction,
+    }
+}
+
+/// Reads the minimal snapshot needed for `key`. Holds the `MSG_HUB` lock only
+/// to select the top entries by `(sent_at_ms desc, id desc)` and copy bounded
+/// raw prefixes; sanitization runs after the lock is dropped.
+pub(crate) fn read_history_snapshot(key: WatchKey) -> HistorySnapshot {
+    let batch = match crate::msg_hub().lock() {
+        Ok(hub) => copy_raw_history_from(&hub, key),
+        Err(_) => {
+            return HistorySnapshot {
+                key,
+                entries: Vec::new(),
+                total_count: 0,
+                has_any_in_other_direction: false,
+            };
+        }
+    };
+    finish_history_snapshot(batch)
+}
+
+#[cfg(test)]
+fn read_history_snapshot_from(hub: &crate::MessageHub, key: WatchKey) -> HistorySnapshot {
+    finish_history_snapshot(copy_raw_history_from(hub, key))
 }
 
 impl Rusterm {
@@ -513,9 +614,22 @@ impl Rusterm {
 
     /// Refreshes the cached history snapshot if `Messages` is open and either
     /// `force` is set (background hub change) or the key changed.
-    /// Does nothing and never locks `MSG_HUB` while folded or closed.
+    /// When hidden/folded, clears the cached snapshot without locking `MSG_HUB`
+    /// so reopening always reads fresh once.
     pub(crate) fn sync_messages_history(&mut self, force: bool) {
+        if let Some(active_tab_id) = self
+            .current()
+            .and_then(crate::Workspace::current)
+            .map(|s| s.tab_id.clone())
+        {
+            if self.messages_panel.last_shown_tab_id.as_deref() != Some(active_tab_id.as_str()) {
+                self.messages_panel
+                    .clear_show_all_if_other_tab(&active_tab_id);
+                self.messages_panel.last_shown_tab_id = Some(active_tab_id);
+            }
+        }
         let Some(key) = self.messages_watch_key() else {
+            self.messages_panel.snapshot = None;
             return;
         };
         let needs_read = force
@@ -585,24 +699,42 @@ pub(crate) fn watch(cx: &mut Setup, state: ReadSignal<Rusterm>, set_state: Write
     }));
 
     let last_key = RefCell::new(None::<WatchKey>);
+    let last_active_tab_id = RefCell::new(None::<String>);
     effect(move || {
-        let key = state.with(Rusterm::messages_watch_key);
+        let (active_tab_id, key) = state.with(|app| {
+            let active = app
+                .current()
+                .and_then(crate::Workspace::current)
+                .map(|s| s.tab_id.clone());
+            (active, app.messages_watch_key())
+        });
+        let tab_changed = match (
+            last_active_tab_id.borrow().as_deref(),
+            active_tab_id.as_deref(),
+        ) {
+            (Some(prev), Some(next)) => prev != next,
+            _ => false,
+        };
+        if last_active_tab_id.borrow().as_deref() != active_tab_id.as_deref() {
+            last_active_tab_id.replace(active_tab_id.clone());
+        }
         let is_open = key.is_some();
         visible.store(is_open, Ordering::Release);
-        if *last_key.borrow() != key {
-            let tab_changed = match (last_key.borrow().as_ref(), key.as_ref()) {
-                (Some(prev), Some(next)) => prev.tab_id != next.tab_id,
-                _ => false,
-            };
+        let key_changed = *last_key.borrow() != key;
+        if tab_changed || key_changed {
+            let was_open = last_key.borrow().is_some();
             last_key.replace(key);
             if is_open {
                 set_state.update(move |app| {
-                    if tab_changed {
-                        if let Some(tab_id) = app.inspected().map(|s| s.tab_id.clone()) {
-                            app.messages_panel.clear_show_all_if_other_tab(&tab_id);
-                        }
-                    }
                     app.sync_messages_history(false);
+                });
+            } else if was_open || tab_changed {
+                set_state.update(move |app| {
+                    app.messages_panel.snapshot = None;
+                    if let Some(tid) = active_tab_id.as_deref() {
+                        app.messages_panel.clear_show_all_if_other_tab(tid);
+                        app.messages_panel.last_shown_tab_id = Some(tid.to_owned());
+                    }
                 });
             }
         }
@@ -775,23 +907,43 @@ fn history_row(
         entry.outcome_unknown,
     );
     let status_color = if is_error { ERROR } else { ON_SURFACE_VARIANT };
+    let status_width = (BODY_TEXT_WIDTH - if is_error { 8. + 6. } else { 0. }).max(40.);
+    let status_text_lines = status_lines(&status_text, status_width)
+        .into_iter()
+        .map(|line| text(&line, STATUS_TEXT_SIZE, status_color))
+        .collect::<Vec<_>>();
     let mut status_children = Vec::new();
     if is_error {
-        status_children.push(V::new(
-            Node::new(Role::Group, "").styled(
-                Style::default()
-                    .width(Length::Px(8.))
-                    .height(Length::Px(8.))
-                    .radius(4.)
-                    .background(ERROR)
-                    .shrink(0.),
-            ),
+        status_children.push(group(
+            "",
+            Style::row()
+                .padding_edges(Edges {
+                    left: 0.,
+                    right: 0.,
+                    top: 3.,
+                    bottom: 0.,
+                })
+                .shrink(0.),
+            [V::new(
+                Node::new(Role::Group, "").styled(
+                    Style::default()
+                        .width(Length::Px(8.))
+                        .height(Length::Px(8.))
+                        .radius(4.)
+                        .background(ERROR)
+                        .shrink(0.),
+                ),
+            )],
         ));
     }
-    status_children.push(text(&status_text, 11., status_color));
+    status_children.push(group(
+        "",
+        Style::column().gap(1.).shrink(1.),
+        status_text_lines,
+    ));
     rows.push(group(
         "",
-        Style::row().gap(6.).align(Align::Center),
+        Style::row().gap(6.).align(Align::Start),
         status_children,
     ));
 

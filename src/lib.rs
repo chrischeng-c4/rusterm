@@ -9275,9 +9275,9 @@ fn delivery(answer: Result<Option<deliver::Answer>, (String, Outcome)>) -> serde
 }
 
 /// What became of a message that was held. `why`: it was not delivered.
-fn settle_message(id: u64, to: Option<SessionId>, why: Option<&str>) {
+fn settle_message(id: u64, to: Option<SessionId>, why: Option<&str>, outcome_unknown: bool) {
     let status = if why.is_some() { "failed" } else { "delivered" };
-    settle_message_status(id, to, status, why);
+    settle_message_outcome(id, to, status, why, outcome_unknown);
 }
 
 fn settle_message_status(id: u64, to: Option<SessionId>, status: &str, why: Option<&str>) {
