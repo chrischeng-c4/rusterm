@@ -139,3 +139,37 @@ Uses the Rusterm Material Dark tokens from `src/look.rs` (`DIALOG` `#14252c`, `S
 - **Integration tests (real window + `rustermd`)**: `tests/message_draft.rs` (idle delivery, busy/waiting/draft queuing, hidden-tab `Retry` and `Hold` live-screen checks), `tests/late_answer.rs`, `tests/cli_mcp.rs` (including `docs/agent-context.md` ≤ 1500 byte check).
 - **Real-agent manual test (ignored)**: `tests/msg_queue_real_agents.rs` (run manually with live Claude Code, Codex, and `agy`).
 - **Still pending (Part 3 / measurements)**: steer button + exact-once turn-end/steer race tests, Codex persistent-mode (`Sleeping` / `Waiting for user input`) detection measurement, and live `agy` steering measurement.
+
+## 8. Background work measurements (2027-01-01, #567)
+
+> **Measurement only — nothing of this is built yet.** The rule on background tasks in section 3 stays true until step 2 of #567 is implemented.
+
+Interactive runs used Claude Code `2.1.358` with `--model haiku --effort low --settings <temp-file>` in a pseudo-terminal (`120×36`) wrapped in `caffeinate -i` with a 240 s hard limit and the same cleaned environment described in [agy.md](agy.md#background-work-and-the-end-of-a-turn-measured-with-agy-167-on-macos-2027-01-01-567). Temporary hooks log `UserPromptSubmit`, `PreToolUse`, `Stop`, and `SubagentStop` (recording only timestamp, parent process number, event name, `stop_hook_active`, `has_agent_id`, and each `background_tasks` entry's `type` and `status`), produce no stdout, and exit 0. The runner polls only the session file matching its own `claude` process for the `status` field. All runs finished without macOS sleep; every hook line came from the run's own `claude` process. `C1` and `C3` were each run twice because the initial script picked a helper child PID instead of the `claude` PID (which `caffeinate -i` replaced in place); the re-runs captured `status` values for M6.
+
+| Item | Runs | Result (Claude Code `2.1.358`, `haiku`, `low`, 2027-01-01) |
+| --- | --- | --- |
+| M1 (`Stop` hook) | C1, C2 (×3), C3, C4, C5 | `Stop` fires once at the end of each main turn with `stop_hook_active: false` and `background_tasks` populated: `[{"type": "shell", "status": "running"}]` (C1, C2), `[{"type": "monitor", "status": "running"}]` (C4), `[{"type": "subagent", "status": "running"}]` (C3), and `[]` for `ScheduleWakeup` timer (C5). `SubagentStop` is a separate hook event, and also fires with `has_agent_id: true` after turns with no user subagent (internal prompt-suggestion runs). |
+| M2 (next turn start and order) | C1–C5 | `UserPromptSubmit` fires on every turn start (follow-up message, shell exit, monitor exit, subagent handback, and timer trigger). Root OSC 7501 `working` precedes `UserPromptSubmit` by +39 ms to +86 ms, except on subagent completion (C3), where the root record stays `working`, the sub-record clears, and only `UserPromptSubmit` marks the new turn. Every `Stop` precedes the root OSC 7501 report by +6 ms to +16 ms (16 of 16 `Stop` events). |
+| M4 (message while shell runs) | C2 (×3) | In 3 of 3 runs, pasting `PAPAYA` and pressing Enter while the 50 s script still ran triggered `working` → `UserPromptSubmit` (+39 ms to +50 ms) → `Stop` (`background_tasks: [{"type": "shell", "status": "running"}]`, +624 ms to +680 ms) → root OSC `done` (+8 ms to +13 ms), and cleared the input box. **Limit:** the reply text `PAPAYA` sat above the 14-line captured bottom window because the minimal VT tracker does not implement `CSI r` scroll margins, so the reply word itself was not verified on screen. After the script ended (3 of 3), the sub-record cleared, `UserPromptSubmit` ran, and the completion notice arrived (visible in C2 run 1's snapshot). |
+| M6 (OSC 7501 and session file `status`) | C1 (re-run), C3 (re-run), C4, C5 | **Shell (C1):** turn 1 `Stop` → OSC root `working` (`msg="1 shell still running"`) + sub-record `working`, session `status: "shell"`; turn 2 of C2 (×3) with shell still running → OSC root **`done`** (while sub-record stayed `working`). **Monitor (C4):** `Stop` → OSC root `working` (`msg="1 monitor still running"`) + sub-record `working`, session `status: "shell"`. **Subagent (C3):** `Stop` → OSC root `working` (`msg=""`) + sub-record `working`, session `status: "busy"` (not `"shell"`). **Timer (C5):** `Stop` (`background_tasks: []`) → OSC root `done`, session `status: "idle"`. On exit of shell/monitor/subagent, the sub-record emits `clear`; after the follow-up turn ends with `background_tasks: []`, root emits `done` and session `status` returns to `"idle"`. |
+
+### Does `"status": "shell"` match the `Stop` hook?
+
+**No, not for every background task.** It matches `shell` (C1) and `monitor` (C4), where both `status` is `"shell"` and `Stop` lists a running task. For a running background subagent (C3), `Stop` lists `[{"type": "subagent", "status": "running"}]` while the session file reports `"status": "busy"`. For a `ScheduleWakeup` timer (C5), `Stop` lists `[]` and the session file reports `"status": "idle"`.
+
+### Is the sign safe for Claude Code?
+
+**No (not fully proven safe under the five-point check).** Points 1 and 5 pass (`Stop` is clean and distinct from `SubagentStop`, and background results still arrive afterwards), but:
+
+- **Point 4 (partially verified):** 3 of 3 follow-up turns ran and cleared the input box while the script still ran, but the reply word `PAPAYA` was not captured on screen above the 14-line window.
+- **Point 3 (nuance observed):** `UserPromptSubmit` lags root OSC 7501 `working` by +39 ms to +86 ms, and on turn 2 of C2 (3 of 3) root OSC 7501 reported `done` while the shell sub-record stayed `working` and `Stop` reported `background_tasks: [{"type": "shell", "status": "running"}]`.
+
+### Conclusion across all three agents (#567)
+
+| Agent | Version / Model | Date | Safe sign proven? |
+| --- | --- | --- | --- |
+| `agy` | `1.6.7` / `gemini-4-hydrogen-low` | 2027-01-01 | **No** (subagent fires the same `Stop`/`PreInvocation(0)` hook; `conversationId == rootConversationId` filtering not verified; only 2 of 2 non-daemon `A2` runs because the 3rd ran as daemon `○`; see [agy.md](agy.md#background-work-and-the-end-of-a-turn-measured-with-agy-167-on-macos-2027-01-01-567)) |
+| Claude Code | `2.1.358` / `haiku`, `low` | 2027-01-01 | **No** (turn-2 root OSC `done` nuance and +39–86 ms `UserPromptSubmit` lag; reply text `PAPAYA` sat above the 14-line capture window) |
+| Codex | `0.180.0` / `gpt-6-luna`, `low` | 2027-01-01 | Background terminal reports `done` and answers immediately (X1); active goal **not measured** (`NO_GOAL_TOOL`, see [codex.md](codex.md#background-terminal-and-goals-measured-with-codex-01800-on-macos-2027-01-01-567)) |
+
+Nothing is changed in code yet; the owner reviews these results before step 2 of #567.

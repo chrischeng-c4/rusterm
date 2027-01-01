@@ -113,8 +113,9 @@ Two layouts from issue #512 were not covered by the 1.6.4 measurement above:
   the footer line (for example
   `? for shortcuts                      auto · … · medium · 1 task(s) · /tasks`).
   `agy` also keeps reporting `working` until the background task ends, even
-  after its turn is over, so a queued message waits for the duration of the
-  task and is delivered once after it finishes.
+  after its turn is over. In 1.6.5 the queued message waited until the task
+  ended; in 1.6.7 (measured below) a message pasted while a non-daemon
+  background task runs is handled immediately instead of being queued as `▸ …`.
 - **Box taller than its visible height.** At 80 columns, when a pasted message
   needs more lines than the box shows (seen with about 14 lines), `agy` keeps
   the `>` sign on the first content row and replaces the first line with
@@ -338,3 +339,28 @@ sign in 5 seconds later, it does, unless the user looks at the tab then. Another
 report in the meantime takes its place: a permission question notifies at once,
 also within the 5 seconds. The tab is shown as waiting all along, as before.
 Claude Code and Codex notify at once, as before.
+
+## Background work and the end of a turn (measured with `agy` 1.6.7 on macOS, 2027-01-01, #567)
+
+Eight interactive runs used `agy` 1.6.7 with `--no-server --add-dir <temp-dir> --model gemini-4-hydrogen-low` and `--settings '{"queuedMessages":"…"}'` (session-only, never saved), launched inside a pseudo-terminal (`120×36`) wrapped in `caffeinate -i` with a 240 s hard limit. Environment variables beginning with `RUSTERM`, `RUSH_`, `CLAUDE`, `ANTIGRAVITY`, or `CODEX`, plus `AI_AGENT` and `TERM_SESSION_ID`, are removed; only standard shell essentials (`HOME`, `USER`, `LOGNAME`, clean `PATH` without Rush shims, `TERM=xterm-256color`, `SHELL`) plus the hook log path variable are kept. The PTY answers the OSC 7501 query with `ESC ] 7501 ; ? ESC \`. A temporary hook script in a folder outside every repository logs `PreInvocation` and `Stop` (recording only timestamp, parent process number, event name, `fullyIdle`, `terminationReason`, `executionNum`, `invocationNum`, and payload key names) and returns `{}`. A temporary background script writes start and end timestamps and sleeps for at most 75 s. Follow-up messages use bracketed paste, a 0.6 s pause, and Enter.
+
+All runs finished without macOS sleep. Every hook line came from the run's own `agy` process. No shared `agy` server was running before or after.
+
+| Item | Runs | Result (`agy` 1.6.7, `gemini-4-hydrogen-low`, 2027-01-01) |
+| --- | --- | --- |
+| M1 (`Stop` hook) | A1, A2 (×2 non-daemon), A3, A4, A5, A6 (and A2 run 3) | Normal background task (`●`) and timer: `Stop` fires once at the end of the turn with `fullyIdle: false`, `terminationReason: "NO_TOOL_CALL"`, `executionNum: 0`, while OSC 7501 stays `working`. Daemon (`○`, A6 and A2 run 3): `Stop` fires with `fullyIdle: true` and OSC 7501 reports `done` even while the task still runs. Subagent (A4): `Stop` also fires for the subagent (3× `fullyIdle: false`, then 1× `fullyIdle: true`); both `conversationId` and `rootConversationId` are present as keys, but equality was not logged. |
+| M2 (next turn start and order) | A1–A6 | When OSC 7501 is already `working` (non-daemon task, subagent, or timer), no OSC 7501 report fires on a new message, task completion, subagent wake-up, or timer trigger; only `PreInvocation` (`invocationNum: 0`) fires (also fired for the subagent in A4). When OSC 7501 is `idle` or `done`, OSC 7501 `working` fires first, followed by `PreInvocation` (`invocationNum: 0`) +39 ms to +164 ms later. When `Stop` reports `fullyIdle: true`, it always precedes OSC 7501 `done` by +7 ms to +23 ms (+84 ms from the preceding `fullyIdle: false` `Stop` in A4). |
+| M3 (message while background script runs) | A2 (`queue`, ×3), A3 (`send-immediately`, ×1) | Non-daemon `queue`: 2 of 2 answered `PAPAYA` while the script still ran, with no `▸ …` or `Press up to edit queued messages` UI. In the third A2 run the model started the script as a daemon (`○`) and also answered `PAPAYA` while it ran. `send-immediately` (A3): 1 of 1 answered `PAPAYA` while the script still ran, with no queue UI. In all runs (A1, A2, A3, A6), the background task completion result still arrived afterwards; A4 received the subagent reply and A5 received `timer_fired`. |
+| M5 (line below the box) | A1–A6 | Rest before first request: `? for shortcuts   auto · …`. In turn and between tool calls: `esc to cancel   auto · …`. After turn with non-daemon task, daemon, or timer: `? for shortcuts   auto · … · 1 task(s) · /tasks` (with a `● [HH:MM:SS] … running` row above). During a follow-up turn while a task runs: `esc to cancel   auto · … · 1 task(s) · /tasks`. After turn with a subagent (A4): `? for shortcuts   auto · … · 1 subagent · /agents` (not `N task(s)`). During wake-up after task end and at rest after end: `esc to cancel` then `? for shortcuts` without `task(s)`. |
+
+### Is the sign safe for `agy`?
+
+**No.** Under the five-point safety check:
+
+1. **Subagent ambiguity (fails point 1):** `agy` fires `Stop` and `PreInvocation` (`invocationNum: 0`) for subagents through the same hook (seen in A4: three `fullyIdle: false` stops before the final `fullyIdle: true`). Without checking `conversationId == rootConversationId` (not verified in this measurement), a subagent's `Stop` can be mistaken for the main turn's `Stop`. In addition, the third A2 run started the script as a daemon (`○`), so only 2 of 2 non-daemon `queue` runs were observed (not 3 of 3).
+2. **Turn-start signal (depends on point 1):** When OSC 7501 stays `working`, only `PreInvocation` (`invocationNum: 0`) marks a new turn start, and it also fires for subagents.
+3. **Hook/OSC order (known):** `Stop` (`fullyIdle: true`) precedes OSC 7501 `done` by +7 ms to +23 ms; from `idle`/`done`, OSC 7501 `working` precedes `PreInvocation` (`invocationNum: 0`) by +39 ms to +164 ms.
+4. **Message handling (not 3 of 3 non-daemon):** 2 of 2 non-daemon `queue` runs and 1 of 1 `send-immediately` run handled the message immediately while the script still ran; the third A2 run was a daemon.
+5. **Completion delivery (passed):** All runs received the completion notice or result after the background work ended.
+
+**Line below the box as a second check:** It is useful as a weak check for normal tasks and timers, but not reliable alone: daemons display the identical `1 task(s) · /tasks` footer while reporting `fullyIdle: true` and `done`, and subagents display `1 subagent · /agents` instead of `N task(s)`.
