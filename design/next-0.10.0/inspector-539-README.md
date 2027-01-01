@@ -2,7 +2,15 @@
 
 檔案：[inspector-539.html](./inspector-539.html)，圖片在 [pictures](./pictures/)（`539-*.png`）  
 對象：Rusterm 0.10.0，Tab Inspector 寬 `320 px`  
-狀態：**第 2 版，待擁有者核准。** Folio 上仍是第 1 版（`design-rusterm-inspector-539`），第 2 版尚未放上。
+狀態：**第 2 版，擁有者已於 2027-01-01 核准**（version 2, approved by the owner）。核准的檔案是 commit `c99305f` 的 `inspector-539.html`，SHA-256 `bb4a55351ba6db57c1eb9ebc7219659b7b2a9d2e566a9f766a2d3635ae6f6bda`。  
+Folio：**第 2 版尚未放上 Folio**，Folio 上仍是第 1 版（`design-rusterm-inspector-539`）。
+
+核准後沒有再改 `inspector-539.html`，所以頁面上方仍寫著「待核准」。以這份說明為準。
+
+## 擁有者的決定（2027-01-01）
+
+1. Inspector 改成可收合、可改順序的區塊（`frame=sections`）。頁籤版只是對照，不做。
+2. 已送達、已取走、已撤回和失敗的訊息紀錄，重開 Rusterm 後清空，和現在一樣。等待中的訊息照舊保留。
 
 產品畫面全部是英文，和現在的 app 一樣；畫面外的說明是中文。
 

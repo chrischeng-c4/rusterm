@@ -2,7 +2,17 @@
 
 檔案：[questions-537.html](./questions-537.html)，圖片在 [pictures](./pictures/)（`537-*.png`）  
 對象：Rusterm 0.10.0，Tab Inspector 寬 `320 px`  
-狀態：**第 2 版，待擁有者核准。** Folio 上仍是第 1 版（`design-rusterm-questions-537`），第 2 版尚未放上。
+狀態：**第 2 版，擁有者已於 2027-01-01 核准**（version 2, approved by the owner）。核准的檔案是 commit `c99305f` 的 `questions-537.html`，SHA-256 `8fa6587a69eabf2379c12b788d4c836664dab19fea896ad59eb4210ca1aa6a4a`。  
+Folio：**第 2 版尚未放上 Folio**，Folio 上仍是第 1 版（`design-rusterm-questions-537`）。
+
+核准後沒有再改 `questions-537.html`，所以頁面上方仍寫著「待核准」。以這份說明為準。
+
+## 擁有者的決定（2027-01-01）
+
+1. 留「Write here anyway」按鈕（`lock=soft`）。嚴格版不做。
+2. 在必須回答的問題上按 ✕，先確認，再叫代理停下等你。
+3. 問題轉到主控分頁時，主控的終端機不關輸入。
+4. 畫面用區塊版（見 [inspector-539-README.md](./inspector-539-README.md)），不做頁籤版。
 
 產品畫面全部是英文，和現在的 app 一樣；畫面外的說明是中文。
 
