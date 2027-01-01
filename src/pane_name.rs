@@ -73,8 +73,11 @@ pub(crate) fn follow(
     }
     match before {
         Some(before) => match &found {
-            // Claude Code does not say its name. That is no change.
-            None => (current.filter(|_| here || own), Some(before.clone())),
+            // Claude Code does not say its name. Because `before` is of this
+            // conversation, the current name is already its own (even when an
+            // inner `claude` held `claude_session_id` in between, making `own`
+            // false), so nothing changes.
+            None => (current, Some(before.clone())),
             Some(_) if before.name == found && before.source == source && here => {
                 (current, Some(before.clone()))
             }
