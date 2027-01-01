@@ -761,7 +761,7 @@ fn the_rings_of_the_settings_and_dialogs_can_be_seen() {
             "inspector",
             &["inspector-toggle-btn"][..],
             "window",
-            "inspector-tab-overview",
+            "inspector-section-overview",
         ),
     ] {
         scenes.push((scene, crawl(|| sample(open), root, own)));

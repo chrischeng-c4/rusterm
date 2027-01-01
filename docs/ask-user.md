@@ -1,6 +1,6 @@
 # A question of an agent in the window
 
-Issue [#466](https://github.com/chrischeng-c4/rusterm/issues/466). An agent asks the user a question of choices, Rusterm shows it in the Tab Inspector's `Questions` page (see [inspector-questions.md](inspector-questions.md), #501, `src/inspector.rs`), and the answer goes back as the result of the call. Nothing is ever typed into the terminal.
+Issue [#466](https://github.com/chrischeng-c4/rusterm/issues/466). An agent asks the user a question of choices, Rusterm shows it in the Tab Inspector's `Questions` section (see [inspector-questions.md](inspector-questions.md), #501, #539, `src/inspector.rs`), and the answer goes back as the result of the call. Nothing is ever typed into the terminal.
 
 The window keeps a question by the number of the terminal that asked (`session_id`), and names that terminal. Every way in is the same request, so a later one (a hook, #469) needs no MCP.
 
@@ -99,7 +99,7 @@ Restarting Rusterm replaces the window, so a question that waits is lost there, 
 
 All three agents use Folio as the standard home for UI design. On 2026-12-29 the owner approved the updated question flow in Folio project **Rusterm Design** as `design-rusterm-ask-flow-466` v1 and workspace console forwarding as `design-rusterm-ask-forward-499` v1, and placement later moved into the Tab Inspector under `design-rusterm-ask-inspector-501` v1 (#501, [inspector-questions.md](inspector-questions.md)). In this flow options stack in one column, a single choice moves on by itself, and the left and right arrows switch questions. The earlier Claude Design artboards `Next-question-*` on the page "Current: Telemetry and agents" of [Rusterm Design](https://claude.ai/artifact/1hWafRMdBVZFFcFcoskNNy) remain as historical reference only.
 
-- One place only: in the `Questions` page of the Tab Inspector for the tab that asked, or for the workspace's live console tab when one is configured ([inspector-questions.md](inspector-questions.md), [question-forwarding.md](question-forwarding.md), `src/inspector.rs`). The Inspector shows only the state of its own tab, never a list.
+- One place only: in the `Questions` section of the Tab Inspector for the tab that asked, or for the workspace's live console tab when one is configured ([inspector-questions.md](inspector-questions.md), [question-forwarding.md](question-forwarding.md), `src/inspector.rs`). The Inspector shows only the state of its own tab, never a list.
 - Several calls of one tab are shown one after the other, the oldest first.
 - While a tab has a question, it counts as waiting: in the sidebar, on the tab, in the count at the top, in `tab list` and `tab status`, and for ⌘J. Afterwards it shows again what its program reports.
 - A tab that is not shown, or a window that is not in front, gets the notification "needs an answer" when the tab starts to wait because of a question. A tab that waited before it was asked gets no second one. A question comes through also when the tab was notified a short time before; between two questions of a tab there are at least 5 seconds. In a sort by status or by use the tab moves as with any other change of its status.

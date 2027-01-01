@@ -528,11 +528,13 @@ fn question_and_origin_card_render_inside_inspector_without_bottom_panel_or_pty_
         )]),
     );
 
-    // Passive waiting indicator appears without auto-switching page.
-    window.shows("inspector-waiting-dot");
+    // #539 Rule 5/12: Inspector is already open, so Questions pins unfolded
+    // without resizing PTY and without the toggle-button waiting dot.
+    window.shows("inspector-questions");
+    assert!(!window.has("inspector-waiting-dot"));
     assert_eq!(window.term_size(), before, "arrival must not resize PTY");
 
-    // Explicit ⌘J opens Questions inside Inspector.
+    // Explicit ⌘J focuses the pinned Questions panel inside Inspector.
     window.key(Key::Character("j".into()), meta());
     window.shows("inspector-questions");
     assert!(
@@ -557,7 +559,9 @@ fn question_and_origin_card_render_inside_inspector_without_bottom_panel_or_pty_
         window.press("inspector-toggle-btn");
     }
     window.shows("inspector-pane");
-    window.press("inspector-tab-questions");
+    if !window.has("inspector-questions") {
+        window.press("inspector-section-questions");
+    }
     window.shows("ask-forwarded");
     assert!(
         window.inside("inspector-pane", "ask-forwarded"),
@@ -628,14 +632,18 @@ fn non_intrusive_arrival_collapsed_or_other_page_keeps_focus_and_ignores_hidden_
         "hidden question must not consume keys meant for terminal"
     );
 
-    // Opening Inspector on Overview keeps the question hidden and keeps waiting dot.
+    // Opening Inspector while a question waits pins Questions unfolded without
+    // stealing focus; folding Questions hides the options and restores the dot.
     window.press("inspector-toggle-btn");
     window.shows("inspector-pane");
+    window.shows("ask-option-0");
+    assert!(!window.has("inspector-waiting-dot"));
+    assert_eq!(window.focused().as_deref(), Some(term_id.as_str()));
+    window.press("inspector-section-questions");
     window.shows("inspector-waiting-dot");
     assert!(!window.has("ask-option-0"));
-    assert_eq!(window.focused().as_deref(), Some(term_id.as_str()));
 
-    // ⌘J explicitly switches into Inspector Questions and focuses an option.
+    // ⌘J explicitly unfolds Questions and focuses an option.
     window.key(Key::Character("j".into()), meta());
     window.shows("inspector-questions");
     assert!(window.inside("inspector-pane", "ask-panel"));
@@ -799,19 +807,22 @@ fn multi_question_arrows_enter_and_draft_persist_across_pages_tabs_and_width_cha
     assert_eq!(window.node_text("ask-question"), "Enable checks?");
     window.write_own("persist-across-all");
 
-    // Draft persists across Overview / Questions (a pure Shell tab has no Processes page).
+    // Draft persists across folding and unfolding Questions (a pure Shell tab has no Processes section).
     assert!(
-        !window.has("inspector-tab-processes"),
-        "pure shell tab has no Processes page"
+        !window.has("inspector-section-processes"),
+        "pure shell tab has no Processes section"
     );
-    window.press("inspector-tab-overview");
-    window.press("inspector-tab-questions");
+    window.press("inspector-section-questions");
+    assert!(!window.has("ask-own"));
+    window.press("inspector-section-questions");
     assert_eq!(window.node_text("ask-own"), "persist-across-all");
 
     // Draft persists across tab switches.
     window.focus_tab(&other);
     window.focus_tab(&console);
-    window.press("inspector-tab-questions");
+    if !window.has("inspector-questions") {
+        window.press("inspector-section-questions");
+    }
     assert_eq!(window.node_text("ask-own"), "persist-across-all");
 
     // Draft persists across Wide -> Narrow overlay -> Wide docked.
@@ -914,7 +925,9 @@ fn two_path_cancellation_console_close_and_held_keys_respect_focus_and_guard() {
         json!({ "session_id": console.session, "force": true }),
     );
     window.focus_tab(&w1);
-    window.press("inspector-tab-questions");
+    if !window.has("inspector-questions") {
+        window.press("inspector-section-questions");
+    }
     window.shows("ask-returned");
     assert!(window.inside("inspector-pane", "ask-panel"));
     let after_return_focus = window.focused();

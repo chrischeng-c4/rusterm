@@ -56,23 +56,23 @@ fn assert_within(window: &Window, root: &str) {
     }
 }
 
-fn x_of(window: &Window, id: &str) -> f32 {
+fn y_of(window: &Window, id: &str) -> f32 {
     let dom = window.runtime().dom();
     let layout = window.runtime().computed().expect("a layout");
     let node = dom.by_id(id).unwrap_or_else(|| panic!("no {id}"));
-    layout.nodes[node.index()].bounds.x
+    layout.nodes[node.index()].bounds.y
 }
 
 #[test]
-fn agent_tab_shows_questions_tab_in_decided_order_and_within_panel() {
+fn agent_tab_shows_sections_in_decided_order_and_within_panel() {
     let mut window = wide(&format!("stty -echo; {AGENT}; read a"));
     open(&mut window);
-    window.wait("the page row", |w| w.has("inspector-tab-processes"));
+    window.wait("the sections", |w| w.has("inspector-section-processes"));
 
     for id in [
-        "inspector-tab-overview",
-        "inspector-tab-processes",
-        "inspector-tab-questions",
+        "inspector-section-overview",
+        "inspector-section-processes",
+        "inspector-section-questions",
     ] {
         assert!(
             inside(&window, "inspector-pane", id),
@@ -81,35 +81,35 @@ fn agent_tab_shows_questions_tab_in_decided_order_and_within_panel() {
         );
     }
 
-    let ox = x_of(&window, "inspector-tab-overview");
-    let px = x_of(&window, "inspector-tab-processes");
-    let qx = x_of(&window, "inspector-tab-questions");
+    let oy = y_of(&window, "inspector-section-overview");
+    let py = y_of(&window, "inspector-section-processes");
+    let qy = y_of(&window, "inspector-section-questions");
     assert!(
-        ox < px && px < qx,
-        "expected Overview ({ox}) < Processes ({px}) < Questions ({qx})"
+        oy < py && py < qy,
+        "expected Overview ({oy}) < Processes ({py}) < Questions ({qy})"
     );
     assert_within(&window, "inspector-pane");
 }
 
 #[test]
-fn shell_tab_hides_questions_tab_when_empty() {
+fn shell_tab_hides_processes_and_questions_sections_when_empty() {
     let mut window = wide("read a");
     open(&mut window);
-    assert!(!window.has("inspector-tab-overview"));
-    assert!(!window.has("inspector-tab-processes"));
-    assert!(!window.has("inspector-tab-questions"));
+    assert!(window.has("inspector-section-overview"));
+    assert!(!window.has("inspector-section-processes"));
+    assert!(!window.has("inspector-section-questions"));
 }
 
 #[test]
-fn questions_tab_opens_empty_page_and_keeps_terminal_focus_and_rows() {
+fn questions_section_opens_empty_card_and_keeps_terminal_focus_and_rows() {
     let mut window = wide(&format!("stty -echo; {AGENT}; read a"));
     open(&mut window);
-    window.wait("the page row", |w| w.has("inspector-tab-questions"));
+    window.wait("the sections", |w| w.has("inspector-section-questions"));
     let grid = window.until("a grid", |g| g.columns() > 0 && g.rows() > 0);
     let (cols, rows) = (grid.columns(), grid.rows());
     assert_eq!(window.runtime().focused(), Some("terminal-input-0"));
 
-    window.press("inspector-tab-questions");
+    window.press("inspector-section-questions");
     assert!(window.has("inspector-questions"));
     assert!(
         window.texts().contains("No waiting question"),
@@ -123,21 +123,21 @@ fn questions_tab_opens_empty_page_and_keeps_terminal_focus_and_rows() {
     assert_eq!((after.columns(), after.rows()), (cols, rows));
     assert_within(&window, "inspector-pane");
 
-    window.press("inspector-tab-overview");
+    window.press("inspector-section-questions");
     assert!(window.has("inspector-pane"));
     assert!(!window.has("inspector-questions"));
-    window.press("inspector-tab-processes");
+    window.press("inspector-section-processes");
     assert!(window.has("inspector-processes"));
 }
 
 #[test]
-fn questions_page_survives_inspector_toggle_and_tab_switch() {
+fn questions_section_survives_inspector_toggle_and_tab_switch() {
     let script = format!("stty -echo; {AGENT}; read a");
     let mut window = Window::tabs(&[&script, &script]);
     window.resize(WIDE.0, WIDE.1);
     open(&mut window);
-    window.wait("the page row", |w| w.has("inspector-tab-questions"));
-    window.press("inspector-tab-questions");
+    window.wait("the sections", |w| w.has("inspector-section-questions"));
+    window.press("inspector-section-questions");
     assert!(window.has("inspector-questions"));
 
     window.chord("i");

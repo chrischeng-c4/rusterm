@@ -60,8 +60,12 @@ fn child(window: &Window, part: &str) -> bool {
 
 fn page(window: &mut Window) {
     window.inspect();
-    window.wait("the page row", |w| w.has("inspector-tab-processes"));
-    window.press("inspector-tab-processes");
+    window.wait("the processes section", |w| {
+        w.has("inspector-section-processes")
+    });
+    if !window.has("inspector-processes") {
+        window.press("inspector-section-processes");
+    }
 }
 
 /// Takes wakes until `done`, which may take some ticks of the sampler.
@@ -92,11 +96,12 @@ impl Drop for Pids {
 }
 
 #[test]
-fn a_shell_tab_has_no_pages() {
+fn a_shell_tab_has_no_processes_or_questions_sections() {
     let mut window = Window::sh("read a");
     window.inspect();
-    assert!(!window.has("inspector-tab-overview"));
-    assert!(!window.has("inspector-tab-processes"));
+    assert!(window.has("inspector-section-overview"));
+    assert!(!window.has("inspector-section-processes"));
+    assert!(!window.has("inspector-section-questions"));
 }
 
 #[test]

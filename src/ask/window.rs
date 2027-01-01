@@ -319,6 +319,37 @@ impl Asks {
             .count()
     }
 
+    #[cfg(test)]
+    pub(crate) fn push_test_waiting(&mut self, token: &str, session: SessionId) {
+        let (reply, _) = std::sync::mpsc::sync_channel(1);
+        let q = Question {
+            name: "H".to_owned(),
+            text: "Q?".to_owned(),
+            multiple: false,
+            options: Vec::new(),
+        };
+        self.waiting.push(Waiting {
+            token: token.to_owned(),
+            generation: 1,
+            fresh: None,
+            origin: session,
+            answering: session,
+            questions: Rc::from([q]),
+            draft: Draft::default(),
+            since: Instant::now(),
+            program: Program::Claude,
+            pending_pointer: RefCell::new(None),
+            presses: RefCell::new(StepPresses::default()),
+            reply,
+            request: Value::Null,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_test_waiting(&mut self) {
+        self.waiting.clear();
+    }
+
     /// Number of active questions originated by `origin`.
     pub(crate) fn origin_count(&self, origin: SessionId) -> usize {
         self.waiting
@@ -789,6 +820,7 @@ fn mark(app: &mut Rusterm, id: SessionId) {
             app.moved_up(ws, at, seq);
         }
     });
+    app.clear_stale_inspector_pin_overrides();
     app.asks.news.push(id);
 }
 

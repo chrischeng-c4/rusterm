@@ -26,7 +26,7 @@ use surface_material::MaterialSymbol;
 use crate::inspector::{fitted, one_line};
 use crate::look::{DONE, ERROR, ON_SURFACE, ON_SURFACE_VARIANT, RUNNING, SURFACE_HIGH};
 use crate::new_workspace::Newest;
-use crate::process_page::InspectorPage;
+use crate::process_page::InspectorSection;
 use crate::pull_request::{
     ChecksState, Clock, Lookup, Lookups, Provider, PullRequest, Quiet, ReviewState, Settings,
     Status,
@@ -430,13 +430,15 @@ pub(crate) fn settings() -> Settings {
 }
 
 impl Rusterm {
-    /// The folder and branch of the agent tab whose Overview the Inspector
-    /// shows. The window asks the lookup for this key only. A shell tab has
-    /// none, so the lookup starts only when an agent starts in the tab. The
-    /// Processes page has none either.
+    /// The folder and branch of the agent tab whose Overview section the
+    /// Inspector shows. The window asks the lookup for this key only. A shell
+    /// tab has none, so the lookup starts only when an agent starts in the tab.
+    /// A folded Overview section asks for nothing either.
     pub(crate) fn pull_key(&self) -> Option<Key> {
         let session = self.inspected()?;
-        if session.program == Program::Shell || self.inspector_page != InspectorPage::Overview {
+        if session.program == Program::Shell
+            || !self.section_open(session, InspectorSection::Overview)
+        {
             return None;
         }
         Some((session.path.clone()?, session.branch.clone()))
