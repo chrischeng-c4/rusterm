@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::claude_scan::{Pass, ScanOutcome};
-use crate::claude_session::{names, ClaudeSessionInfo};
+use crate::claude_session::{names, ClaudeSessionInfo, NameSource};
 use crate::live::SessionId;
 use crate::names::CLI;
 use crate::resume_guard::{Guard, Places};
@@ -217,7 +217,7 @@ impl Sight {
             sight
                 .claude
                 .as_ref()
-                .map(|c| (c.id.clone(), c.resumed.clone()))
+                .map(|c| (c.id.clone(), c.resumed.clone(), c.inner))
         };
         self.claude.is_some()
             && id(self) == id(last)
@@ -280,9 +280,17 @@ impl Changes {
             }
             if sight.adds_a_name(last) {
                 if let (Some(last), Some(now)) = (&mut last.claude, sight.claude) {
-                    if now.name.is_some() {
+                    let replaces = now.name.is_some()
+                        && (last.name.is_none()
+                            || matches!(
+                                (last.name_source(), now.name_source()),
+                                (_, NameSource::Given)
+                                    | (NameSource::Derived | NameSource::Auto, NameSource::Auto)
+                            ));
+                    if replaces {
                         last.name = now.name;
                         last.derived = now.derived;
+                        last.auto = now.auto;
                     }
                 }
                 return;
@@ -295,7 +303,11 @@ impl Changes {
     fn is_new(&self, sight: &Sight) -> bool {
         match self.list.back().map(|last| &last.event) {
             Some(Event::Seen(last)) => {
-                let named = |s: &Sight| s.claude.as_ref().and_then(|c| c.name.clone());
+                let named = |s: &Sight| {
+                    s.claude
+                        .as_ref()
+                        .and_then(|c| c.name.as_ref().map(|n| (n.clone(), c.name_source())))
+                };
                 let same = sight == last
                     || sight.adds_a_name(last)
                         && (named(sight).is_none() || named(sight) == named(last));
@@ -696,9 +708,10 @@ impl Rusterm {
                 &tab.session_name,
                 tab.resume_pending,
             )
-            // A `/rename` to the name that the pane has shows nothing, and is
+            // A `/rename` to the name that the pane has (or the same words
+            // changing source, e.g. automatic to given) shows nothing, and is
             // still to be remembered.
-            || tab.named_here && next.seen != tab.claude_name
+            || next.seen != tab.claude_name
             || tab.counted_resume.as_ref() != claude.and_then(|info| info.resumed.as_ref())
             || self.is_signed_in(&self.profile.id) && links.shows_waiting(tab, claude)
             || (tab.further_waiting_session_ids.iter()).any(|id| links.shows(tab, id, claude))
@@ -1247,6 +1260,8 @@ mod name_source_tests {
                 id: "one".to_owned(),
                 name: Some(name.to_owned()),
                 derived,
+                auto: false,
+                inner: false,
                 resumed: None,
             }),
             ended: false,
@@ -1281,17 +1296,26 @@ mod name_source_tests {
         assert!(changes.is_new(&given_same));
         changes.see(given_same.clone());
         assert_eq!(changes.list.len(), 1);
-        assert_eq!(changes.list.back().map(|c| &c.event), Some(&Event::Seen(given_same.clone())));
+        assert_eq!(
+            changes.list.back().map(|c| &c.event),
+            Some(&Event::Seen(given_same.clone()))
+        );
 
         // `given` followed by `auto` does not lose `given`.
         changes.see(other_auto);
-        assert_eq!(changes.list.back().map(|c| &c.event), Some(&Event::Seen(given_same.clone())));
+        assert_eq!(
+            changes.list.back().map(|c| &c.event),
+            Some(&Event::Seen(given_same.clone()))
+        );
 
         // `inner: false` and `inner: true` must not merge via `adds_a_name`.
         assert!(!inner.adds_a_name(&given_same));
         assert!(changes.is_new(&inner));
         changes.see(inner.clone());
         assert_eq!(changes.list.len(), 2);
-        assert_eq!(changes.list.back().map(|c| &c.event), Some(&Event::Seen(inner)));
+        assert_eq!(
+            changes.list.back().map(|c| &c.event),
+            Some(&Event::Seen(inner))
+        );
     }
 }

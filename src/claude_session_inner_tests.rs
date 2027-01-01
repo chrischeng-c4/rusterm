@@ -109,8 +109,14 @@ fn inner_claude_under_claude_code_agy_and_codex() {
     let dir = claude_folder(
         "inner-claude",
         &[
-            (101, r#"{"sessionId":"outer","name":"main-tab","startedAt":100}"#),
-            (102, r#"{"sessionId":"inner","name":"inner-tab","startedAt":200}"#),
+            (
+                101,
+                r#"{"sessionId":"outer","name":"main-tab","startedAt":100}"#,
+            ),
+            (
+                102,
+                r#"{"sessionId":"inner","name":"inner-tab","startedAt":200}"#,
+            ),
         ],
     );
     let found = detect_one(&dir, 100, vec![(100, 1), (101, 100), (102, 101)], &[], &[]);
@@ -123,8 +129,14 @@ fn inner_claude_under_claude_code_agy_and_codex() {
     let dir = claude_folder(
         "inner-headless",
         &[
-            (101, r#"{"sessionId":"helper","entrypoint":"sdk-cli","startedAt":100}"#),
-            (103, r#"{"sessionId":"inner","name":"inner-tab","startedAt":200}"#),
+            (
+                101,
+                r#"{"sessionId":"helper","entrypoint":"sdk-cli","startedAt":100}"#,
+            ),
+            (
+                103,
+                r#"{"sessionId":"inner","name":"inner-tab","startedAt":200}"#,
+            ),
         ],
     );
     let found = detect_one(
@@ -142,8 +154,14 @@ fn inner_claude_under_claude_code_agy_and_codex() {
     let dir = claude_folder(
         "inner-bg-job",
         &[
-            (101, r#"{"sessionId":"bg","kind":"bg","jobId":"j1","startedAt":100}"#),
-            (102, r#"{"sessionId":"inner","name":"inner-tab","startedAt":200}"#),
+            (
+                101,
+                r#"{"sessionId":"bg","kind":"bg","jobId":"j1","startedAt":100}"#,
+            ),
+            (
+                102,
+                r#"{"sessionId":"inner","name":"inner-tab","startedAt":200}"#,
+            ),
         ],
     );
     let found = detect_one(&dir, 100, vec![(100, 1), (101, 100), (102, 101)], &[], &[]);
@@ -154,7 +172,10 @@ fn inner_claude_under_claude_code_agy_and_codex() {
     // 4. agy (direct and via bash) and antigravity.
     let dir = claude_folder(
         "inner-agy",
-        &[(103, r#"{"sessionId":"inner","name":"Auto title","startedAt":200}"#)],
+        &[(
+            103,
+            r#"{"sessionId":"inner","name":"Auto title","startedAt":200}"#,
+        )],
     );
     for agent_name in ["agy", "antigravity"] {
         let found = detect_one(
@@ -172,7 +193,10 @@ fn inner_claude_under_claude_code_agy_and_codex() {
     // 5. Codex (direct and below `node`).
     let dir = claude_folder(
         "inner-codex",
-        &[(104, r#"{"sessionId":"inner","name":"inner-tab","startedAt":200}"#)],
+        &[(
+            104,
+            r#"{"sessionId":"inner","name":"inner-tab","startedAt":200}"#,
+        )],
     );
     let direct = detect_one(
         &dir,
@@ -263,9 +287,10 @@ fn not_inner_cases_of_rule_7() {
 fn unreadable_way_up_keeps_name_unchanged_rule_8() {
     let dir = claude_folder(
         "rule-8",
-        &[
-            (102, r#"{"sessionId":"inner","name":"ShouldStay","startedAt":200}"#),
-        ],
+        &[(
+            102,
+            r#"{"sessionId":"inner","name":"ShouldStay","startedAt":200}"#,
+        )],
     );
 
     // Ancestor name cannot be read (process just ended).
@@ -279,15 +304,20 @@ fn unreadable_way_up_keeps_name_unchanged_rule_8() {
     assert_eq!(found_id(&found), "inner");
     assert!(is_inner_flag(&found), "unreadable ancestor name");
 
-    // Parent link missing (cycle or broken path to shell).
-    let found = detect_one(
-        &dir,
-        100,
-        vec![(100, 1), (102, 101), (101, 102)], // cycle 101 <-> 102
-        &[(101, "bash")],
-        &[],
+    // Parent link missing or cycle before shell: `is_inner` returns `None`.
+    let folder = Folder::load(&dir);
+    let cycle = Children::of(&[(100, 1), (102, 101), (101, 102)]);
+    assert_eq!(
+        is_inner(100, 102, &cycle, &folder, &|_| Some(b"bash".to_vec())),
+        None,
+        "cycle before shell"
     );
-    assert!(is_inner_flag(&found), "cycle before shell");
+    let detached = Children::of(&[(100, 1), (102, 999)]);
+    assert_eq!(
+        is_inner(100, 102, &detached, &folder, &|_| Some(b"bash".to_vec())),
+        None,
+        "missing parent link to shell"
+    );
     fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 
     // Unreadable session file on an ancestor.

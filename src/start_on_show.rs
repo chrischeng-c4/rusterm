@@ -786,6 +786,8 @@ mod tests {
             name: None,
             resumed: None,
             derived: false,
+            auto: false,
+            inner: false,
         };
         shown.session_changed(77, None, None, Some(&seen), false);
         let first = &shown.workspaces[0].sessions[0].claude_session_id;

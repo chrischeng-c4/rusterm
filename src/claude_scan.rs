@@ -1184,6 +1184,8 @@ mod tests {
             name: name.map(str::to_owned),
             resumed: None,
             derived: false,
+            auto: false,
+            inner: false,
         }
     }
 

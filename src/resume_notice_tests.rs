@@ -592,6 +592,8 @@ fn the_notice_goes_when_the_conversation_is_taken_up() {
         name: None,
         resumed: resumed.map(str::to_owned),
         derived: false,
+        auto: false,
+        inner: false,
     };
     // In a profile that is not signed in the id stays, and the notice goes.
     for profile in [DEFAULT, PROFILE] {
@@ -766,6 +768,8 @@ fn seen(id: &str) -> crate::claude_session::ClaudeSessionInfo {
         name: None,
         resumed: Some(id.to_owned()),
         derived: false,
+        auto: false,
+        inner: false,
     }
 }
 
@@ -1065,6 +1069,8 @@ fn a_notice_of_the_inspector_goes_when_its_job_is_attached_in_the_tab() {
         name: None,
         resumed: None,
         derived: false,
+        auto: false,
+        inner: false,
     };
     state
         .1
@@ -1344,6 +1350,8 @@ fn the_tab_keeps_the_end_after_the_copied_command() {
         name: None,
         resumed: Some(id),
         derived: false,
+        auto: false,
+        inner: false,
     };
     let live = state.0.with(|h| first(h).live).unwrap();
     state

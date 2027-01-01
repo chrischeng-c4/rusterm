@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::claude_session::ClaudeSessionInfo;
+use crate::claude_session::{ClaudeSessionInfo, NameSource};
 use crate::tab_id::TabRef;
 use crate::{Rusterm, SessionId, SortOrder};
 
@@ -18,6 +18,10 @@ pub(crate) struct ClaudeName {
     pub(crate) conversation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) name: Option<String>,
+    /// Where `name` came from. Omitted for `Given` so older versions read it
+    /// and older saved files without the field count as `Given`.
+    #[serde(default, skip_serializing_if = "NameSource::is_given")]
+    pub(crate) source: NameSource,
 }
 
 /// What a pane has after the conversation `id` was seen in it with the name
@@ -30,7 +34,7 @@ pub(crate) fn follow(
     seen: Option<&ClaudeName>,
     id: &str,
     found: Option<&str>,
-    derived: bool,
+    source: NameSource,
 ) -> (Option<String>, Option<ClaudeName>) {
     let found = found
         .map(crate::start_claude::clean)
@@ -39,24 +43,43 @@ pub(crate) fn follow(
     let now = || ClaudeName {
         conversation: id.to_owned(),
         name: found.clone(),
+        source,
     };
     let before = seen.filter(|seen| seen.conversation == id);
+    let kept_none = || ClaudeName {
+        conversation: id.to_owned(),
+        name: None,
+        source: NameSource::Given,
+    };
     // A name that Claude Code made up replaces no name that was set here, and
-    // no name of its own conversation. What was seen of a `/rename` is kept,
-    // so that it does not count as a new one later.
-    if derived && (here || current.is_some() && (before.is_some() || own)) {
-        let kept = before.cloned().unwrap_or(ClaudeName {
-            conversation: id.to_owned(),
-            name: None,
-        });
+    // no name of its own conversation. An automatic title replaces no name set
+    // here, and no given name of its own conversation (a name without a source
+    // counts as given). What was seen of a `/rename` is kept, so that it does
+    // not count as a new one later.
+    let skip = match source {
+        NameSource::Given => false,
+        NameSource::Derived => here || current.is_some() && (before.is_some() || own),
+        NameSource::Auto => {
+            here || current.is_some()
+                && match before {
+                    Some(b) => b.source == NameSource::Given,
+                    None => own,
+                }
+        }
+    };
+    if skip {
+        let kept = before.cloned().unwrap_or_else(kept_none);
         return (current, Some(kept));
     }
     match before {
         Some(before) => match &found {
             // Claude Code does not say its name. That is no change.
             None => (current.filter(|_| here || own), Some(before.clone())),
-            Some(_) if before.name == found && here => (current, Some(before.clone())),
-            // Another name in the same conversation: a `/rename`.
+            Some(_) if before.name == found && before.source == source && here => {
+                (current, Some(before.clone()))
+            }
+            // Another name in the same conversation: a `/rename` (or the same
+            // words changing source, e.g. automatic to given).
             Some(_) => (found.clone(), Some(now())),
         },
         // Another conversation changes no name that Rusterm gave.
@@ -189,6 +212,9 @@ impl Rusterm {
 
 /// What a saved tab takes of the name of `claude`, which runs in it.
 pub(crate) fn apply_saved(tab: &mut Value, claude: &ClaudeSessionInfo) {
+    if claude.inner {
+        return;
+    }
     let seen = serde_json::from_value::<ClaudeName>(tab["claude_name"].clone()).ok();
     let (name, seen) = follow(
         tab["session_name"].as_str(),
@@ -197,7 +223,7 @@ pub(crate) fn apply_saved(tab: &mut Value, claude: &ClaudeSessionInfo) {
         seen.as_ref(),
         &claude.id,
         claude.name.as_deref(),
-        claude.derived,
+        claude.name_source(),
     );
     if let Some(name) = name {
         tab["session_name"] = name.into();

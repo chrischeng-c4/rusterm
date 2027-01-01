@@ -4786,6 +4786,8 @@ mod tests {
             name: Some("my-session".into()),
             resumed: None,
             derived: false,
+            auto: false,
+            inner: false,
         });
         assert_eq!(live.claude_session_id().as_deref(), Some("sess-123"));
         assert_eq!(live.claude_session_name().as_deref(), Some("my-session"));

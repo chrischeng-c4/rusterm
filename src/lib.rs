@@ -824,6 +824,14 @@ pub(crate) fn resolved_claude(
     detected: Option<&ClaudeSessionInfo>,
 ) -> HeldClaude {
     if let Some(info) = detected {
+        if info.inner {
+            return HeldClaude {
+                id: Some(info.id.clone()),
+                name: session.session_name.clone(),
+                seen: session.claude_name.clone(),
+                resume_pending: false,
+            };
+        }
         let own = session.claude_session_id.as_deref() == Some(info.id.as_str());
         let (name, seen) = pane_name::follow(
             session.session_name.as_deref(),
@@ -832,7 +840,7 @@ pub(crate) fn resolved_claude(
             session.claude_name.as_ref(),
             &info.id,
             info.name.as_deref(),
-            info.derived,
+            info.name_source(),
         );
         return HeldClaude {
             id: Some(info.id.clone()),
@@ -10672,6 +10680,8 @@ mod tests {
             name: None,
             resumed: None,
             derived: false,
+            auto: false,
+            inner: false,
         };
         assert!(rusterm.is_outdated(7, None, None, Some(&resumed_info)));
         rusterm.session_changed(7, None, None, Some(&resumed_info), false);
@@ -10687,6 +10697,8 @@ mod tests {
             name: Some("qa:billing".to_owned()),
             resumed: None,
             derived: false,
+            auto: false,
+            inner: false,
         };
         assert!(rusterm.is_outdated(7, None, None, Some(&renamed_info)));
         rusterm.session_changed(7, None, None, Some(&renamed_info), false);

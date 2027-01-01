@@ -13,6 +13,8 @@ fn claude(id: &str, name: Option<&str>) -> ClaudeSessionInfo {
         name: name.map(str::to_owned),
         resumed: None,
         derived: false,
+        auto: false,
+        inner: false,
     }
 }
 
@@ -505,7 +507,10 @@ fn an_auto_title_does_not_take_away_a_name_set_in_rusterm() {
         .claude_name
         .as_ref()
         .expect("claude_name remembered");
-    assert_eq!(remembered.name, None, "skipped auto title is not remembered");
+    assert_eq!(
+        remembered.name, None,
+        "skipped auto title is not remembered"
+    );
 
     // A later real `/rename` to the SAME words as the skipped auto title counts.
     let rename = given_info("one", "Auto title");
@@ -547,9 +552,18 @@ fn every_source_cell_of_rule_2() {
 
     // Row 1: Set in Rusterm, first look at a conversation.
     let here_first = |s: &mut Rusterm| s.name_pane(1, "mine").unwrap();
-    assert_eq!(window_case(&here_first, derived_info("one", "d")).as_deref(), Some("mine"));
-    assert_eq!(window_case(&here_first, auto_info("one", "a")).as_deref(), Some("mine"));
-    assert_eq!(window_case(&here_first, given_info("one", "g")).as_deref(), Some("mine"));
+    assert_eq!(
+        window_case(&here_first, derived_info("one", "d")).as_deref(),
+        Some("mine")
+    );
+    assert_eq!(
+        window_case(&here_first, auto_info("one", "a")).as_deref(),
+        Some("mine")
+    );
+    assert_eq!(
+        window_case(&here_first, given_info("one", "g")).as_deref(),
+        Some("mine")
+    );
 
     // Row 1 (clear_name): taken away with clear_name, first look at a conversation.
     let cleared_first = |s: &mut Rusterm| {
@@ -565,9 +579,18 @@ fn every_source_cell_of_rule_2() {
         s.name_pane(1, "mine").unwrap();
         seen(s, "one", Some("old"));
     };
-    assert_eq!(window_case(&here_same, derived_info("one", "d")).as_deref(), Some("mine"));
-    assert_eq!(window_case(&here_same, auto_info("one", "a")).as_deref(), Some("mine"));
-    assert_eq!(window_case(&here_same, given_info("one", "g")).as_deref(), Some("g"));
+    assert_eq!(
+        window_case(&here_same, derived_info("one", "d")).as_deref(),
+        Some("mine")
+    );
+    assert_eq!(
+        window_case(&here_same, auto_info("one", "a")).as_deref(),
+        Some("mine")
+    );
+    assert_eq!(
+        window_case(&here_same, given_info("one", "g")).as_deref(),
+        Some("g")
+    );
 
     // Row 2 (clear_name): taken away with clear_name, same conversation shows another name.
     let cleared_same = |s: &mut Rusterm| {
@@ -577,45 +600,93 @@ fn every_source_cell_of_rule_2() {
     };
     assert_eq!(window_case(&cleared_same, derived_info("one", "d")), None);
     assert_eq!(window_case(&cleared_same, auto_info("one", "a")), None);
-    assert_eq!(window_case(&cleared_same, given_info("one", "g")).as_deref(), Some("g"));
+    assert_eq!(
+        window_case(&cleared_same, given_info("one", "g")).as_deref(),
+        Some("g")
+    );
 
     // Row 3: None, never named in Rusterm.
     let empty = |_: &mut Rusterm| {};
-    assert_eq!(window_case(&empty, derived_info("one", "d")).as_deref(), Some("d"));
-    assert_eq!(window_case(&empty, auto_info("one", "a")).as_deref(), Some("a"));
-    assert_eq!(window_case(&empty, given_info("one", "g")).as_deref(), Some("g"));
+    assert_eq!(
+        window_case(&empty, derived_info("one", "d")).as_deref(),
+        Some("d")
+    );
+    assert_eq!(
+        window_case(&empty, auto_info("one", "a")).as_deref(),
+        Some("a")
+    );
+    assert_eq!(
+        window_case(&empty, given_info("one", "g")).as_deref(),
+        Some("g")
+    );
 
     // Row 4: From the same conversation, made up.
     let from_derived = |s: &mut Rusterm| {
         let d = derived_info("one", "d1");
         s.session_changed(1, None, None, Some(&d), false);
     };
-    assert_eq!(window_case(&from_derived, derived_info("one", "d2")).as_deref(), Some("d1"));
-    assert_eq!(window_case(&from_derived, auto_info("one", "a")).as_deref(), Some("a"));
-    assert_eq!(window_case(&from_derived, given_info("one", "g")).as_deref(), Some("g"));
+    assert_eq!(
+        window_case(&from_derived, derived_info("one", "d2")).as_deref(),
+        Some("d1")
+    );
+    assert_eq!(
+        window_case(&from_derived, auto_info("one", "a")).as_deref(),
+        Some("a")
+    );
+    assert_eq!(
+        window_case(&from_derived, given_info("one", "g")).as_deref(),
+        Some("g")
+    );
 
     // Row 5: From the same conversation, automatic.
     let from_auto = |s: &mut Rusterm| {
         let a = auto_info("one", "a1");
         s.session_changed(1, None, None, Some(&a), false);
     };
-    assert_eq!(window_case(&from_auto, derived_info("one", "d")).as_deref(), Some("a1"));
-    assert_eq!(window_case(&from_auto, auto_info("one", "a2")).as_deref(), Some("a2"));
-    assert_eq!(window_case(&from_auto, given_info("one", "g")).as_deref(), Some("g"));
+    assert_eq!(
+        window_case(&from_auto, derived_info("one", "d")).as_deref(),
+        Some("a1")
+    );
+    assert_eq!(
+        window_case(&from_auto, auto_info("one", "a2")).as_deref(),
+        Some("a2")
+    );
+    assert_eq!(
+        window_case(&from_auto, given_info("one", "g")).as_deref(),
+        Some("g")
+    );
 
     // Row 6: From the same conversation, given.
     let from_given = |s: &mut Rusterm| {
         let g = given_info("one", "g1");
         s.session_changed(1, None, None, Some(&g), false);
     };
-    assert_eq!(window_case(&from_given, derived_info("one", "d")).as_deref(), Some("g1"));
-    assert_eq!(window_case(&from_given, auto_info("one", "a")).as_deref(), Some("g1"));
-    assert_eq!(window_case(&from_given, given_info("one", "g2")).as_deref(), Some("g2"));
+    assert_eq!(
+        window_case(&from_given, derived_info("one", "d")).as_deref(),
+        Some("g1")
+    );
+    assert_eq!(
+        window_case(&from_given, auto_info("one", "a")).as_deref(),
+        Some("g1")
+    );
+    assert_eq!(
+        window_case(&from_given, given_info("one", "g2")).as_deref(),
+        Some("g2")
+    );
 
     // Row 7: From another conversation, never named in Rusterm.
-    assert_eq!(window_case(&from_given, derived_info("two", "d")).as_deref(), Some("d"));
-    assert_eq!(window_case(&from_given, auto_info("two", "a")).as_deref(), Some("a"));
-    assert_eq!(window_case(&from_given, given_info("two", "g")).as_deref(), Some("g"));
+    assert_eq!(
+        window_case(&from_given, derived_info("two", "d")).as_deref(),
+        Some("d")
+    );
+    assert_eq!(
+        window_case(&from_given, auto_info("two", "a")).as_deref(),
+        Some("a")
+    );
+    assert_eq!(
+        window_case(&from_given, given_info("two", "g")).as_deref(),
+        Some("g")
+    );
 
     // Saved tab cells for names set in Rusterm (rows 1 & 2, and clear_name).
     let saved_case = |tab: serde_json::Value, incoming: ClaudeSessionInfo| {
@@ -624,9 +695,18 @@ fn every_source_cell_of_rule_2() {
         tab["session_name"].as_str().map(str::to_owned)
     };
     let here_new = || json!({"session_name": "mine", "named_here": true});
-    assert_eq!(saved_case(here_new(), derived_info("one", "d")).as_deref(), Some("mine"));
-    assert_eq!(saved_case(here_new(), auto_info("one", "a")).as_deref(), Some("mine"));
-    assert_eq!(saved_case(here_new(), given_info("one", "g")).as_deref(), Some("mine"));
+    assert_eq!(
+        saved_case(here_new(), derived_info("one", "d")).as_deref(),
+        Some("mine")
+    );
+    assert_eq!(
+        saved_case(here_new(), auto_info("one", "a")).as_deref(),
+        Some("mine")
+    );
+    assert_eq!(
+        saved_case(here_new(), given_info("one", "g")).as_deref(),
+        Some("mine")
+    );
 
     let here_old = || {
         json!({
@@ -635,9 +715,18 @@ fn every_source_cell_of_rule_2() {
             "claude_name": {"conversation": "one", "name": "old"}
         })
     };
-    assert_eq!(saved_case(here_old(), derived_info("one", "d")).as_deref(), Some("mine"));
-    assert_eq!(saved_case(here_old(), auto_info("one", "a")).as_deref(), Some("mine"));
-    assert_eq!(saved_case(here_old(), given_info("one", "g")).as_deref(), Some("g"));
+    assert_eq!(
+        saved_case(here_old(), derived_info("one", "d")).as_deref(),
+        Some("mine")
+    );
+    assert_eq!(
+        saved_case(here_old(), auto_info("one", "a")).as_deref(),
+        Some("mine")
+    );
+    assert_eq!(
+        saved_case(here_old(), given_info("one", "g")).as_deref(),
+        Some("g")
+    );
 
     let cleared_old = || {
         json!({
@@ -647,7 +736,10 @@ fn every_source_cell_of_rule_2() {
     };
     assert_eq!(saved_case(cleared_old(), derived_info("one", "d")), None);
     assert_eq!(saved_case(cleared_old(), auto_info("one", "a")), None);
-    assert_eq!(saved_case(cleared_old(), given_info("one", "g")).as_deref(), Some("g"));
+    assert_eq!(
+        saved_case(cleared_old(), given_info("one", "g")).as_deref(),
+        Some("g")
+    );
 }
 
 #[test]
@@ -659,7 +751,11 @@ fn an_auto_title_skipped_is_not_remembered_as_a_rename() {
     let auto = auto_info("one", "Auto title");
     shown.session_changed(1, None, None, Some(&auto), false);
     assert_eq!(
-        shown.workspaces[0].sessions[0].claude_name.as_ref().unwrap().name,
+        shown.workspaces[0].sessions[0]
+            .claude_name
+            .as_ref()
+            .unwrap()
+            .name,
         None
     );
     let given = given_info("one", "Auto title");

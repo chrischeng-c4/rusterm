@@ -21,6 +21,8 @@ fn info(id: &str) -> ClaudeSessionInfo {
         name: Some(format!("name-{id}")),
         resumed: None,
         derived: false,
+        auto: false,
+        inner: false,
     }
 }
 
