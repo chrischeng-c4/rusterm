@@ -17,7 +17,6 @@ use std::time::{Duration, Instant};
 
 use crate::claude_session::{self, AssistantTurn};
 use crate::daemon::{DaemonEvent, DaemonState};
-use crate::input_box::{self, Content};
 use crate::judge::{
     self, Judge, JudgeChoice, JudgeFailure, JudgeSettings, Notice, Verdict, WhenAlone,
 };
@@ -855,17 +854,68 @@ type SharedJudge = Arc<Mutex<Arc<dyn Judge>>>;
 /// The threads of the calls that may still run.
 type Calls = Arc<Mutex<Vec<thread::JoinHandle<()>>>>;
 
-/// Types `line` when the input box is empty, and says so to the window.
-fn type_line(state: &DaemonState, id: u64, line: &Line, debounce_ms: u64) {
+/// Types `line` under `hold_input` so user keys wait behind the paste and
+/// Enter, re-checking every condition inside the hold (which may wait behind
+/// an earlier hold). Sends the notice only after Enter is written.
+#[allow(clippy::too_many_arguments)]
+fn type_line(
+    state: Arc<DaemonState>,
+    engine: Arc<Mutex<AutoNudgeEngine>>,
+    stop: Arc<AtomicBool>,
+    id: u64,
+    line: Line,
+    expected_input_seq: u64,
+    debounce_ms: u64,
+) {
     let Some(transport) = state.get_transport(id) else {
         return;
     };
-    // With a draft in the box the user is writing already.
-    let screen = transport.snapshot();
-    let empty = input_box::read(&screen).is_some_and(|b| b.content == Content::Empty);
-    if empty && transport.send_control_input(&line.prompt, true).is_ok() {
-        state.notify_auto_nudge_fired(id, line.reason.clone(), debounce_ms);
-    }
+    let held_transport = Arc::clone(&transport);
+    transport.hold_input(Box::new(move |ended| {
+        let look = || {
+            if ended() || stop.load(Ordering::Relaxed) || state.is_shutting_down() {
+                return;
+            }
+            let (exit, report) = held_transport.program_status();
+            if exit.is_some() {
+                return;
+            }
+            if held_transport.user_input_seq() != expected_input_seq {
+                return;
+            }
+            let still_done =
+                report.is_some_and(|report| report.state == State::Done && report.kind.is_none());
+            if !still_done || locked(&engine).asking.contains(&id) {
+                return;
+            }
+            let screen = held_transport
+                .fresh_snapshot()
+                .unwrap_or_else(|_| held_transport.snapshot());
+            let keys = held_transport.last_keys();
+            let now = Instant::now();
+            let (box_check, _) =
+                crate::msg_queue::check_box_state(Program::Claude, &screen, &keys, now, now);
+            if box_check != crate::msg_queue::BoxCheck::Empty {
+                return;
+            }
+            if held_transport
+                .send_control_input(&line.prompt, false)
+                .is_err()
+            {
+                return;
+            }
+            thread::sleep(crate::transport::CONTROL_SUBMIT_DELAY);
+            if ended() || stop.load(Ordering::Relaxed) || state.is_shutting_down() {
+                return;
+            }
+            if held_transport.send_control_input("", true).is_ok() {
+                state.notify_auto_nudge_fired(id, line.reason.clone(), debounce_ms);
+            }
+        };
+        if let Err(place) = guarded(look) {
+            report(id, &place);
+        }
+    }));
 }
 
 /// Asks the judge on a thread of its own, so that a slow one holds up no other
@@ -904,15 +954,24 @@ fn ask_judge(
             return;
         };
         let (_, now) = transport.program_status();
+        let input_seq = transport.user_input_seq();
         let judged = locked(&engine).judged(
             &ticket,
             now.as_ref().map_or(State::Idle, |r| r.state),
             now.as_ref().and_then(|r| r.kind),
-            transport.user_input_seq(),
+            input_seq,
             answer,
         );
         if let Some(line) = judged.line {
-            type_line(&state, id, &line, debounce_ms);
+            type_line(
+                Arc::clone(&state),
+                Arc::clone(&engine),
+                Arc::clone(&stop),
+                id,
+                line,
+                input_seq,
+                debounce_ms,
+            );
         }
         // After the line, whose notice this one takes the place of. Also when
         // nothing could be typed: it comes only once.
@@ -1171,7 +1230,15 @@ fn attach(
                         if let Some(gate) = locked(&worker_type_gate).as_mut() {
                             gate(due_id);
                         }
-                        type_line(&state, due_id, &line, debounce_ms);
+                        type_line(
+                            Arc::clone(&state),
+                            Arc::clone(&worker_engine),
+                            Arc::clone(&worker_stop),
+                            due_id,
+                            line,
+                            current_input_seq,
+                            debounce_ms,
+                        );
                     }
                     Due::Ask(ticket) => ask_judge(
                         &worker_calls,
@@ -1557,15 +1624,16 @@ mod tests {
         let check = |vt: &str| {
             let mut screen = crate::terminal::snapshot_from_vt(80, 12, vt.as_bytes());
             screen.bracketed_paste = true;
-            let parsed = input_box::read(&screen);
+            let parsed = crate::input_box::read(&screen);
             let checked =
                 crate::msg_queue::check_box_state(Program::Claude, &screen, &keys, now, now);
             (parsed, checked)
         };
 
         // Default mode (inline), empty box, 4-space indented status line BELOW with permission row.
-        let inline_with_perm =
-            format!("  effort\r\n{edge}\r\n❯ \r\n{edge}\r\n    my status\r\n  ⏵⏵ auto mode on\x1b[3;3H");
+        let inline_with_perm = format!(
+            "  effort\r\n{edge}\r\n❯ \r\n{edge}\r\n    my status\r\n  ⏵⏵ auto mode on\x1b[3;3H"
+        );
         let r1 = check(&inline_with_perm);
 
         // Fullscreen mode (alternate screen), empty box, 4-space indented status line BELOW.
@@ -1575,12 +1643,14 @@ mod tests {
         let r2 = check(&full_status_below);
 
         // Fullscreen mode (alternate screen), empty box, 4-space indented row ABOVE (where has_menu looks).
-        let full_indented_above =
-            format!("\x1b[?1049h    indented row\r\n{edge}\r\n❯ \r\n{edge}\r\n  ⏵⏵ auto mode on\x1b[3;3H");
+        let full_indented_above = format!(
+            "\x1b[?1049h    indented row\r\n{edge}\r\n❯ \r\n{edge}\r\n  ⏵⏵ auto mode on\x1b[3;3H"
+        );
         let r3 = check(&full_indented_above);
 
         // Default mode (inline), empty box, 4-space indented row BELOW with NO permission row.
-        let inline_no_perm = format!("  effort\r\n{edge}\r\n❯ \r\n{edge}\r\n    indented row\x1b[3;3H");
+        let inline_no_perm =
+            format!("  effort\r\n{edge}\r\n❯ \r\n{edge}\r\n    indented row\x1b[3;3H");
         let r4 = check(&inline_no_perm);
 
         assert_eq!(r1.1, (crate::msg_queue::BoxCheck::Empty, None));

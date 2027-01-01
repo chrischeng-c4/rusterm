@@ -161,7 +161,8 @@ fn working_to_done_with_plain_text_question_auto_nudges_real_pty_after_debounce(
     let deadline = Instant::now() + PATIENCE;
     loop {
         let lines = transport.tail_lines(40).join("\n");
-        if lines.contains("NUDGED:") && lines.contains("AskUserQuestion") {
+        let joined = transport.tail_lines(40).join("");
+        if lines.contains("NUDGED:") && joined.contains("AskUserQuestion") {
             break;
         }
         assert!(
@@ -184,7 +185,7 @@ fn turn_ends(draft: &str) -> String {
     let (work, done) = (told("$GO"), told("$GO.done"));
     format!(
         "{work} printf '\\033]7501;state=working:app=claude-code\\007'; {done} \
-         printf '  effort\\r\\n{edge}\\r\\n❯ {draft}\\0337\\r\\n{edge}\\r\\n  status\\0338'; \
+         printf '\\033[?2004h  effort\\r\\n{edge}\\r\\n❯ {draft}\\0337\\r\\n{edge}\\r\\n  status\\0338'; \
          printf '\\033]7501;state=done:app=claude-code\\007';"
     )
 }
@@ -630,11 +631,7 @@ fn auto_nudge_does_not_count_as_user_input_and_skips_notice_when_not_sent() {
     let id = start_turn(&daemon, &states, &cwd, &g1, "turn-1", &loop_script);
     assert_eq!(fired_rx.recv_timeout(PATIENCE), Ok(id));
     assert_eq!(handle.nudge_count(id), 1);
-    let seq_after = daemon
-        .state()
-        .get_transport(id)
-        .unwrap()
-        .user_input_seq();
+    let seq_after = daemon.state().get_transport(id).unwrap().user_input_seq();
     assert_eq!(seq_after, 0, "Auto-Ask must not increment user_input_seq");
 
     // Second turn finishes with a new transcript turn and no user input.

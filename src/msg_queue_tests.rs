@@ -4361,12 +4361,10 @@ fn claude_empty_box_with_indented_row_is_empty_and_draft_with_menu_waits() {
     );
 
     // Draft with an open menu still waits with the menu reason in both modes.
-    let full_draft_menu = format!(
-        "\x1b[?1049h  ❯ /copy    Copy last\r\n{edge}\r\n❯ /co\r\n{edge}\r\n  on\x1b[3;6H"
-    );
-    let inline_draft_menu = format!(
-        "  effort\r\n{edge}\r\n❯ /co\r\n{edge}\r\n  ❯ /copy    Copy last\x1b[3;6H"
-    );
+    let full_draft_menu =
+        format!("\x1b[?1049h  ❯ /copy    Copy last\r\n{edge}\r\n❯ /co\r\n{edge}\r\n  on\x1b[3;6H");
+    let inline_draft_menu =
+        format!("  effort\r\n{edge}\r\n❯ /co\r\n{edge}\r\n  ❯ /copy    Copy last\x1b[3;6H");
     assert_eq!(
         check(&full_draft_menu),
         (BoxCheck::HasDraft, Some(deliver::Why::Menu.queued_text())),
@@ -4384,7 +4382,10 @@ fn claude_empty_box_with_indented_row_is_empty_and_draft_with_menu_waits() {
     );
     assert_eq!(
         check(&full_empty_stashed),
-        (BoxCheck::HasDraft, Some(deliver::Why::HasDraft.queued_text())),
+        (
+            BoxCheck::HasDraft,
+            Some(deliver::Why::HasDraft.queued_text())
+        ),
         "empty box with stashed draft"
     );
 }
