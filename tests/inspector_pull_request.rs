@@ -210,21 +210,23 @@ fn the_processes_page_asks_nothing() {
         &format!("stty -echo; {agent}; read a; echo moved; read b"),
     );
     window.press("inspector-toggle-btn");
-    window.wait("the pages", |w| w.has("inspector-tab-processes"));
-    window.press("inspector-tab-processes");
+    window.wait("the sections", |w| w.has("inspector-section-processes"));
+    // Fold Overview so PR lookup pauses while Processes is unfolded.
+    window.press("inspector-section-overview");
+    window.press("inspector-section-processes");
 
     checkout(&repo);
     window.enter();
     window.wait("the branch", |w| w.has("info-branch"));
     window.settle(std::time::Duration::from_millis(800));
-    assert_eq!(count(), 0, "the Processes page asked gh");
+    assert_eq!(count(), 0, "a folded Overview asked gh");
     assert!(!window.has("inspector-pr-line"));
 
-    window.press("inspector-tab-overview");
+    window.press("inspector-section-overview");
     window.wait("the pull request line", |w| w.has("inspector-pr-line"));
     assert_eq!(count(), 1, "the Overview asked gh once");
 
-    window.press("inspector-tab-processes");
+    window.press("inspector-section-overview");
     assert!(!window.has("inspector-pr-line"));
     assert!(!window.texts().contains("PULL REQUEST"));
     window.settle(std::time::Duration::from_millis(800));

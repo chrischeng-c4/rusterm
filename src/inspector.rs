@@ -38,8 +38,19 @@ use crate::{
 pub(crate) const WIDTH: f32 = 320.;
 /// The space inside the panel around its parts.
 const PADDING: f32 = 16.;
-/// The width of the parts.
-pub(crate) const CONTENT: f32 = WIDTH - 2. * PADDING;
+/// The width of the parts inside a section card body.
+pub(crate) const CONTENT: f32 = WIDTH - 2. * 8. - 2. * 10.;
+/// The width inside the Inspector header / status line.
+const STATUS_CONTENT: f32 = WIDTH - 2. * PADDING;
+/// Minimum comfortable height for a pinned `Questions` section card when
+/// keeping the outer column non-scrolling.
+const MIN_PINNED_Q_HEIGHT: f32 = 250.;
+/// Height of top bar + tab bar + bottom shortcut bar + gap.
+const WINDOW_CHROME_HEIGHT: f32 = 48. + 40. + 32. + 4.;
+/// Outer horizontal/bottom padding of the sections column (`inspector-539.html`).
+const SECTIONS_PAD: f32 = 8.;
+/// Vertical gap between section cards (`inspector-539.html`).
+const SECTIONS_GAP: f32 = 6.;
 /// Between the icon, the title and the close button.
 const HEADER_GAP: f32 = 10.;
 /// The space between the terminal and the panel.
@@ -408,9 +419,16 @@ pub(crate) fn toggle_button(app: &Rusterm, state: Shared, ui: &Ui) -> V {
         .current()
         .and_then(crate::Workspace::current)
         .is_some_and(|session| process_page::has_waiting_indicator(app, session));
-    let on_questions = shown && app.inspector_page == crate::process_page::InspectorPage::Questions;
+    let questions_visible = shown
+        && app
+            .current()
+            .and_then(crate::Workspace::current)
+            .is_some_and(|session| {
+                process_page::has_questions_section(app, session)
+                    && app.section_open(session, process_page::InspectorSection::Questions)
+            });
     let mut children = vec![art];
-    if waiting && !on_questions {
+    if waiting && !questions_visible {
         let dot = V::new(
             Node::new(Role::Group, "")
                 .id("inspector-waiting-dot")
@@ -656,7 +674,7 @@ fn status_line(app: &Rusterm, session: &Session) -> Option<V> {
             Style::row(),
             // The mono font is 0.6 of its size wide.
             [mono(
-                &one_line(message, ((CONTENT - 24.) / 7.2) as usize - 1),
+                &one_line(message, ((STATUS_CONTENT - 24.) / 7.2) as usize - 1),
                 12.,
                 ON_SURFACE,
             )],
@@ -877,10 +895,16 @@ fn auto_ask(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     group("", Style::row(), [pill, spacer()])
 }
 
-/// The Questions page body inside the Inspector (`docs/inspector-questions.md`).
+/// The Questions section body inside the Inspector (`docs/inspector-questions.md`).
 /// Mounts the live answering panel, read-only origin waiting card, and safe
 /// cancellation notice when present, or the quiet empty card otherwise.
-pub(crate) fn questions_page(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> V {
+pub(crate) fn questions_page(
+    app: &Rusterm,
+    session: &Session,
+    state: Shared,
+    ui: &Ui,
+    grow: bool,
+) -> V {
     let children = if let Some(ask_parts) = crate::ask::panel::view(app, session, state, ui) {
         ask_parts
     } else {
@@ -903,20 +927,29 @@ pub(crate) fn questions_page(app: &Rusterm, session: &Session, state: Shared, ui
         );
         vec![card]
     };
-    V::new(
-        Node::new(Role::Group, "Questions")
-            .id("inspector-questions")
-            .styled(Style::column().gap(10.).grow(1.).clip(true))
-            .shrink_to_fit_width()
-            .shrink_to_fit_height(),
-    )
-    .children(children)
+    let mut style = Style::column().gap(10.).clip(true);
+    style = if grow {
+        style.grow(1.)
+    } else {
+        style.shrink(0.)
+    };
+    let node = Node::new(Role::Group, "Questions")
+        .id("inspector-questions")
+        .styled(style)
+        .shrink_to_fit_width();
+    let node = if grow {
+        node.shrink_to_fit_height()
+    } else {
+        node
+    };
+    V::new(node).children(children)
 }
 
-/// The panel of `session`. A part without data is not there at all. The
-/// header stays; the parts below it scroll in a low window. On the Questions
-/// page the panel mounts outside the outer scroll container so its header and
-/// footer stay pinned while only the question body scrolls.
+/// The panel of `session`. Header and status line stay fixed at the top; below
+/// them sits one column of foldable section cards (`Overview`, `Processes`,
+/// `Questions`). When a question waits and is pinned unfolded with all other
+/// sections folded in a tall enough window, its card fills the space above the
+/// folded headers so its buttons stay visible while only its body scrolls.
 pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> V {
     let tab = tab_of(session, ui);
     let overlay = !app.inspector_fits();
@@ -924,7 +957,14 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
     let content_width = (width - 2. * PADDING).max(0.);
     let head = group(
         "",
-        Style::column().padding(PADDING).shrink(0.),
+        Style::column()
+            .padding_edges(Edges {
+                left: PADDING,
+                right: PADDING,
+                top: 14.,
+                bottom: 10.,
+            })
+            .shrink(0.),
         [header(
             session,
             tab.as_ref(),
@@ -934,58 +974,156 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
             ui,
         )],
     );
-    let mut parts = Vec::new();
-    parts.extend(status_line(app, session));
-    let below_status = parts.len();
-    parts.extend(task(session));
-    parts.extend(subtasks(session));
-    parts.extend(crate::msg_queue_view::section(app, session, state, ui));
-    parts.extend(crate::context_view::parts(app, session));
-    parts.extend(crate::start_claude_view::parts(app, session, state, ui));
-    parts.extend(changes(app, session));
-    parts.extend(resources(app, session));
-    parts.extend(crate::pull_line::section(app, session));
-    if session.tty_parent.is_none() {
-        parts.push(auto_ask(app, state, ui));
+    let status = status_line(app, session);
+    let has_status = status.is_some();
+    let has_detail = session.task_message.is_some();
+    let mut pane_children = vec![head];
+    if let Some(status_view) = status {
+        pane_children.push(group(
+            "",
+            Style::column()
+                .padding_edges(Edges {
+                    left: PADDING,
+                    right: PADDING,
+                    top: 0.,
+                    bottom: 10.,
+                })
+                .shrink(0.),
+            [status_view],
+        ));
     }
-    let mounted_questions = process_page::pages(app, session, state, ui, below_status, &mut parts);
-    let below = Edges {
-        left: PADDING,
-        right: PADDING,
-        bottom: PADDING,
+
+    let order = app.effective_section_order(session);
+    let waiting = process_page::has_waiting_indicator(app, session);
+    let pinned = process_page::pin_key(app, session).is_some();
+    let pinned_q_open = pinned
+        && app.section_open(session, process_page::InspectorSection::Questions)
+        && order.contains(&process_page::InspectorSection::Questions);
+    let has_live_ask = pinned_q_open
+        && (session.asking
+            || session.forwarded_waiting
+            || session
+                .live
+                .is_some_and(|id| app.asks.of(id).is_some() || app.asks.has_tab_panel(id)));
+    let other_open = order
+        .iter()
+        .any(|s| *s != process_page::InspectorSection::Questions && app.section_open(session, *s));
+    let below_count = order
+        .iter()
+        .filter(|s| **s != process_page::InspectorSection::Questions)
+        .count();
+    let head_h = 56.;
+    let status_h = if has_status {
+        if has_detail {
+            86.
+        } else {
+            58.
+        }
+    } else {
+        0.
+    };
+    let avail = (app.window.1 - WINDOW_CHROME_HEIGHT - head_h - status_h - SECTIONS_PAD).max(0.);
+    let below_h = below_count as f32 * process_page::FOLDED_SLOT_HEIGHT;
+    let pin_fixed_layout = has_live_ask && !other_open && avail >= below_h + MIN_PINNED_Q_HEIGHT;
+    let cached_procs = process_page::tab_processes(session, ui);
+
+    let mut cards = Vec::with_capacity(order.len());
+    for section in order {
+        let open = app.section_open(session, section);
+        let is_pinned_q = section == process_page::InspectorSection::Questions && has_live_ask;
+        let grow = is_pinned_q && pin_fixed_layout;
+        let explicit_height =
+            (is_pinned_q && !pin_fixed_layout).then(|| avail.clamp(MIN_PINNED_Q_HEIGHT, 380.));
+        let body = if !open {
+            None
+        } else {
+            match section {
+                process_page::InspectorSection::Overview => {
+                    let mut parts = Vec::new();
+                    parts.extend(task(session));
+                    parts.extend(subtasks(session));
+                    parts.extend(crate::msg_queue_view::section(app, session, state, ui));
+                    parts.extend(crate::context_view::parts(app, session));
+                    parts.extend(crate::start_claude_view::parts(app, session, state, ui));
+                    parts.extend(changes(app, session));
+                    parts.extend(resources(app, session));
+                    parts.extend(crate::pull_line::section(app, session));
+                    if session.tty_parent.is_none() {
+                        parts.push(auto_ask(app, state, ui));
+                    }
+                    Some(group("", Style::column().gap(10.).shrink(0.), parts))
+                }
+                process_page::InspectorSection::Processes => Some(process_page::list(
+                    cached_procs.as_ref(),
+                    process_page::now_us(),
+                )),
+                process_page::InspectorSection::Questions => Some(questions_page(
+                    app,
+                    session,
+                    state,
+                    ui,
+                    grow || explicit_height.is_some(),
+                )),
+            }
+        };
+        cards.push(process_page::section_card(
+            app,
+            session,
+            process_page::CardState {
+                section,
+                open,
+                waiting,
+                pinned,
+                grow,
+                explicit_height,
+                body,
+                tab: cached_procs.as_ref(),
+            },
+            state,
+            ui,
+        ));
+    }
+
+    let pad = Edges {
+        left: SECTIONS_PAD,
+        right: SECTIONS_PAD,
+        bottom: SECTIONS_PAD,
         top: 0.,
     };
-    let pane_children = if let Some((page_row, q_page)) = mounted_questions {
-        parts.push(page_row);
-        let top_block = group("", Style::column().gap(PADDING).shrink(0.), parts);
-        let wrap = Node::new(Role::Group, "")
+    let sections_view = if pin_fixed_layout {
+        let node = Node::new(Role::Group, "Inspector sections")
+            .id("inspector-scroll")
             .styled(
                 Style::column()
-                    .padding_edges(below)
-                    .gap(PADDING)
+                    .padding_edges(pad)
+                    .gap(SECTIONS_GAP)
                     .grow(1.)
                     .clip(true),
             )
             .shrink_to_fit_width()
             .shrink_to_fit_height();
-        vec![head, View::new(wrap).children([top_block, q_page])]
+        View::new(node).children(cards)
     } else {
         let content = group(
             "",
-            Style::column().padding_edges(below).gap(PADDING).shrink(0.),
-            parts,
+            Style::column()
+                .padding_edges(pad)
+                .gap(SECTIONS_GAP)
+                .shrink(0.),
+            cards,
         );
-        let body = Node::new(Role::Group, "Inspector parts")
+        let body = Node::new(Role::Group, "Inspector sections")
             .id("inspector-scroll")
             .styled(Style::column().grow(1.).clip(true))
             .shrink_to_fit_height();
-        let body = View::new(body)
+        View::new(body)
             .children([content])
             .on_scroll_input(|_| None)
             .vertical_touch_scroll()
-            .accessibility_scroll_pages();
-        vec![head, body]
+            .accessibility_scroll_pages()
     };
+    pane_children.push(sections_view);
+
     let pane = Node::new(Role::Group, "Inspector")
         .id("inspector-pane")
         .styled(

@@ -269,9 +269,9 @@ impl Window {
             self.press("inspector-toggle-btn");
         }
         self.shows("inspector-pane");
+        self.shows("inspector-section-questions");
         if !self.has("inspector-questions") {
-            self.shows("inspector-tab-questions");
-            self.press("inspector-tab-questions");
+            self.press("inspector-section-questions");
         }
         self.shows("inspector-questions");
     }
@@ -549,33 +549,37 @@ fn switching_to_questions_focuses_locked_notice_and_blocks_keys_while_unlocked_s
         &asking,
         &[console.session, w1.session, w2.session],
     );
-    window.press("inspector-tab-overview");
+    // Fold Questions and move focus to the terminal.
+    window.press("inspector-section-questions");
     window.focus_id(&console_term);
 
-    // Path B: caller cancels while user is in Overview + terminal -> focus stays on terminal.
-    // Wait on daemon `AskingChanged` so q1's EOF cancellation (and `notice_locked`
-    // insertion for console in `src/ask/window.rs::left`) is guaranteed processed
-    // before switching back to Questions.
+    // Path B: caller cancels while Questions is folded and focus is in terminal ->
+    // focus stays on terminal. Under #539 Rule 6, the next queued question (q2)
+    // unfolds Questions again without stealing focus (and with no waiting dot).
     q1.kill().unwrap();
     q1.wait().unwrap();
     hears(&mut window, &asking, &[console.session, w2.session]);
-    window.shows("inspector-waiting-dot");
+    window.shows("ask-notice");
+    assert!(!window.has("inspector-waiting-dot"));
     assert_eq!(
         window.focused().as_deref(),
         Some(console_term.as_str()),
-        "Path B cancel on Overview must not steal focus from terminal"
+        "Path B cancel while Questions is folded must not steal focus from terminal"
     );
 
-    // Switching back from Overview to Questions while Path B notice_locked is active
-    // must focus `ask-notice` and trap Enter/Space/Tab/digits so q2 cannot be answered.
-    window.press("inspector-tab-questions");
+    // Folding Questions again shows the waiting dot; unfolding it while Path B
+    // notice_locked is active must focus `ask-notice` and trap stray keys so q2
+    // cannot be answered.
+    window.press("inspector-section-questions");
+    window.shows("inspector-waiting-dot");
+    window.press("inspector-section-questions");
     window.shows("ask-notice");
     window.harness.settle(Duration::from_millis(50), LIMIT);
     window.harness.draw();
     assert_eq!(
         window.focused().as_deref(),
         Some("ask-notice"),
-        "switching to Questions with active Path B lock must focus ask-notice"
+        "unfolding Questions with active Path B lock must focus ask-notice"
     );
     window.key(Key::Enter, Modifiers::default());
     window.key(Key::Space, Modifiers::default());
@@ -597,9 +601,9 @@ fn switching_to_questions_focuses_locked_notice_and_blocks_keys_while_unlocked_s
     window.until("q3 shown", |w| {
         w.has("ask-panel") && w.node_text("ask-question") == "Unlocked q?"
     });
-    window.press("inspector-tab-overview");
+    window.press("inspector-section-questions");
     window.focus_id(&console_term);
-    window.press("inspector-tab-questions");
+    window.press("inspector-section-questions");
     window.shows("ask-panel");
     window.harness.settle(Duration::from_millis(50), LIMIT);
     window.harness.draw();

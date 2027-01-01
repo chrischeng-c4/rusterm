@@ -31,7 +31,7 @@ Parts 1 and 2 ship in the same release so no queued message sits unseen. The gat
 
 ## 2. Placement in the 320 px Tab Inspector
 
-Two locations were compared for the 320 px panel (content width 288 px, existing page bar order `Overview` · `Processes` · `Questions` · `Loops` from [inspector-questions.md](inspector-questions.md)):
+Two locations were compared for the 320 px panel (content width 288 px, earlier page bar order `Overview` · `Processes` · `Questions` · `Loops` from [inspector-questions.md](inspector-questions.md), later replaced by foldable sections on 2027-01-01 under #539; waiting messages stay in `Overview` until PR 2 of #539 adds the `Messages` section):
 
 | Option | Location | Trade-off |
 |---|---|---|
@@ -126,8 +126,8 @@ Uses the Rusterm Material Dark tokens from `src/look.rs` (`DIALOG` `#14252c`, `S
 
 ### 6.2 Keyboard and arrival invariants
 
-- Arriving messages **never** steal focus, **never** open a collapsed Inspector, **never** switch tabs or pages, and **never** resize the terminal.
-- Focus order inside Inspector: `Back / Close` → page bar → per-message `Show more / Show less` → (Part 3) steer controls.
+- Arriving messages **never** steal focus, **never** open a collapsed Inspector, **never** switch tabs or unfold sections, and **never** resize the terminal.
+- Focus order inside Inspector: `Back / Close` → section headers → per-message `Show more / Show less` → (Part 3) steer controls.
 - While focus is in the terminal, the queue consumes zero keys.
 - Overlay `Esc` priority (matches `#501`): 1. cancel IME composition → 2. close inline steer confirmation (Part 3) → 3. close overlay and return focus to terminal.
 - Explicit exclusions: no priorities, no replies, no search.

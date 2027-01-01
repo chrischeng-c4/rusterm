@@ -7,8 +7,11 @@ use surface_app::{Key, KeyPress, Modifiers};
 use weave_desktop::testing::Harness;
 
 use crate::process_page::sent::SENT;
-use crate::process_page::{model, InspectorPage};
+use crate::process_page::{
+    model, overview_summary, processes_summary, InspectorSection, InspectorSections,
+};
 use crate::processes::{ProcessRow, RowOrigin, TabProcesses};
+use crate::store::{Saved, SavedInspectorSection};
 use crate::{Program, Rusterm, Session, Status, Workspace};
 
 const NOW: u64 = 1_000_000_000_000;
@@ -141,15 +144,17 @@ fn no_snapshot_and_no_process_give_no_rows() {
 }
 
 #[test]
-fn the_page_is_wanted_only_when_it_is_really_shown() {
+fn the_section_is_wanted_only_when_it_is_really_shown() {
     let mut session = Session::new("~/a", None, Program::Claude, Status::Running);
     let id = session.tab_id.clone();
     session.live = Some(0);
     let mut rusterm = Rusterm::new(vec![Workspace::new("w", vec![session])]);
     rusterm.window = (1280., 800.);
     rusterm.inspector_open = true;
-    assert_eq!(rusterm.process_detail(), None, "Overview");
-    rusterm.inspector_page = InspectorPage::Processes;
+    assert_eq!(rusterm.process_detail(), None, "Overview only");
+    rusterm
+        .inspector_sections
+        .set_open(InspectorSection::Processes, true);
     assert_eq!(rusterm.process_detail(), Some(id));
     for change in [
         |h: &mut Rusterm| h.inspector_open = false,
@@ -162,18 +167,265 @@ fn the_page_is_wanted_only_when_it_is_really_shown() {
         left.workspaces = rusterm.workspaces.clone();
         left.window = rusterm.window;
         left.inspector_open = true;
-        left.inspector_page = InspectorPage::Processes;
+        left.inspector_sections
+            .set_open(InspectorSection::Processes, true);
         change(&mut left);
         assert_eq!(left.process_detail(), None);
     }
 }
 
 #[test]
-fn the_page_is_not_saved() {
+fn inspector_sections_saved_list_handles_missing_unknown_duplicates_and_bad_values() {
+    // Missing field -> default (Overview open, Processes and Questions folded).
+    let missing: Saved =
+        serde_json::from_value(serde_json::json!({ "selected": 0, "workspaces": [] })).unwrap();
+    let sections = InspectorSections::from_saved(&missing.inspector_sections);
+    assert_eq!(
+        sections.order(),
+        vec![
+            InspectorSection::Overview,
+            InspectorSection::Processes,
+            InspectorSection::Questions,
+        ]
+    );
+    assert!(sections.is_open(InspectorSection::Overview));
+    assert!(!sections.is_open(InspectorSection::Processes));
+    assert!(!sections.is_open(InspectorSection::Questions));
+    assert!(sections.to_saved().is_empty(), "default omits field");
+
+    // Unknown id is kept in place and not shown; missing section added at usual place.
+    let raw = vec![
+        SavedInspectorSection {
+            id: "overview".to_owned(),
+            open: false,
+        },
+        SavedInspectorSection {
+            id: "loops".to_owned(),
+            open: true,
+        },
+        SavedInspectorSection {
+            id: "questions".to_owned(),
+            open: true,
+        },
+    ];
+    let with_unknown = InspectorSections::from_saved(&raw);
+    assert_eq!(
+        with_unknown.order(),
+        vec![
+            InspectorSection::Overview,
+            InspectorSection::Processes,
+            InspectorSection::Questions,
+        ]
+    );
+    assert!(!with_unknown.is_open(InspectorSection::Overview));
+    assert!(!with_unknown.is_open(InspectorSection::Processes));
+    assert!(with_unknown.is_open(InspectorSection::Questions));
+    let kept = with_unknown.to_saved();
+    assert_eq!(
+        kept.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        vec!["overview", "processes", "loops", "questions"]
+    );
+    assert!(kept[2].open);
+
+    // Duplicate ids count once (first wins).
+    let dup = vec![
+        SavedInspectorSection {
+            id: "questions".to_owned(),
+            open: true,
+        },
+        SavedInspectorSection {
+            id: "questions".to_owned(),
+            open: false,
+        },
+        SavedInspectorSection {
+            id: "overview".to_owned(),
+            open: false,
+        },
+    ];
+    let deduped = InspectorSections::from_saved(&dup);
+    assert_eq!(
+        deduped.order(),
+        vec![
+            InspectorSection::Questions,
+            InspectorSection::Overview,
+            InspectorSection::Processes,
+        ]
+    );
+    assert!(deduped.is_open(InspectorSection::Questions));
+    assert_eq!(deduped.entries().len(), 3);
+
+    // Missing overview & processes inserts them before questions.
+    let only_q = InspectorSections::from_saved(&[SavedInspectorSection {
+        id: "questions".to_owned(),
+        open: true,
+    }]);
+    assert_eq!(
+        only_q.order(),
+        vec![
+            InspectorSection::Overview,
+            InspectorSection::Processes,
+            InspectorSection::Questions,
+        ]
+    );
+
+    // Unreadable values fall back to first-start state without losing the rest of the file.
+    for bad in [
+        serde_json::json!("oops"),
+        serde_json::json!(42),
+        serde_json::json!(true),
+        serde_json::json!({ "overview": true }),
+        serde_json::json!(null),
+        serde_json::json!([123]),
+        serde_json::json!([{ "id": "overview" }]),
+        serde_json::json!([{ "id": "overview", "open": "yes" }]),
+    ] {
+        let saved: Saved = serde_json::from_value(serde_json::json!({
+            "selected": 3,
+            "inspector_open": true,
+            "inspector_sections": bad,
+            "workspaces": []
+        }))
+        .unwrap();
+        assert_eq!(saved.selected, 3);
+        assert!(saved.inspector_open);
+        assert!(saved.inspector_sections.is_empty());
+    }
+}
+
+#[test]
+fn pinning_reorders_without_saving_supports_transient_fold_and_resets_for_next_question() {
+    let mut s1 = Session::new("~/a", Some("main"), Program::Claude, Status::Running);
+    s1.live = Some(10);
+    s1.path = Some(std::path::PathBuf::from("/made/up"));
+    let mut s2 = Session::new("~/b", Some("dev"), Program::Claude, Status::Running);
+    s2.live = Some(20);
+    let mut rusterm = Rusterm::new(vec![Workspace::new("w", vec![s1.clone(), s2.clone()])]);
+    rusterm.window = (1280., 800.);
+    rusterm.inspector_open = true;
+    rusterm
+        .inspector_sections
+        .set_open(InspectorSection::Processes, true);
+    let saved_before = serde_json::to_string(&rusterm.saved()).unwrap();
+
+    // Pin Q1 on tab 1: Questions moves first and unfolds, others fold, saved unchanged.
+    rusterm.asks.push_test_waiting("tok-1", 10);
+    rusterm.workspaces[0].sessions[0].asking = true;
+    let tab1 = rusterm.workspaces[0].sessions[0].clone();
+    let tab2 = rusterm.workspaces[0].sessions[1].clone();
+    assert_eq!(
+        rusterm.effective_section_order(&tab1),
+        vec![
+            InspectorSection::Questions,
+            InspectorSection::Overview,
+            InspectorSection::Processes,
+        ]
+    );
+    assert!(rusterm.section_open(&tab1, InspectorSection::Questions));
+    assert!(!rusterm.section_open(&tab1, InspectorSection::Overview));
+    assert!(!rusterm.section_open(&tab1, InspectorSection::Processes));
+    assert_eq!(rusterm.counted_folder(), None);
+    assert_eq!(rusterm.process_detail(), None);
+    assert_eq!(
+        serde_json::to_string(&rusterm.saved()).unwrap(),
+        saved_before
+    );
+
+    // Tab 2 (no question) keeps normal saved order & folding.
+    assert_eq!(
+        rusterm.effective_section_order(&tab2),
+        vec![
+            InspectorSection::Overview,
+            InspectorSection::Processes,
+            InspectorSection::Questions,
+        ]
+    );
+    assert!(rusterm.section_open(&tab2, InspectorSection::Overview));
+    assert!(rusterm.section_open(&tab2, InspectorSection::Processes));
+
+    // User folds pinned Questions and unfolds Overview while Q1 waits (still unsaved).
+    assert!(!rusterm.toggle_section(&tab1, InspectorSection::Questions));
+    assert!(rusterm.toggle_section(&tab1, InspectorSection::Overview));
+    assert!(!rusterm.section_open(&tab1, InspectorSection::Questions));
+    assert!(rusterm.section_open(&tab1, InspectorSection::Overview));
+    assert_eq!(
+        rusterm.counted_folder(),
+        Some(std::path::PathBuf::from("/made/up"))
+    );
+    assert_eq!(
+        serde_json::to_string(&rusterm.saved()).unwrap(),
+        saved_before
+    );
+
+    // Second question (tok-2) unfolds Questions again and folds Overview again.
+    rusterm.asks.clear_test_waiting();
+    rusterm.asks.push_test_waiting("tok-2", 10);
+    assert!(rusterm.section_open(&tab1, InspectorSection::Questions));
+    assert!(!rusterm.section_open(&tab1, InspectorSection::Overview));
+
+    // Question ends: saved order and folding return.
+    rusterm.asks.clear_test_waiting();
+    rusterm.workspaces[0].sessions[0].asking = false;
+    rusterm.clear_stale_inspector_pin_overrides();
+    let tab1_after = rusterm.workspaces[0].sessions[0].clone();
+    assert_eq!(
+        rusterm.effective_section_order(&tab1_after),
+        vec![
+            InspectorSection::Overview,
+            InspectorSection::Processes,
+            InspectorSection::Questions,
+        ]
+    );
+    assert!(rusterm.section_open(&tab1_after, InspectorSection::Overview));
+    assert!(rusterm.section_open(&tab1_after, InspectorSection::Processes));
+    assert!(!rusterm.section_open(&tab1_after, InspectorSection::Questions));
+}
+
+#[test]
+fn header_summaries_use_memory_only_and_omit_unknown_values() {
+    let mut session = Session::new("~/a", None, Program::Claude, Status::Running);
+    session.path = Some(std::path::PathBuf::from("/repo"));
+    session.live = Some(0);
+    let mut rusterm = Rusterm::new(vec![Workspace::new("w", vec![session.clone()])]);
+    assert_eq!(overview_summary(&rusterm, &session), None);
+    assert_eq!(processes_summary(&rusterm, &session, None), None);
+
+    session.branch = Some("main".to_owned());
+    assert_eq!(
+        overview_summary(&rusterm, &session).as_deref(),
+        Some("main")
+    );
+    rusterm.changes.insert(
+        std::path::PathBuf::from("/repo"),
+        crate::inspector::Changes {
+            files: 3,
+            additions: 10,
+            deletions: 2,
+        },
+    );
+    assert_eq!(
+        overview_summary(&rusterm, &session).as_deref(),
+        Some("main · 3 files")
+    );
+
+    let empty = tab(false, Vec::new());
+    assert_eq!(processes_summary(&rusterm, &session, Some(&empty)), None);
+    let two = tab(false, vec![row(1, 1, ""), row(2, 2, "")]);
+    assert_eq!(
+        processes_summary(&rusterm, &session, Some(&two)).as_deref(),
+        Some("2")
+    );
+}
+
+#[test]
+fn folding_state_is_saved() {
     let mut rusterm = Rusterm::new(vec![Workspace::new("w", Vec::new())]);
     let before = serde_json::to_string(&rusterm.saved()).unwrap();
-    rusterm.inspector_page = InspectorPage::Processes;
-    assert_eq!(serde_json::to_string(&rusterm.saved()).unwrap(), before);
+    rusterm
+        .inspector_sections
+        .set_open(InspectorSection::Processes, true);
+    let after = serde_json::to_string(&rusterm.saved()).unwrap();
+    assert_ne!(after, before);
+    assert!(after.contains("inspector_sections"));
 }
 
 /// Building the words of 200 rows. Run: cargo test --release --lib
@@ -230,18 +482,11 @@ impl Live {
         Self(harness)
     }
 
-    /// The font weight of the words of the node `id`.
-    fn weight(&self, id: &str) -> u16 {
+    /// The expanded state of the section header `id`.
+    fn expanded(&self, id: &str) -> Option<bool> {
         let dom = self.0.runtime().dom();
-        let mut left = vec![dom.by_id(id).unwrap()];
-        while let Some(node) = left.pop() {
-            let data = dom.get(node).unwrap();
-            if data.text_value().is_some() {
-                return data.style().text_style().weight;
-            }
-            left.extend(dom.children(node));
-        }
-        panic!("no words in {id}");
+        let node = dom.by_id(id)?;
+        dom.get(node).ok()?.expanded_state()
     }
 
     fn has(&self, id: &str) -> bool {
@@ -285,29 +530,29 @@ impl Live {
         SENT.with(|sent| sent.borrow().last().cloned().flatten())
     }
 
-    /// An agent tab with the Processes page open.
+    /// An agent tab with the Processes section unfolded.
     fn on_the_page() -> Self {
         let script = "stty -echo; \
             printf '\\033]7501;state=working:app=claude-code\\033\\\\'; read a; \
             printf '\\033]7501;state=clear\\033\\\\'; read b";
         let mut live = Self::open(script);
         live.press("inspector-toggle-btn");
-        live.wait("inspector-tab-processes", true);
-        assert_eq!(live.sent(), None, "Overview");
-        live.press("inspector-tab-processes");
+        live.wait("inspector-section-processes", true);
+        assert_eq!(live.sent(), None, "Processes starts folded");
+        live.press("inspector-section-processes");
         assert!(live.has("inspector-processes"));
-        assert!(live.sent().is_some(), "asked while the page is shown");
+        assert!(live.sent().is_some(), "asked while the section is open");
         live
     }
 }
 
 #[test]
-fn another_page_and_a_closed_or_narrow_inspector_ask_for_nothing() {
+fn folded_section_and_a_closed_or_narrow_inspector_ask_for_nothing() {
     let mut live = Live::on_the_page();
     let asked = live.sent();
-    live.press("inspector-tab-overview");
-    assert_eq!(live.sent(), None, "other page");
-    live.press("inspector-tab-processes");
+    live.press("inspector-section-processes");
+    assert_eq!(live.sent(), None, "folded");
+    live.press("inspector-section-processes");
     assert_eq!(live.sent(), asked);
     live.press("inspector-close-btn");
     assert_eq!(live.sent(), None, "closed");
@@ -326,7 +571,7 @@ fn another_tab_or_workspace_and_a_closed_tab_follow_the_shown_tab() {
     let mut live = Live::on_the_page();
     let first = live.sent();
     live.chord("t");
-    live.wait("inspector-tab-processes", true);
+    live.wait("inspector-section-processes", true);
     let second = live.sent();
     assert!(second.is_some() && second != first, "{first:?} {second:?}");
     live.press("session-0");
@@ -360,15 +605,15 @@ fn another_workspace_asks_for_its_own_tab_and_a_shell_there_for_nothing() {
     let script = script.replace("$MARK", folder.join("first").to_str().unwrap());
     let mut live = Live::open_kept(script.leak(), Some(file));
     live.press("inspector-toggle-btn");
-    live.wait("inspector-tab-processes", true);
-    live.press("inspector-tab-processes");
+    live.wait("inspector-section-processes", true);
+    live.press("inspector-section-processes");
     let first = live.sent();
     assert!(first.is_some());
     live.key(Key::ArrowDown, true);
-    live.wait("inspector-tab-processes", false);
+    live.wait("inspector-section-processes", false);
     assert_eq!(live.sent(), None, "a shell in the other workspace");
     live.key(Key::ArrowUp, true);
-    live.wait("inspector-tab-processes", true);
+    live.wait("inspector-section-processes", true);
     assert_eq!(live.sent(), first, "the choice is kept");
     drop(live);
     let _ = std::fs::remove_dir_all(folder);
@@ -378,17 +623,17 @@ fn another_workspace_asks_for_its_own_tab_and_a_shell_there_for_nothing() {
 fn an_agent_that_ends_makes_the_tab_a_shell_and_keeps_the_choice() {
     let mut live = Live::on_the_page();
     live.key(Key::Enter, false);
-    live.wait("inspector-tab-processes", false);
+    live.wait("inspector-section-processes", false);
     assert!(!live.has("inspector-processes"));
     assert_eq!(live.sent(), None);
 }
 
 #[test]
-fn the_open_page_is_drawn_in_the_medium_weight_and_the_other_is_not() {
+fn section_headers_report_disclosure_expanded_state() {
     let mut live = Live::on_the_page();
-    assert_eq!(live.weight("inspector-tab-processes"), 500);
-    assert_eq!(live.weight("inspector-tab-overview"), 400);
-    live.press("inspector-tab-overview");
-    assert_eq!(live.weight("inspector-tab-overview"), 500);
-    assert_eq!(live.weight("inspector-tab-processes"), 400);
+    assert_eq!(live.expanded("inspector-section-processes"), Some(true));
+    assert_eq!(live.expanded("inspector-section-overview"), Some(true));
+    live.press("inspector-section-overview");
+    assert_eq!(live.expanded("inspector-section-overview"), Some(false));
+    assert_eq!(live.expanded("inspector-section-processes"), Some(true));
 }

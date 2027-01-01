@@ -267,9 +267,9 @@ impl Window {
             self.press("inspector-toggle-btn");
         }
         self.shows("inspector-pane");
+        self.shows("inspector-section-questions");
         if !self.has("inspector-questions") {
-            self.shows("inspector-tab-questions");
-            self.press("inspector-tab-questions");
+            self.press("inspector-section-questions");
         }
         self.shows("inspector-questions");
     }
