@@ -1183,6 +1183,8 @@ pub(crate) fn left(shared: Shared, sessions: &Rc<Sessions>, params: &Value) {
 /// The control server finished writing an `asked_back` or `stopped` result
 /// to the caller's socket (#537). Shows the sent note and records `stopped` for
 /// Auto-Ask only when `written` is true; otherwise shows the left notice.
+/// When the question moved behind another one while pending, removes only it
+/// without touching `notice_locked`, `fresh`, or focus on the front question.
 pub(crate) fn sent(shared: Shared, sessions: &Rc<Sessions>, params: &Value) {
     let token = params[TOKEN].as_str().unwrap_or_default().to_owned();
     let written = params["written"] == true;
@@ -1197,51 +1199,78 @@ pub(crate) fn sent(shared: Shared, sessions: &Rc<Sessions>, params: &Value) {
         else {
             return;
         };
+        let id = h.asks.waiting[at].answering;
+        let was_front = h.asks.of(id).is_some_and(|w| w.token == token);
         let mut one = h.asks.waiting.remove(at);
         let pending = one.pending_send.take().expect("pending_send");
-        let id = one.answering;
         let origin = one.origin;
-        let mut outcome_seq = None;
-        if written {
-            if pending.outcome == Outcome::Stopped {
-                h.asks.stopped.insert(origin, pending.origin_input_seq);
+        let mut outcome_target = None;
+        if was_front {
+            if written {
+                if pending.outcome == Outcome::Stopped {
+                    h.asks.stopped.insert(origin, pending.origin_input_seq);
+                }
+                h.asks.count += 1;
+                let out_seq = h.asks.count;
+                h.asks.answered.remove(&id);
+                h.asks.outcome.insert(id, (out_seq, pending.outcome));
+                h.asks.notice_locked.remove(&id);
+                outcome_target = Some((id, out_seq));
+            } else {
+                h.asks.keep(&one, false);
+                if h.asks.of(id).is_some() || origin != id {
+                    h.asks.notice_locked.insert(id);
+                }
             }
-            h.asks.count += 1;
-            let out_seq = h.asks.count;
-            h.asks.answered.remove(&id);
-            h.asks.outcome.insert(id, (out_seq, pending.outcome));
-            h.asks.notice_locked.remove(&id);
-            outcome_seq = Some(out_seq);
+            mark(h, id);
+            if origin != id {
+                mark(h, origin);
+            }
+            next = h.asks.freshen(id);
+            done = Some((id, pending.key, outcome_target, written, true));
         } else {
-            h.asks.keep(&one, false);
-            if h.asks.of(id).is_some() || origin != id {
-                h.asks.notice_locked.insert(id);
+            // Moved behind another question while pending: remove only it and
+            // place the outcome/notice on `origin` (when distinct) so the
+            // unrelated front question, its lock, freshness, and focus stay untouched.
+            if written {
+                if pending.outcome == Outcome::Stopped {
+                    h.asks.stopped.insert(origin, pending.origin_input_seq);
+                }
+                if origin != id {
+                    h.asks.count += 1;
+                    let out_seq = h.asks.count;
+                    h.asks.outcome.insert(origin, (out_seq, pending.outcome));
+                    outcome_target = Some((origin, out_seq));
+                    mark(h, origin);
+                }
+            } else if origin != id {
+                h.asks.keep_on(origin, &one, false);
+                mark(h, origin);
+            } else {
+                h.asks.keep(&one, false);
             }
+            done = Some((id, pending.key, outcome_target, written, false));
         }
-        mark(h, id);
-        if origin != id {
-            mark(h, origin);
-        }
-        next = h.asks.freshen(id);
-        done = Some((id, pending.key, outcome_seq, written));
     });
-    let Some((id, key, outcome_seq, written)) = done else {
+    let Some((id, key, outcome_target, written, was_front)) = done else {
         return;
     };
     for woken in take_news(shared) {
         sessions.wake(woken);
     }
-    if written {
-        if let Some(key) = key {
-            sessions.focus_after_key(id, key);
+    if was_front {
+        if written {
+            if let Some(key) = key {
+                sessions.focus_after_key(id, key);
+            } else {
+                sessions.focus(Some(id));
+            }
         } else {
-            sessions.focus(Some(id));
+            sessions.focus_node("ask-notice");
         }
-    } else {
-        sessions.focus_node("ask-notice");
     }
-    if let Some(seq) = outcome_seq {
-        sessions.after(id, seq, ANSWERED);
+    if let Some((target, seq)) = outcome_target {
+        sessions.after(target, seq, ANSWERED);
     }
     if let Some(line) = next {
         sessions.after(id, line, FRESH);
@@ -3961,16 +3990,31 @@ mod tests {
         });
         app.asks.waiting.push(front);
         app.asks.waiting.push(behind);
+        app.asks
+            .notices
+            .insert(1, vec!["Earlier cancelled question".to_owned()]);
         app.asks.notice_locked.insert(1);
-        let (mut harness, state, sessions) = open_ask_harness(app);
+        let (mut harness, state, sessions) = open_active_panel_harness(app);
+        assert!(
+            harness.runtime().dom().by_id("ask-notice").is_some(),
+            "locked notice must be rendered"
+        );
         harness.runtime_mut().queue().focus("ask-notice");
-        let _ = harness.runtime_mut().flush();
+        harness.runtime_mut().flush().expect("flush focus");
+        harness.draw();
+        assert_eq!(
+            harness.runtime().focused(),
+            Some("ask-notice"),
+            "precondition: focus starts on locked ask-notice"
+        );
 
         sent(
             state,
             &sessions,
             &json!({ TOKEN: "q-behind", "written": true }),
         );
+        harness.runtime_mut().flush().expect("flush after sent");
+        harness.draw();
 
         state.0.with(|h| {
             assert_eq!(h.asks.of(1).map(|w| w.token.as_str()), Some("q-front"));
@@ -3991,7 +4035,7 @@ mod tests {
                 "stopped suppression must still be recorded on origin 2"
             );
             assert!(
-                h.asks.outcome.get(&1).is_none(),
+                !h.asks.outcome.contains_key(&1),
                 "console 1 must not show outcome over unrelated front question"
             );
             assert_eq!(
@@ -4000,5 +4044,55 @@ mod tests {
                 "origin 2 receives the stopped note"
             );
         });
+        assert_eq!(
+            harness.runtime().focused(),
+            Some("ask-notice"),
+            "focus must stay on locked ask-notice"
+        );
+
+        // Case 2: written=false for a non-front question puts notice on origin 2
+        // without locking or freshening console 1's front question.
+        let ws2 = crate::Workspace::new(
+            "proj",
+            vec![
+                live_tab("/tmp/c", Some("console"), 1),
+                live_tab("/tmp/w", Some("worker"), 2),
+            ],
+        );
+        let mut app2 = Rusterm::new(vec![ws2]);
+        let (front2, _rx_f2) = make_waiting_rx("q-front2", 1, 1);
+        let (mut behind2, _rx_b2) = make_waiting_rx("q-behind2", 2, 1);
+        behind2.pending_send = Some(PendingSend {
+            outcome: Outcome::AskedBack,
+            origin_input_seq: 0,
+            key: Some(RepeatKey::Enter),
+        });
+        app2.asks.waiting.push(front2);
+        app2.asks.waiting.push(behind2);
+        let (mut harness2, state2, sessions2) = open_active_panel_harness(app2);
+        harness2.runtime_mut().queue().focus("ask-option-0");
+        harness2.runtime_mut().flush().expect("flush focus");
+        harness2.draw();
+        assert_eq!(harness2.runtime().focused(), Some("ask-option-0"));
+        sent(
+            state2,
+            &sessions2,
+            &json!({ TOKEN: "q-behind2", "written": false }),
+        );
+        harness2.runtime_mut().flush().expect("flush after sent");
+        harness2.draw();
+        state2.0.with(|h| {
+            assert_eq!(h.asks.of(1).map(|w| w.token.as_str()), Some("q-front2"));
+            assert!(h.asks.of(1).unwrap().fresh.is_none());
+            assert!(!h.asks.notice_locked.contains(&1));
+            assert!(!h.asks.notices.contains_key(&1));
+            assert!(h.asks.notices.contains_key(&2));
+            assert!(h.asks.waiting.iter().all(|w| w.token != "q-behind2"));
+        });
+        assert_eq!(
+            harness2.runtime().focused(),
+            Some("ask-option-0"),
+            "focus must stay on front question option after written=false"
+        );
     }
 }

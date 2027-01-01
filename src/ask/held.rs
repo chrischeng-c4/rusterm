@@ -6,7 +6,7 @@ use std::io::{BufRead, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -22,7 +22,7 @@ pub(crate) const TOKEN: &str = "_ask";
 /// question.
 const LOOK: Duration = Duration::from_millis(250);
 
-    pub(crate) fn hold<S>(
+pub(crate) fn hold<S>(
     stream: &UnixStream,
     reader: &mut impl BufRead,
     request: ControlRequest,
@@ -45,10 +45,29 @@ const LOOK: Duration = Duration::from_millis(250);
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriterState {
+    Waiting,
+    Writing,
+    Done(WriterOutcome),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriterOutcome {
+    Left,
+    Finished { notify: bool, written: bool },
+}
+
+struct HoldSync {
+    caller_left: bool,
+    state: WriterState,
+}
+
 #[cfg(test)]
 #[derive(Default)]
 struct HoldHooks {
     after_write: Option<Box<dyn FnOnce() + Send>>,
+    after_left_check: Option<Box<dyn FnOnce() + Send>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -71,7 +90,8 @@ fn hold_with_hooks<S>(
     params.insert(TOKEN.into(), token.clone().into());
     let id = request.id.clone();
     // The first message says that the window has the question, or why not; the
-    // second one is the answer.
+    // second one is the answer. Keep `reply` solely owned by the window so
+    // dropping it (window close / exit) disconnects `answers.recv()` at once.
     let (reply, answers) = mpsc::sync_channel::<ControlResponse>(2);
     let call = Call::default();
     dispatch(ControlEnvelope {
@@ -126,21 +146,57 @@ fn hold_with_hooks<S>(
     let Ok(out) = stream.try_clone() else {
         return left(id, false);
     };
-    let (sent_tx, sent_rx) = mpsc::sync_channel::<(bool, bool)>(1);
+    let sync = Arc::new((
+        Mutex::new(HoldSync {
+            caller_left: false,
+            state: WriterState::Waiting,
+        }),
+        Condvar::new(),
+    ));
+    let writer_sync = Arc::clone(&sync);
     let writer = std::thread::Builder::new()
         .name("rusterm-ask".into())
         .spawn(move || {
-            if let Ok(answer) = answers.recv() {
-                let notify = answer.result.as_ref().is_some_and(|r| {
-                    r["result"] == "asked_back"
-                        || (r["result"] == "not_answered" && r["reason"] == "stopped")
-                });
-                let written = write(&out, &answer).is_ok();
-                #[cfg(test)]
-                if let Some(after_write) = hooks.after_write {
-                    after_write();
+            let received = answers.recv();
+            let outcome = match received {
+                Ok(answer) if answer.ok => {
+                    let notify = answer.result.as_ref().is_some_and(|r| {
+                        r["result"] == "asked_back"
+                            || (r["result"] == "not_answered" && r["reason"] == "stopped")
+                    });
+                    let proceed = {
+                        let mut guard =
+                            writer_sync.0.lock().unwrap_or_else(PoisonError::into_inner);
+                        if guard.caller_left {
+                            false
+                        } else {
+                            guard.state = WriterState::Writing;
+                            true
+                        }
+                    };
+                    if !proceed {
+                        let _ = out.shutdown(Shutdown::Both);
+                        return;
+                    }
+                    #[cfg(test)]
+                    if let Some(after_left_check) = hooks.after_left_check {
+                        after_left_check();
+                    }
+                    let written = write(&out, &answer).is_ok();
+                    #[cfg(test)]
+                    if let Some(after_write) = hooks.after_write {
+                        after_write();
+                    }
+                    WriterOutcome::Finished { notify, written }
                 }
-                let _ = sent_tx.send((notify, written));
+                Ok(_) | Err(_) => WriterOutcome::Left,
+            };
+            {
+                let mut guard = writer_sync.0.lock().unwrap_or_else(PoisonError::into_inner);
+                if matches!(guard.state, WriterState::Waiting | WriterState::Writing) {
+                    guard.state = WriterState::Done(outcome);
+                    writer_sync.1.notify_all();
+                }
             }
             // Ends the read below. A window that ends drops the question.
             let _ = out.shutdown(Shutdown::Both);
@@ -156,8 +212,36 @@ fn hold_with_hooks<S>(
         let keep = read.min(super::client::BACK.len().saturating_sub(said.len()));
         said.extend_from_slice(&more[..keep]);
     }
-    match sent_rx.try_recv() {
-        Ok((true, written)) => {
+    // Synchronize with the writer before dispatching:
+    // - If it has not started writing yet, mark `caller_left` and emit `ask.left`
+    //   without waiting on `answers.recv()`.
+    // - If it is already writing, wait for its final decision so a caller that
+    //   reads one line and closes immediately still reports `ask.sent`.
+    let outcome = {
+        let mut guard = sync.0.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.caller_left = true;
+        match guard.state {
+            WriterState::Waiting => {
+                guard.state = WriterState::Done(WriterOutcome::Left);
+                WriterOutcome::Left
+            }
+            WriterState::Writing => {
+                while matches!(guard.state, WriterState::Writing) {
+                    guard = sync.1.wait(guard).unwrap_or_else(PoisonError::into_inner);
+                }
+                match guard.state {
+                    WriterState::Done(outcome) => outcome,
+                    WriterState::Waiting | WriterState::Writing => unreachable!(),
+                }
+            }
+            WriterState::Done(outcome) => outcome,
+        }
+    };
+    match outcome {
+        WriterOutcome::Finished {
+            notify: true,
+            written,
+        } => {
             let (reply, _) = mpsc::sync_channel(1);
             dispatch(ControlEnvelope {
                 request: ControlRequest {
@@ -170,7 +254,9 @@ fn hold_with_hooks<S>(
                 call: Call::default(),
             });
         }
-        Ok((false, _)) | Err(_) => left(id, said == super::client::BACK),
+        WriterOutcome::Finished { notify: false, .. } | WriterOutcome::Left => {
+            left(id, said == super::client::BACK)
+        }
     }
 }
 
@@ -357,9 +443,10 @@ mod tests {
         let handle = std::thread::spawn(move || {
             let dispatch = move |env: ControlEnvelope| {
                 if env.request.method == super::super::METHOD {
-                    let _ = env
-                        .reply
-                        .try_send(ControlResponse::ok(json!(10), json!({ "state": "waiting" })));
+                    let _ = env.reply.try_send(ControlResponse::ok(
+                        json!(10),
+                        json!({ "state": "waiting" }),
+                    ));
                     let _ = reply_tx.send(env.reply);
                 }
                 let _ = events_tx.send((env.request.method, env.request.params));
@@ -377,6 +464,7 @@ mod tests {
                         let _ = wrote_tx.send(());
                         let _ = release_rx.recv();
                     })),
+                    after_left_check: None,
                 },
             );
         });
@@ -386,7 +474,9 @@ mod tests {
         let reply = reply_rx.recv().expect("reply");
         let _ = reply.try_send(ControlResponse::ok(json!(10), super::super::stopped()));
         // Wait until writer finished writing to the socket, then pause it before notifying.
-        wrote_rx.recv_timeout(Duration::from_secs(2)).expect("wrote");
+        wrote_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wrote");
         // Client reads the line and closes immediately while writer is still paused!
         line.clear();
         cr.read_line(&mut line).expect("stopped");
@@ -403,5 +493,159 @@ mod tests {
             "caller read line and closed while writer paused before notify: must report ask.sent, got {events:?}"
         );
         assert_eq!(events[1].1["written"], json!(true));
+    }
+
+    #[test]
+    fn held_forced_order_write_failure_reports_sent_written_false() {
+        let (server, client) = UnixStream::pair().expect("pair");
+        let mut reader = BufReader::new(server.try_clone().expect("clone"));
+        let (events_tx, events_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let (checked_tx, checked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let req = ControlRequest {
+            id: json!(11),
+            method: super::super::METHOD.into(),
+            params: json!({}),
+        };
+        let shutdown = AtomicBool::new(false);
+        let handle = std::thread::spawn(move || {
+            let dispatch = move |env: ControlEnvelope| {
+                if env.request.method == super::super::METHOD {
+                    let _ = env.reply.try_send(ControlResponse::ok(
+                        json!(11),
+                        json!({ "state": "waiting" }),
+                    ));
+                    let _ = reply_tx.send(env.reply);
+                }
+                let _ = events_tx.send((env.request.method, env.request.params));
+            };
+            hold_with_hooks(
+                &server,
+                &mut reader,
+                req,
+                &dispatch,
+                &shutdown,
+                Duration::from_secs(2),
+                (),
+                HoldHooks {
+                    after_write: None,
+                    after_left_check: Some(Box::new(move || {
+                        let _ = checked_tx.send(());
+                        let _ = release_rx.recv();
+                    })),
+                },
+            );
+        });
+        let mut cr = BufReader::new(client);
+        let mut line = String::new();
+        cr.read_line(&mut line).expect("waiting");
+        let reply = reply_rx.recv().expect("reply");
+        let _ = reply.try_send(ControlResponse::ok(json!(11), super::super::stopped()));
+        // Writer saw caller_left=false; now drop the client socket so write fails.
+        checked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("checked");
+        drop(cr);
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = release_tx.send(());
+        handle.join().expect("hold join");
+        let events: Vec<_> = events_rx.try_iter().collect();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[1].0, super::super::SENT);
+        assert_eq!(events[1].1["written"], json!(false));
+    }
+
+    #[test]
+    fn held_caller_closes_without_result_and_window_drop_both_end_cleanly_with_left() {
+        // 1. Caller closes with no result sent: reader wakes writer via cancel_tx and dispatches ask.left.
+        {
+            let (server, client) = UnixStream::pair().expect("pair");
+            let mut reader = BufReader::new(server.try_clone().expect("clone"));
+            let (events_tx, events_rx) = mpsc::channel();
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let req = ControlRequest {
+                id: json!(12),
+                method: super::super::METHOD.into(),
+                params: json!({}),
+            };
+            let shutdown = AtomicBool::new(false);
+            let handle = std::thread::spawn(move || {
+                let dispatch = move |env: ControlEnvelope| {
+                    if env.request.method == super::super::METHOD {
+                        let _ = env.reply.try_send(ControlResponse::ok(
+                            json!(12),
+                            json!({ "state": "waiting" }),
+                        ));
+                        let _ = reply_tx.send(env.reply);
+                    }
+                    let _ = events_tx.send((env.request.method, env.request.params));
+                };
+                hold(
+                    &server,
+                    &mut reader,
+                    req,
+                    &dispatch,
+                    &shutdown,
+                    Duration::from_secs(2),
+                    (),
+                );
+            });
+            let mut cr = BufReader::new(client);
+            let mut line = String::new();
+            cr.read_line(&mut line).expect("waiting");
+            // Keep `_reply` alive (simulating window hasn't dropped it yet) and close client.
+            let _reply = reply_rx.recv().expect("reply");
+            drop(cr);
+            handle
+                .join()
+                .expect("hold must not hang when caller leaves");
+            let events: Vec<_> = events_rx.try_iter().collect();
+            assert_eq!(events.len(), 2, "{events:?}");
+            assert_eq!(events[1].0, super::super::LEFT);
+        }
+
+        // 2. Window drops reply sender: writer wakes with Disconnected, shuts down socket, dispatches ask.left.
+        {
+            let (server, client) = UnixStream::pair().expect("pair");
+            let mut reader = BufReader::new(server.try_clone().expect("clone"));
+            let (events_tx, events_rx) = mpsc::channel();
+            let req = ControlRequest {
+                id: json!(13),
+                method: super::super::METHOD.into(),
+                params: json!({}),
+            };
+            let shutdown = AtomicBool::new(false);
+            let handle = std::thread::spawn(move || {
+                let dispatch = move |env: ControlEnvelope| {
+                    if env.request.method == super::super::METHOD {
+                        let _ = env.reply.try_send(ControlResponse::ok(
+                            json!(13),
+                            json!({ "state": "waiting" }),
+                        ));
+                        // Immediately drop `env.reply` (simulating window closing).
+                    }
+                    let _ = events_tx.send((env.request.method, env.request.params));
+                };
+                hold(
+                    &server,
+                    &mut reader,
+                    req,
+                    &dispatch,
+                    &shutdown,
+                    Duration::from_secs(2),
+                    (),
+                );
+            });
+            let mut cr = BufReader::new(client);
+            let mut line = String::new();
+            cr.read_line(&mut line).expect("waiting");
+            handle
+                .join()
+                .expect("hold must exit when window drops reply");
+            let events: Vec<_> = events_rx.try_iter().collect();
+            assert_eq!(events.len(), 2, "{events:?}");
+            assert_eq!(events[1].0, super::super::LEFT);
+        }
     }
 }
