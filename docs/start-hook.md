@@ -30,6 +30,15 @@ the channel data folder, without calling the window or touching user settings:
 - Full paths are used for system tools (`/bin/rm`, `/bin/cat`) so a tab's `PATH` cannot hijack them.
 - `rustermd` and Rush need no changes. Tabs started before the update, older agents, and disabled hooks have no files and wait as before.
 
+Measured with a release build on macOS (1 warm-up run, 20 timed runs each):
+
+| Hook | Median | Min | Max |
+|---|---|---|---|
+| Claude Code `UserPromptSubmit` (`start`) | 7.63 ms | 6.69 ms | 9.56 ms |
+| Claude Code `Stop` (`stop`) | 8.68 ms | 8.44 ms | 9.36 ms |
+| `agy` `PreInvocation` (`start`) | 8.72 ms | 8.34 ms | 9.45 ms |
+| `agy` `Stop` (`stop`) | 8.55 ms | 8.35 ms | 9.16 ms |
+
 ## How the hook comes in
 
 | Agent | What brings it in | Who adds it |

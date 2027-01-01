@@ -140,6 +140,8 @@ pub enum Command {
     },
     /// The hook of an agent's own question tool (#469), with what follows it.
     AskHook(Vec<String>),
+    /// Turn-boundary hook for background-work handover (#567).
+    TurnHook(Vec<String>),
     Help(HelpTopic),
     Pipeline(Vec<String>),
     Tty(Vec<String>),
@@ -316,6 +318,7 @@ fn execute_parsed<W: Write, E: Write>(
         Ok(Command::AskHook(args)) => {
             crate::ask::hook::run(socket, &args, &mut io::stdin().lock(), stdout)
         }
+        Ok(Command::TurnHook(args)) => crate::turn_over::run_cli(&args, &mut io::stdin().lock()),
         Ok(Command::Ask { timeout, to }) => crate::ask::run_cli(
             socket,
             timeout,
@@ -821,6 +824,7 @@ pub fn parse_command(
         "mcp" => Some(parse_mcp(rest)),
         "ask" => Some(parse_ask(rest)),
         "ask-hook" => Some(Ok(Command::AskHook(rest.to_vec()))),
+        "turn-hook" => Some(Ok(Command::TurnHook(rest.to_vec()))),
         "profile" => Some(parse_profile(rest)),
         "agent" => Some(parse_agent(rest)),
         "config" => Some(parse_config(rest)),

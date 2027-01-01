@@ -554,7 +554,18 @@ fn hook_script_handles_claude_and_agy_orders_bad_input_and_missing_binary() {
         &script_dst,
     )
     .unwrap();
-    let exe = std::env::current_exe().unwrap();
+    // Non-recursive stand-in executable so lib tests never re-exec the test runner.
+    let stub_log = root.join("stub.log");
+    let stub_exe = root.join("rusterm-stub");
+    fs::write(
+        &stub_exe,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            stub_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&stub_exe, fs::Permissions::from_mode(0o755)).unwrap();
 
     let run = |event: &str, agent: &str, input: &[u8], env: &[(&str, &str)]| {
         let mut child = Command::new("/bin/sh")
@@ -574,15 +585,23 @@ fn hook_script_handles_claude_and_agy_orders_bad_input_and_missing_binary() {
         String::from_utf8(out.stdout).unwrap()
     };
 
-    let exe_str = exe.to_str().unwrap();
+    let exe_str = stub_exe.to_str().unwrap();
     let base_env = [
         ("RUSTERM_SESSION_ID", "42"),
         ("RUSTERM_SOCKET", "/tmp/fake.sock"),
         ("RUSTERM_ASK_HOOK", exe_str),
     ];
 
-    // Outside Rusterm tab / RUSTERM_AGENT_CONTEXT=0 -> no file, silent for claude, {} for agy.
-    assert_eq!(run("stop", "claude", br#"{"background_tasks":[{"type":"shell"}]}"#, &[]), "");
+    // Outside Rusterm tab / RUSTERM_AGENT_CONTEXT=0 -> stub never called, silent for claude, {} for agy.
+    assert_eq!(
+        run(
+            "stop",
+            "claude",
+            br#"{"background_tasks":[{"type":"shell"}]}"#,
+            &[]
+        ),
+        ""
+    );
     assert_eq!(
         run(
             "stop",
@@ -593,34 +612,35 @@ fn hook_script_handles_claude_and_agy_orders_bad_input_and_missing_binary() {
         .trim(),
         "{}"
     );
-    assert!(fs::read_dir(&turn_dir).unwrap().next().is_none());
-
-    // Claude start -> silent, creates 0600 .start file without RUSTERM_START_HOOK.
-    assert_eq!(run("start", "claude", b"ignored", &base_env), "");
-    let entries: Vec<_> = fs::read_dir(&turn_dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
     assert!(
-        entries.iter().any(|n| n.starts_with("42-") && n.ends_with(".start")),
-        "expected .start file, got {entries:?}"
+        !stub_log.exists(),
+        "must not run outside a Rusterm tab or with context=0"
     );
 
-    // Words inside message text must never trigger .over.
-    let spoof = json!({
-        "message": r#"{"background_tasks":[{"type":"shell"}],"fullyIdle":false}"#,
-        "background_tasks": [],
-    })
-    .to_string();
-    assert_eq!(run("stop", "claude", spoof.as_bytes(), &base_env), "");
-    let overs = || {
-        fs::read_dir(&turn_dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.ends_with(".over"))
-            .collect::<Vec<_>>()
-    };
-    assert!(overs().is_empty(), "spoofed message text must not write .over");
+    // Claude start -> silent, dispatches turn-hook without RUSTERM_START_HOOK.
+    assert_eq!(run("start", "claude", b"ignored", &base_env), "");
+    let log = fs::read_to_string(&stub_log).unwrap();
+    assert!(
+        log.contains("turn-hook start claude"),
+        "expected turn-hook start claude dispatch, got {log:?}"
+    );
+
+    // agy stop -> prints `{}` and dispatches turn-hook stop agy.
+    assert_eq!(
+        run(
+            "stop",
+            "agy",
+            br#"{"conversationId":"a","rootConversationId":"a","fullyIdle":false}"#,
+            &base_env
+        )
+        .trim(),
+        "{}"
+    );
+    let log = fs::read_to_string(&stub_log).unwrap();
+    assert!(
+        log.contains("turn-hook stop agy"),
+        "expected turn-hook stop agy dispatch, got {log:?}"
+    );
 
     // Direct CLI turn-hook tests (fixed ppid so order, late over, and permissions are exact).
     let call_cli = |args: &[&str], input: &[u8]| {
@@ -634,14 +654,32 @@ fn hook_script_handles_claude_and_agy_orders_bad_input_and_missing_binary() {
     call_cli(&["start", "claude", dir_s, "5555"], b"");
     let start_path = turn_dir.join("42-5555.start");
     let over_path = turn_dir.join("42-5555.over");
-    assert_eq!(fs::metadata(&start_path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(&start_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Words inside message text must never trigger .over.
+    let spoof = json!({
+        "message": r#"{"background_tasks":[{"type":"shell"}],"fullyIdle":false}"#,
+        "background_tasks": [],
+    })
+    .to_string();
+    call_cli(&["stop", "claude", dir_s, "5555"], spoof.as_bytes());
+    assert!(
+        !over_path.exists(),
+        "spoofed message text must not write .over"
+    );
 
     // Stop with shell -> writes 0600 .over newer than .start.
     call_cli(
         &["stop", "claude", dir_s, "5555"],
         br#"{"background_tasks":[{"type":"shell","status":"running"}]}"#,
     );
-    assert_eq!(fs::metadata(&over_path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(&over_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 
     // Stop with subagent / empty / bad JSON / too long -> removes .over.
     call_cli(
@@ -667,7 +705,10 @@ fn hook_script_handles_claude_and_agy_orders_bad_input_and_missing_binary() {
     assert!(!over_path.exists());
 
     // agy subagent events (differing ids) do nothing; missing ids on PreInvocation clear .over.
-    call_cli(&["start", "agy", dir_s, "6666"], br#"{"conversationId":"main","rootConversationId":"main"}"#);
+    call_cli(
+        &["start", "agy", dir_s, "6666"],
+        br#"{"conversationId":"main","rootConversationId":"main"}"#,
+    );
     call_cli(
         &["stop", "agy", dir_s, "6666"],
         br#"{"conversationId":"main","rootConversationId":"main","fullyIdle":false}"#,
@@ -682,7 +723,10 @@ fn hook_script_handles_claude_and_agy_orders_bad_input_and_missing_binary() {
         &["stop", "agy", dir_s, "6666"],
         br#"{"conversationId":"sub","rootConversationId":"main","fullyIdle":true}"#,
     );
-    assert!(agy_over.exists(), "subagent events must not touch main .over");
+    assert!(
+        agy_over.exists(),
+        "subagent events must not touch main .over"
+    );
     // Missing ids on PreInvocation count as main and remove .over.
     call_cli(&["start", "agy", dir_s, "6666"], b"{}");
     assert!(!agy_over.exists());

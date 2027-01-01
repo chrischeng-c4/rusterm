@@ -288,8 +288,48 @@ fn has_agy_tasks_footer(footer: &str) -> bool {
 
 /// Returns the background kinds shown in `agy`'s resting footer (`? for shortcuts ...`),
 /// or `None` when the agent is working (`esc to cancel`), truncated, invalid, or has none.
-pub(crate) fn agy_resting_background(_screen: &Snapshot) -> Option<Vec<&'static str>> {
-    None
+pub(crate) fn agy_resting_background(screen: &Snapshot) -> Option<Vec<&'static str>> {
+    let (_, low, list_low) = agy_edges(screen)?;
+    let footer_start = list_low.unwrap_or(low);
+    let footer = agy_footer(screen, footer_start);
+    if !footer.starts_with(AGY_RESTS) {
+        return None;
+    }
+    if AGY_WORKS.iter().any(|w| footer.contains(w)) {
+        return None;
+    }
+    // Check for any truncated `task(s)` / `subagent` token without a valid `· /tasks` or `· /agents`.
+    let has_valid_counted = |label: &str, suffix: &str| -> Option<bool> {
+        let mut found = false;
+        let mut rest = footer.as_str();
+        while let Some(at) = rest.find(label) {
+            let before = rest[..at].trim_end();
+            let count = before
+                .rsplit(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap_or("");
+            let after = rest[at + label.len()..].trim_start();
+            let has_suffix = after
+                .strip_prefix('·')
+                .is_some_and(|s| s.trim_start().starts_with(suffix));
+            if count.is_empty() || !count.parse::<usize>().is_ok_and(|n| n >= 1) || !has_suffix {
+                return None;
+            }
+            found = true;
+            rest = &rest[at + label.len()..];
+        }
+        Some(found)
+    };
+    let has_task = has_valid_counted("task(s)", "/tasks")?;
+    let has_subagent = has_valid_counted("subagent", "/agents")?;
+    let mut kinds = Vec::new();
+    if has_task {
+        kinds.push("task");
+    }
+    if has_subagent {
+        kinds.push("subagent");
+    }
+    (!kinds.is_empty()).then_some(kinds)
 }
 
 /// Parses `↑ N more lines` (or `↑ 1 more line`) from the first content row of

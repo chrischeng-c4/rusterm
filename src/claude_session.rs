@@ -1361,6 +1361,22 @@ pub(crate) fn process_start(pid: u32) -> Option<i64> {
     bsd_info(pid).map(|bsd| bsd.pbi_start_tvsec as i64)
 }
 
+/// When this process started, in nanoseconds since 1970.
+pub(crate) fn process_start_ns(pid: u32) -> Option<u64> {
+    let bsd = bsd_info(pid)?;
+    let secs = bsd.pbi_start_tvsec;
+    let usecs = bsd.pbi_start_tvusec;
+    Some(
+        secs.saturating_mul(1_000_000_000)
+            .saturating_add(usecs.saturating_mul(1_000)),
+    )
+}
+
+/// Process group ID of `pid`.
+pub(crate) fn process_pgid(pid: u32) -> Option<u32> {
+    bsd_info(pid).map(|bsd| bsd.pbi_pgid)
+}
+
 /// The name of this process (`pbi_name`, falling back to `pbi_comm`).
 pub(crate) fn process_name(pid: u32) -> Option<Vec<u8>> {
     let bsd = bsd_info(pid)?;

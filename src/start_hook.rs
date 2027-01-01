@@ -21,6 +21,8 @@ pub(crate) const ARGS: &str = var!("AGENT_ARGS");
 pub(crate) const FOLDER: &str = "agent-start";
 /// The script, as it is in both folders.
 pub(crate) const SCRIPT: &str = include_str!("../plugin/hooks/start");
+/// The turn-boundary hook script, as it is in both folders (#567).
+pub(crate) const TURN_SCRIPT: &str = include_str!("../plugin/hooks/turn");
 /// The hooks of the plugin for Claude Code.
 pub(crate) const HOOKS: &str = include_str!("../plugin/hooks/hooks.json");
 /// The value of [`MARK`] with which a tab is never marked.
@@ -161,11 +163,23 @@ pub(crate) fn agent_args(data: &Path) -> io::Result<String> {
     };
     let folder = data.join(FOLDER);
     let script_path = utf8(&folder.join("start"))?;
+    let turn_script_path = utf8(&folder.join("turn"))?;
     let agy_command = format!("sh {} agy", shell_single_quote(&script_path));
-    let hooks = json!({ (CLI): {"SessionStart": [
-        {"type": "command", "command": agy_command},
-    ]}});
+    let agy_pre_command = format!("sh {} start agy", shell_single_quote(&turn_script_path));
+    let agy_stop_command = format!("sh {} stop agy", shell_single_quote(&turn_script_path));
+    let hooks = json!({ (CLI): {
+        "SessionStart": [
+            {"type": "command", "command": agy_command},
+        ],
+        "PreInvocation": [
+            {"type": "command", "command": agy_pre_command},
+        ],
+        "Stop": [
+            {"type": "command", "command": agy_stop_command},
+        ],
+    }});
     let codex_hook = codex_hook_config(&script_path)?;
+    let _ = crate::turn_over::ensure_dir(&data.join(crate::turn_over::DIR));
     // An agent may have added to it, and that must not keep a changed hook.
     claude_tab::write_folder(
         data,
@@ -173,6 +187,7 @@ pub(crate) fn agent_args(data: &Path) -> io::Result<String> {
         |_, _| false,
         &[
             ("start", SCRIPT.to_owned()),
+            ("turn", TURN_SCRIPT.to_owned()),
             ("agy.json", output("agy")),
             ("codex.json", output("codex")),
             ("agy/.agents/hooks.json", hooks.to_string()),

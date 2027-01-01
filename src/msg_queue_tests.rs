@@ -176,6 +176,9 @@ impl SessionTransport for FakeTransport {
     fn user_keys(&self) -> u64 {
         0
     }
+    fn turn_marks(&self) -> crate::turn_over::TurnMarks {
+        crate::turn_over::TurnMarks::default()
+    }
     fn note_user_key(&self) {}
     fn search(&self, _: &str, done: SearchDone) {
         done(Some(Vec::new()));
@@ -1970,6 +1973,9 @@ impl SessionTransport for SplitSnapshotTransport {
     fn user_keys(&self) -> u64 {
         0
     }
+    fn turn_marks(&self) -> crate::turn_over::TurnMarks {
+        crate::turn_over::TurnMarks::default()
+    }
     fn note_user_key(&self) {}
     fn search(&self, _: &str, done: SearchDone) {
         done(Some(Vec::new()));
@@ -2182,6 +2188,9 @@ impl SessionTransport for ScrolledTransport {
     }
     fn user_keys(&self) -> u64 {
         0
+    }
+    fn turn_marks(&self) -> crate::turn_over::TurnMarks {
+        crate::turn_over::TurnMarks::default()
     }
     fn note_user_key(&self) {}
     fn search(&self, _: &str, done: SearchDone) {
@@ -2662,6 +2671,9 @@ impl SessionTransport for GatedDeliveryTransport {
     fn user_keys(&self) -> u64 {
         0
     }
+    fn turn_marks(&self) -> crate::turn_over::TurnMarks {
+        crate::turn_over::TurnMarks::default()
+    }
     fn note_user_key(&self) {}
     fn search(&self, _: &str, done: SearchDone) {
         done(Some(Vec::new()));
@@ -3059,6 +3071,9 @@ fn agy_queue_delivers_with_tasks_and_tall_message_without_stalling() {
         }
         fn user_keys(&self) -> u64 {
             0
+        }
+        fn turn_marks(&self) -> crate::turn_over::TurnMarks {
+            crate::turn_over::TurnMarks::default()
         }
         fn note_user_key(&self) {}
         fn search(&self, _: &str, done: SearchDone) {
@@ -3791,6 +3806,9 @@ fn queue_560_two_messages_behind_draft_arrive_in_order_once() {
         fn user_keys(&self) -> u64 {
             0
         }
+        fn turn_marks(&self) -> crate::turn_over::TurnMarks {
+            crate::turn_over::TurnMarks::default()
+        }
         fn note_user_key(&self) {}
         fn search(&self, _: &str, done: SearchDone) {
             done(Some(Vec::new()));
@@ -4433,7 +4451,8 @@ fn turn_over_saving_proceeds_when_still_turn_over_and_waits_when_lost() {
 fn turn_over_delivers_two_messages_in_order_waiting_for_new_over() {
     let now = Instant::now();
     let m1 = sample(1, "tab-to-2", Some(1), "first");
-    let m2 = sample(2, "tab-to-2", Some(1), "second");
+    let mut m2 = sample(2, "tab-to-2", Some(1), "second");
+    m2.expected_program = ProgramKind::Agy;
     let running_busy = TabState {
         exists: true,
         program: Program::Agy,
@@ -4500,13 +4519,7 @@ fn turn_over_retry_and_hold_back_off_to_30s_without_resetting_to_ready() {
     let mut seen_delays = Vec::new();
     for step_idx in 0..5 {
         let t = now + Duration::from_secs(step_idx * 40);
-        let (next, effs) = step(
-            phase,
-            StepEvent::Tick,
-            Some(&msg),
-            over,
-            t,
-        );
+        let (next, effs) = step(phase, StepEvent::Tick, Some(&msg), over, t);
         assert!(
             effs.contains(&StepEffect::CheckBox),
             "step {step_idx}: must check box, not reset to Ready; got {next:?} {effs:?}"

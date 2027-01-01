@@ -179,6 +179,9 @@ pub trait SessionTransport: Send + Sync {
     /// delivered messages never increment it.
     fn user_keys(&self) -> u64;
 
+    /// Per-session turn-boundary timestamps for background-work handover (#567).
+    fn turn_marks(&self) -> crate::turn_over::TurnMarks;
+
     /// Counts a user-initiated write that went through [`Self::write_checked`]
     /// (such as a paste or key combo from `Live::send_checked`).
     fn note_user_key(&self);
@@ -260,6 +263,7 @@ pub struct InProcessTransport {
     last_keys: Arc<Mutex<crate::last_keys::LastKeys>>,
     /// The input behind a [`SessionTransport::hold_input`] that goes on.
     held: Arc<Mutex<Option<VecDeque<Later>>>>,
+    turn_marks: crate::turn_over::TurnMarks,
 }
 
 type Later = Box<dyn FnOnce(&InProcessTransport) -> io::Result<()> + Send>;
@@ -277,6 +281,7 @@ impl InProcessTransport {
             half_written: Arc::default(),
             last_keys: Arc::default(),
             held: Arc::default(),
+            turn_marks: crate::turn_over::TurnMarks::new(),
         }
     }
 
@@ -378,6 +383,9 @@ impl SessionTransport for InProcessTransport {
         let bytes = bytes.to_vec();
         self.in_turn(Box::new(move |to| {
             let nonempty = !bytes.is_empty();
+            if crate::turn_over::has_enter(&bytes) {
+                to.turn_marks.note_enter(crate::turn_over::now_ns());
+            }
             let written = to.write_now(&bytes);
             if written.is_ok() && nonempty {
                 to.user_keys.fetch_add(1, Ordering::AcqRel);
@@ -401,6 +409,9 @@ impl SessionTransport for InProcessTransport {
     }
 
     fn send_control_input(&self, text: &str, submit: bool) -> io::Result<()> {
+        if submit || crate::turn_over::has_enter(text.as_bytes()) {
+            self.turn_marks.note_enter(crate::turn_over::now_ns());
+        }
         if text.is_empty() {
             if submit {
                 self.terminal.write(b"\r")?;
@@ -500,6 +511,10 @@ impl SessionTransport for InProcessTransport {
         self.user_keys.load(Ordering::Acquire)
     }
 
+    fn turn_marks(&self) -> crate::turn_over::TurnMarks {
+        self.turn_marks.clone()
+    }
+
     fn note_user_key(&self) {
         self.user_keys.fetch_add(1, Ordering::AcqRel);
     }
@@ -526,6 +541,14 @@ impl SessionTransport for InProcessTransport {
     }
 
     fn write_checked(&self, _size: usize, make: MakeSteps, done: SentDone) -> io::Result<()> {
+        let marks = self.turn_marks.clone();
+        let make = Box::new(move |now: &Now| {
+            let steps = make(now);
+            if steps.iter().any(|(_, b)| crate::turn_over::has_enter(b)) {
+                marks.note_enter(crate::turn_over::now_ns());
+            }
+            steps
+        });
         self.in_turn(Box::new(move |to| to.checked_now(make, done)))
     }
 
@@ -549,7 +572,11 @@ impl SessionTransport for InProcessTransport {
             keys_are_drawn: Some(&keys_are_drawn),
             write: &write,
         };
-        try_now(&mut tab, &message)
+        let answer = try_now(&mut tab, &message);
+        if matches!(answer, Answer::Sent(_)) || crate::msg_queue::is_unclear_delivery(answer) {
+            self.turn_marks.note_enter(crate::turn_over::now_ns());
+        }
+        answer
     }
 
     fn hold_input(&self, until: Hold) {

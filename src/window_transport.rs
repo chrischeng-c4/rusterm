@@ -119,6 +119,7 @@ struct Mirror {
     old: AtomicBool,
     typed: Mutex<Typed>,
     times: Arc<Times>,
+    turn_marks: crate::turn_over::TurnMarks,
 }
 
 impl Mirror {
@@ -174,6 +175,9 @@ impl Mirror {
         } else {
             News::Nothing
         };
+        let now_ns = crate::turn_over::now_ns();
+        self.turn_marks
+            .observe_status(reply.status.as_ref(), now_ns);
         *state = State {
             exit: reply.exit,
             status: reply.status,
@@ -817,6 +821,7 @@ impl WindowTransport {
                 ..Typed::default()
             }),
             times: Times::new(info.id, readers.record.get().cloned()),
+            turn_marks: crate::turn_over::TurnMarks::new(),
         });
         lock(&readers.shared.work).tabs.insert(
             info.id,
@@ -903,6 +908,11 @@ impl Drop for WindowTransport {
 impl SessionTransport for WindowTransport {
     fn write_user(&self, bytes: &[u8]) -> io::Result<()> {
         self.readers.shared.is_used();
+        if crate::turn_over::has_enter(bytes) {
+            self.mirror
+                .turn_marks
+                .note_enter(crate::turn_over::now_ns());
+        }
         let status = lock(&self.mirror.state).status.as_ref().map(|s| s.state);
         let change = match status {
             Some(crate::terminal::State::Blocked) => Change::Unmarked(bytes.to_vec()),
@@ -921,6 +931,14 @@ impl SessionTransport for WindowTransport {
     }
 
     fn write_checked(&self, size: usize, make: MakeSteps, done: SentDone) -> io::Result<()> {
+        let marks = self.mirror.turn_marks.clone();
+        let make = Box::new(move |now: &crate::transport::Now| {
+            let steps = make(now);
+            if steps.iter().any(|(_, b)| crate::turn_over::has_enter(b)) {
+                marks.note_enter(crate::turn_over::now_ns());
+            }
+            steps
+        });
         let bytes = size;
         self.take_input(size, Change::Checked { bytes, make, done })
     }
@@ -940,10 +958,16 @@ impl SessionTransport for WindowTransport {
                 .recv()
                 .map_err(|_| self.takes_input().map_or_else(why, |()| Why::Ended))
         });
-        answer.unwrap_or_else(|why| Answer::Not {
+        let answer = answer.unwrap_or_else(|why| Answer::Not {
             why,
             stashed: false,
-        })
+        });
+        if matches!(answer, Answer::Sent(_)) || crate::msg_queue::is_unclear_delivery(answer) {
+            self.mirror
+                .turn_marks
+                .note_enter(crate::turn_over::now_ns());
+        }
+        answer
     }
 
     fn hold_input(&self, until: Hold) {
@@ -951,6 +975,11 @@ impl SessionTransport for WindowTransport {
     }
 
     fn send_control_input(&self, text: &str, submit: bool) -> io::Result<()> {
+        if submit || crate::turn_over::has_enter(text.as_bytes()) {
+            self.mirror
+                .turn_marks
+                .note_enter(crate::turn_over::now_ns());
+        }
         let control = Change::Control {
             text: text.to_owned(),
             submit,
@@ -1036,6 +1065,10 @@ impl SessionTransport for WindowTransport {
 
     fn user_keys(&self) -> u64 {
         self.user_keys.load(Ordering::Acquire)
+    }
+
+    fn turn_marks(&self) -> crate::turn_over::TurnMarks {
+        self.mirror.turn_marks.clone()
     }
 
     fn note_user_key(&self) {
