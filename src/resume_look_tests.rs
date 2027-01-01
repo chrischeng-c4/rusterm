@@ -1129,7 +1129,11 @@ fn first_auto_title_and_later_given_name_while_waiting_keeps_the_rename() {
         shown.session_changed(1, None, None, Some(&first_auto), false);
         assert!(shown.is_outdated(1, None, None, Some(&later_given)));
         shown.session_changed(1, None, None, Some(&later_given), false);
-        assert_eq!(disk.questions(), 1, "must not ask disk twice for {rename_words}");
+        assert_eq!(
+            disk.questions(),
+            1,
+            "must not ask disk twice for {rename_words}"
+        );
 
         // When the disk answers, the first look established "new" (skipping the
         // auto title), so the second look counts as a `/rename` and wins.
@@ -1137,7 +1141,11 @@ fn first_auto_title_and_later_given_name_while_waiting_keeps_the_rename() {
         assert_eq!(shown.take_answers(), [1]);
         assert_eq!(disk.questions(), 1, "must share chains for {rename_words}");
         let tab = first(&shown);
-        assert_eq!(tab.session_name.as_deref(), Some(rename_words), "{rename_words}");
+        assert_eq!(
+            tab.session_name.as_deref(),
+            Some(rename_words),
+            "{rename_words}"
+        );
         assert_eq!(
             tab.claude_name.as_ref().and_then(|c| c.name.as_deref()),
             Some(rename_words),
