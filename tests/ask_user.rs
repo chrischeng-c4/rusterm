@@ -4470,3 +4470,371 @@ fn tab_option_focus_is_remembered_across_question_switches() {
     window.press("ask-close");
     window.answer_of(asked);
 }
+
+const ASKED_BACK_NEXT: &str =
+    "The user has not decided yet. Answer this in a few sentences, then ask again with the same tool. This is no answer and no approval.";
+const STOPPED_NEXT: &str =
+    "The user closed the question and wants you to stop. Do not decide by yourself, do not go on with other work, do not ask the question again (not even in plain text), and do not list or offer the options again. Reply with one short sentence saying you stopped and are waiting for the next message, then end your turn.";
+
+fn value_of(window: &Window, id: &str) -> String {
+    let dom = window.harness.runtime().dom();
+    let node = dom.by_id(id).unwrap_or_else(|| panic!("no node {id}"));
+    dom.get(node)
+        .expect("node data")
+        .text_value()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn is_disabled(window: &Window, id: &str) -> bool {
+    let dom = window.harness.runtime().dom();
+    let node = dom.by_id(id).unwrap_or_else(|| panic!("no node {id}"));
+    dom.get(node).expect("node data").is_disabled()
+}
+
+fn set_text(window: &mut Window, id: &str, text: &str) {
+    window.press(id);
+    let mut cmd_a = Modifiers::default();
+    cmd_a.meta = true;
+    stroke_key(window, Key::Character("a".into()), Some("a"), cmd_a, false);
+    window
+        .harness
+        .runtime_mut()
+        .dispatch(surface_app::Event::Text(text.into()))
+        .expect("set text");
+    window.harness.draw();
+}
+
+#[test]
+fn ask_the_agent_first_sends_exact_result_once_and_keeps_drafts_apart() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &login());
+    window.open_questions();
+    window.shows("ask-panel");
+    window.shows("ask-first");
+
+    // Pick option 0 and keep an own answer draft first.
+    window.press("ask-option-0");
+    set_text(&mut window, "ask-own", "my own draft");
+    assert_eq!(value_of(&window, "ask-own"), "my own draft");
+
+    // Open Ask the agent first.
+    window.press("ask-first");
+    window.shows("ask-back-input");
+    window.shows("ask-back-cancel");
+    window.shows("ask-back-send");
+    assert!(window
+        .texts()
+        .contains("What do you want to know? The agent explains and asks again."));
+    assert!(window.texts().contains("Back to the choices"));
+    assert!(window.texts().contains("Enter Ask · Esc Back to the choices"));
+
+    // Blank-only text cannot be sent.
+    set_text(&mut window, "ask-back-input", "   ");
+    assert!(is_disabled(&window, "ask-back-send"));
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    assert!(window.has("ask-panel"));
+
+    // Type a question back, go back with Esc, verify both drafts survive.
+    set_text(&mut window, "ask-back-input", "What do you mean by compact?");
+    stroke_key(&mut window, Key::Escape, None, Modifiers::default(), false);
+    window.gone("ask-back-input");
+    assert_eq!(value_of(&window, "ask-own"), "my own draft");
+
+    // Reopen Ask the agent first: text is still there.
+    window.press("ask-first");
+    assert_eq!(
+        value_of(&window, "ask-back-input"),
+        "What do you mean by compact?"
+    );
+
+    // Send with Enter and verify exact JSON (no "name" field for 1 question).
+    focus_id(&mut window, "ask-back-input");
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), true);
+    assert_eq!(
+        window.answer_of(asked),
+        json!({
+            "result": "asked_back",
+            "message": "What do you mean by compact?",
+            "next": ASKED_BACK_NEXT
+        })
+    );
+    window.until("outcome", |w| {
+        w.texts()
+            .contains("Your question went to the agent. It explains and asks again.")
+    });
+    assert!(!window.has("ask-answered"));
+    assert!(!window.texts().contains("Answered:"));
+}
+
+#[test]
+fn ask_the_agent_first_on_three_questions_includes_name_and_hides_on_review() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let req = json!({"questions": [
+        {"name": "First", "question": "Q1?", "options": [{"label": "A"}, {"label": "B"}]},
+        {"name": "Second", "question": "Q2?", "options": [{"label": "C"}, {"label": "D"}]},
+        {"name": "Third", "question": "Q3?", "options": [{"label": "E"}, {"label": "F"}]}
+    ]});
+    let asked = caller.ask(&[], &req);
+    window.open_questions();
+    window.shows("ask-first");
+
+    // Save an ask-back draft on Q1, go back, pick A and move to Q2.
+    window.press("ask-first");
+    set_text(&mut window, "ask-back-input", "about first");
+    window.press("ask-back-cancel");
+    window.press("ask-option-0");
+    window.until("q2", |w| w.texts().contains("Q2?"));
+
+    // Save a different ask-back draft on Q2, go back, pick D and Q3 option E -> review.
+    window.press("ask-first");
+    set_text(&mut window, "ask-back-input", "about second");
+    window.press("ask-back-cancel");
+    window.press("ask-option-1");
+    window.until("q3", |w| w.texts().contains("Q3?"));
+    window.press("ask-option-0");
+    window.shows("ask-row-0");
+    // Rule 9: not on the review list.
+    assert!(!window.has("ask-first"));
+
+    // Edit Q2 from review, fold & reopen, verify Q2's ask-back draft is still there.
+    window.press("ask-row-1");
+    window.press("ask-fold");
+    window.press("ask-open");
+    window.press("ask-first");
+    assert_eq!(value_of(&window, "ask-back-input"), "about second");
+
+    window.press("ask-back-send");
+    assert_eq!(
+        window.answer_of(asked),
+        json!({
+            "result": "asked_back",
+            "name": "Second",
+            "message": "about second",
+            "next": ASKED_BACK_NEXT
+        })
+    );
+}
+
+#[test]
+fn close_confirms_first_blocks_keys_behind_and_sends_stopped_once() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &login());
+    window.open_questions();
+    window.shows("ask-close");
+
+    // Open ask-first, type text, then press ✕: mutually exclusive.
+    window.press("ask-first");
+    set_text(&mut window, "ask-back-input", "keep this question");
+    window.press("ask-close");
+    window.gone("ask-back-input");
+    window.shows("ask-stop-bar");
+    window.shows("ask-stop-keep");
+    window.shows("ask-stop-confirm");
+    assert!(window.texts().contains("Tell the agent to stop?"));
+    assert!(window
+        .texts()
+        .contains("It ends its turn and waits for you. It does not choose by itself."));
+    assert!(window.texts().contains("Keep the question"));
+    assert!(window.texts().contains("Tell it to stop"));
+
+    // Focus lands on Keep the question; stray Enter keeps it.
+    assert_eq!(window.focused().as_deref(), Some("ask-stop-keep"));
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    window.gone("ask-stop-bar");
+    assert!(window.has("ask-panel"));
+    assert_eq!(window.focused().as_deref(), Some("ask-close"));
+
+    // Reopen ask-first: text survived ✕ cancellation.
+    window.press("ask-first");
+    assert_eq!(value_of(&window, "ask-back-input"), "keep this question");
+    window.press("ask-back-cancel");
+
+    // Open confirmation again; number keys, arrows, and Esc do not reach choices.
+    window.press("ask-close");
+    window.shows("ask-stop-bar");
+    stroke_key(
+        &mut window,
+        Key::Character("1".into()),
+        Some("1"),
+        Modifiers::default(),
+        false,
+    );
+    stroke_key(
+        &mut window,
+        Key::ArrowDown,
+        None,
+        Modifiers::default(),
+        false,
+    );
+    assert!(window.has("ask-stop-bar"));
+    stroke_key(&mut window, Key::Escape, None, Modifiers::default(), false);
+    window.gone("ask-stop-bar");
+    assert!(window.has("ask-panel"));
+
+    // Confirm stop once.
+    window.press("ask-close");
+    window.shows("ask-stop-confirm");
+    focus_id(&mut window, "ask-stop-confirm");
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), true);
+    assert_eq!(
+        window.answer_of(asked),
+        json!({
+            "result": "not_answered",
+            "reason": "stopped",
+            "next": STOPPED_NEXT
+        })
+    );
+    window.until("stopped outcome", |w| {
+        w.texts()
+            .contains("The agent was told to stop and wait for you.")
+    });
+    assert!(!window.has("ask-answered"));
+    assert!(!window.texts().contains("Answered:"));
+}
+
+#[test]
+fn caller_gone_while_asking_back_or_confirming_stop_shows_left_notice() {
+    // Case 1: caller disappears while ask-first is open.
+    {
+        let mut window = Window::open();
+        let caller = window.caller();
+        let mut asked = caller.ask(&[], &login());
+        window.open_questions();
+        window.press("ask-first");
+        set_text(&mut window, "ask-back-input", "why?");
+        let _ = asked.kill();
+        let _ = asked.wait();
+        window.until("notice", |w| {
+            w.texts()
+                .contains("The agent no longer waits for an answer")
+        });
+        assert!(!window
+            .texts()
+            .contains("Your question went to the agent. It explains and asks again."));
+        assert_eq!(window.focused().as_deref(), Some("ask-notice"));
+    }
+    // Case 2: caller disappears while stop confirmation is open.
+    {
+        let mut window = Window::open();
+        let caller = window.caller();
+        let mut asked = caller.ask(&[], &login());
+        window.open_questions();
+        window.press("ask-close");
+        window.shows("ask-stop-bar");
+        let _ = asked.kill();
+        let _ = asked.wait();
+        window.until("notice", |w| {
+            w.texts()
+                .contains("The agent no longer waits for an answer")
+        });
+        assert!(!window
+            .texts()
+            .contains("The agent was told to stop and wait for you."));
+        assert_eq!(window.focused().as_deref(), Some("ask-notice"));
+    }
+}
+
+#[test]
+fn mcp_and_hook_end_to_end_receive_asked_back_and_stopped() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    window.open_questions();
+
+    // 1. MCP asked_back
+    let mut server = Mcp::start(&caller, &[]);
+    server.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}));
+    let _ = server.next(&mut window);
+    server.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rusterm_ask_user","arguments":login()}}));
+    window.shows("ask-first");
+    window.press("ask-first");
+    set_text(&mut window, "ask-back-input", "Which option is safer?");
+    window.press("ask-back-send");
+    let reply = server.next(&mut window);
+    assert_eq!(reply["result"]["isError"], json!(false));
+    let body: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "result": "asked_back",
+            "message": "Which option is safer?",
+            "next": ASKED_BACK_NEXT
+        })
+    );
+
+    // 2. MCP stopped
+    server.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rusterm_ask_user","arguments":login()}}));
+    window.shows("ask-close");
+    window.press("ask-close");
+    window.press("ask-stop-confirm");
+    let reply = server.next(&mut window);
+    assert_eq!(reply["result"]["isError"], json!(false));
+    let body: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "result": "not_answered",
+            "reason": "stopped",
+            "next": STOPPED_NEXT
+        })
+    );
+    server.close();
+    let _ = server.child.wait();
+
+    // 3. Claude hook asked_back
+    let hook_in = json!({"tool_name": "AskUserQuestion", "tool_input": tea()}).to_string();
+    let h1 = caller.hook(&[], &hook_in);
+    window.shows("ask-first");
+    window.press("ask-first");
+    set_text(&mut window, "ask-back-input", "What tea?");
+    window.press("ask-back-send");
+    let (code, out, _) = window.end_of(h1);
+    assert_eq!(code, 0);
+    let h1_json: Value = serde_json::from_str(&out).expect("hook json");
+    assert_eq!(h1_json["hookSpecificOutput"]["permissionDecision"], "deny");
+    let reason: Value = serde_json::from_str(
+        h1_json["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        reason,
+        json!({
+            "result": "asked_back",
+            "message": "What tea?",
+            "next": ASKED_BACK_NEXT
+        })
+    );
+
+    // 4. Claude hook stopped
+    let h2 = caller.hook(&[], &hook_in);
+    window.shows("ask-close");
+    window.press("ask-close");
+    window.press("ask-stop-confirm");
+    let (code, out, _) = window.end_of(h2);
+    assert_eq!(code, 0);
+    let h2_json: Value = serde_json::from_str(&out).expect("hook json");
+    assert_eq!(h2_json["hookSpecificOutput"]["permissionDecision"], "deny");
+    let reason: Value = serde_json::from_str(
+        h2_json["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        reason,
+        json!({
+            "result": "not_answered",
+            "reason": "stopped",
+            "next": STOPPED_NEXT
+        })
+    );
+}

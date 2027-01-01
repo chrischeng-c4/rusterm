@@ -395,4 +395,30 @@ mod tests {
         ok["to"] = serde_json::json!("console");
         assert!(super::parse(&ok).is_err());
     }
+
+    #[test]
+    fn tool_definition_describes_inspector_and_both_new_results() {
+        let def = super::tool_definition();
+        let desc = def["description"].as_str().expect("description");
+        assert!(
+            !desc.contains("below the terminal"),
+            "description still says below the terminal: {desc}"
+        );
+        assert!(desc.contains("Tab Inspector"), "{desc}");
+        assert!(desc.contains("asked_back"), "{desc}");
+        assert!(desc.contains("stopped"), "{desc}");
+        assert!(desc.contains("no answer and no approval"), "{desc}");
+    }
+
+    #[test]
+    fn existing_not_answered_results_are_unchanged() {
+        assert_eq!(
+            super::not_answered("timeout"),
+            serde_json::json!({ "result": "not_answered", "reason": "timeout" })
+        );
+        assert_eq!(
+            super::not_answered("tab_closed"),
+            serde_json::json!({ "result": "not_answered", "reason": "tab_closed" })
+        );
+    }
 }

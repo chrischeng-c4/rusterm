@@ -185,7 +185,7 @@ When the shell of `workspace.create` does not start, the answer is an error and 
 
 | Method | Parameters | Result | Notes |
 |---|---|---|---|
-| `ask.user` | `questions` (1 to 4; see [ask-user.md](ask-user.md)), optional `to` (same-workspace live console only; see [question-forwarding.md](question-forwarding.md)), and the `_caller` of the tab | First `{"state":"waiting"}`, later `{"result":"answered","answers":[…]}` or `{"result":"not_answered","reason":…}`, each as a response line of its own with the id of the request; or one error | One dedicated connection per call, which the caller keeps open until the second line. Closing it takes the question away. The call does not count among the 32 concurrent clients. |
+| `ask.user` | `questions` (1 to 4; see [ask-user.md](ask-user.md)), optional `to` (same-workspace live console only; see [question-forwarding.md](question-forwarding.md)), and the `_caller` of the tab | First `{"state":"waiting"}`, later `{"result":"answered","answers":[…]}`, `{"result":"asked_back",["name":…,] "message":…,"next":…}`, or `{"result":"not_answered","reason":…[,"next":…]}` (`stopped` replaces `dismissed`), each as a response line of its own with the id of the request; or one error | One dedicated connection per call, which the caller keeps open until the second line. Closing it takes the question away. The call does not count among the 32 concurrent clients. |
 
 ### Cross-Session Messaging Methods
 

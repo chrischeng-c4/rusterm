@@ -58,7 +58,7 @@ Older versions can open a regular tab with `rusterm tab open --cwd "$PWD" --cmd 
 
 ## Ask the user to choose
 
-For a decision that is the user's, show choices below the terminal of your tab with the MCP tool `rusterm_ask_user`, or with the command:
+For a decision that is the user's, show choices in the Tab Inspector's `Questions` section with the MCP tool `rusterm_ask_user`, or with the command:
 
 ```sh
 rusterm ask <<'JSON'
@@ -66,7 +66,7 @@ rusterm ask <<'JSON'
 JSON
 ```
 
-It waits for the answer and prints it as JSON. Never ask for a permission this way: an answer approves nothing. The format and the limits are in [ask-user.md](ask-user.md).
+It waits for the answer and prints it as JSON. A result `asked_back` means the user wants an explanation first: answer in a few sentences and ask again with the same tool. A result `not_answered` with `reason: "stopped"` means the user closed the question and wants you to end your turn and wait. Never ask for a permission this way: an answer, `asked_back`, and `not_answered` approve nothing. The format and the limits are in [ask-user.md](ask-user.md).
 
 ## Coordinate with an authorized worker
 

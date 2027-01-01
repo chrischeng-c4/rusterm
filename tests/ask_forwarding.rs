@@ -3339,3 +3339,53 @@ fn forwarded_origin_preserves_independent_permission_and_auth_waiting_visibility
         let_pass(&mut window, Duration::from_millis(600));
     }
 }
+
+#[test]
+fn console_ask_first_and_stop_route_only_to_asking_worker_and_advance_queue() {
+    let mut window = Window::open();
+    let _console = window.first_caller();
+    let w1 = window.open_tab(Some("auth-worker"), false);
+    let w2 = window.open_tab(Some("worker-2"), false);
+    window.open_tab_menu(0);
+    window.press("tab-menu-console");
+
+    let q1 = w1.ask(&[], &call(&[question("Auth", "Auth method?", &["OAuth", "Key"])]));
+    window.open_questions();
+    window.until("q1", |w| w.texts().contains("Auth method?"));
+    let q2 = w2.ask(&[], &call(&[question("Bill", "Invoice format?", &["PDF", "CSV"])]));
+    window.until("q2", |w| w.texts().contains("Pending 1 / 2"));
+
+    // Ask the agent first on worker 1: only w1 gets asked_back, w2 stays queued.
+    window.press("ask-first");
+    window.press("ask-back-input");
+    window
+        .harness
+        .runtime_mut()
+        .dispatch(Event::Text("OAuth with PKCE?".into()))
+        .expect("set text");
+    window.harness.draw();
+    window.press("ask-back-send");
+    assert_eq!(
+        window.answer_of(q1),
+        json!({
+            "result": "asked_back",
+            "message": "OAuth with PKCE?",
+            "next": "The user has not decided yet. Answer this in a few sentences, then ask again with the same tool. This is no answer and no approval."
+        })
+    );
+    window.until("q2 promoted", |w| w.texts().contains("Invoice format?"));
+    assert!(window.texts().contains("Pending 1 / 1"));
+
+    // Close -> Tell it to stop on worker 2: only w2 gets stopped.
+    window.press("ask-close");
+    window.shows("ask-stop-confirm");
+    window.press("ask-stop-confirm");
+    assert_eq!(
+        window.answer_of(q2),
+        json!({
+            "result": "not_answered",
+            "reason": "stopped",
+            "next": "The user closed the question and wants you to stop. Do not decide by yourself, do not go on with other work, do not ask the question again (not even in plain text), and do not list or offer the options again. Reply with one short sentence saying you stopped and are waiting for the next message, then end your turn."
+        })
+    );
+}

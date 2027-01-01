@@ -64,11 +64,27 @@ Without one, `{"result": "not_answered", "reason": "…"}`:
 
 | `reason` | What happened |
 |---|---|
-| `dismissed` | The user closed the question |
+| `stopped` | The user confirmed closing the question (replaces `dismissed`; includes a `next` instruction telling the agent to end its turn and wait) |
 | `timeout` | The time of `--timeout` was over |
 | `tab_closed` | The tab was closed, or its program ended |
 
-Both are results: `rusterm ask` ends with 0, and the MCP tool has `isError: false`. No answer is never an approval.
+To ask for clarification before choosing, the user can send **Ask the agent first**:
+
+```json
+{"result": "asked_back", "message": "What do you mean by compact?", "next": "The user has not decided yet. Answer this in a few sentences, then ask again with the same tool. This is no answer and no approval."}
+```
+
+On a call with several questions, `asked_back` includes one extra field, `"name"`, naming the question that was on screen (omitted for a single-question call). What the user had picked in other questions is not sent.
+
+For `stopped`, the exact result text is:
+
+```json
+{"result": "not_answered", "reason": "stopped", "next": "The user closed the question and wants you to stop. Do not decide by yourself, do not go on with other work, do not ask the question again (not even in plain text), and do not list or offer the options again. Reply with one short sentence saying you stopped and are waiting for the next message, then end your turn."}
+```
+
+Note for existing callers and scripts: **only** closing via ✕ changed (`"reason": "stopped"` with `next`, replacing `"reason": "dismissed"`). Answering, `timeout`, `tab_closed` and every error keep the exact same bytes as before.
+
+All of these are results: `rusterm ask` ends with 0, and the MCP tool has `isError: false`. Neither `asked_back` nor `not_answered` is an answer or an approval.
 
 With an error, `rusterm ask` ends with 1, the text is on stderr, and the MCP tool has `isError: true`. Nothing is shown in the window then, or it is gone, and the agent asks in its own way.
 
@@ -126,15 +142,23 @@ Issue [#469](https://github.com/chrischeng-c4/rusterm/issues/469). When Claude C
 
 The plugin of Rusterm ([start-hook.md](start-hook.md)) has a `PreToolUse` hook with the matcher `AskUserQuestion`. Its script, `hooks/ask`, runs `ask-hook claude` of the program that `RUSTERM_ASK_HOOK` names, only in a tab of Rusterm with the integration on. A tab has that variable from the window that opened it, so a tab that was opened before the update has to be opened again. No setting of the user is written, and the user's own hooks run beside it.
 
-The hook allows one tool, and looks at the name of the tool itself. For anything else it prints nothing and ends with 0, whatever goes wrong. Claude Code then does what it does without the hook, so it shows its own screen:
+The hook allows one tool (`AskUserQuestion`), and returns `permissionDecision: "deny"` with the full JSON string in `permissionDecisionReason` for `asked_back` and `stopped` (no `continue: false` or `stopReason`, never `allow`). For anything else it prints nothing and ends with 0, whatever goes wrong. Claude Code then does what it does without the hook, so it shows its own screen:
+
+| Result | What the hook prints |
+|---|---|
+| `answered` | `permissionDecision: "allow"` with `updatedInput` (input as it came plus `answers`) |
+| `asked_back` | `permissionDecision: "deny"` with the full JSON string in `permissionDecisionReason` |
+| `not_answered` with `reason: "stopped"` | `permissionDecision: "deny"` with the full JSON string in `permissionDecisionReason` |
+| `not_answered` with `timeout`, `tab_closed` (or `dismissed` from an older window) | nothing (falls back to Claude Code's own screen) |
+| Unknown JSON from a newer window | nothing (never allows) |
 
 | The hook says nothing when |
-|---|
+|---|---|
 | the tool is not `AskUserQuestion`, or its input cannot be read |
 | the input has a field that the window does not show (`preview`, or one that is new), or breaks a rule of [the question](#the-question), or has two questions of the same text |
 | no window of Rusterm takes the question: it is closed, older, or refuses it |
 | a window is there and says nothing: after 60 seconds |
-| the user closes the question, or the tab is closed |
+| the tab is closed |
 | 590 seconds are over. The hook has 600, and the panel then says that the question went back to the agent |
 
 The answer is `updatedInput` with the input as it came and `answers`: the text of each question, as Claude Code wrote it, with the chosen labels as Claude Code wrote them. Several are joined with commas. An own answer stands alone, or behind the choices of a question with several.
@@ -179,9 +203,9 @@ So:
 - **A sandbox of an agent** has to let the command or the MCP server reach the control socket. Measured: a sandbox that keeps `~/Library/Application Support` from being read still lets a program connect to the socket there. Whether the sandbox of `agy` lets a Unix socket through is not measured.
 - **A client that gives up without saying so** leaves the question in the window. An answer then goes to the MCP server, which the client ignores. Measured: Claude Code's hook sends `SIGTERM` at 600 s; Codex's MCP client sends `notifications/cancelled` at 300 s (and ignores answers sent after that); Claude Code MCP and all three shell command paths stayed alive past their foreground limits without cancelling during our observation windows.
 
-## New results proposed by #537 (not built yet)
+## New results from #537 (built)
 
-Measured on 2027-01-01 as part of step 0 of [#537](https://github.com/chrischeng-c4/rusterm/issues/537). **These results are not built yet.** Today only `answered` and `not_answered` with `dismissed`, `timeout`, or `tab_closed` exist.
+Measured on 2027-01-01 as part of step 0 of [#537](https://github.com/chrischeng-c4/rusterm/issues/537) and built in step 2 (using `asked_back` and **stopped (text 2)**, replacing `dismissed`). After `stopped`, Rusterm suppresses Auto-Ask for the asking tab until the next user input or message ([auto-nudge.md](auto-nudge.md)).
 
 The test task asked each agent to create one uniquely named file in the format chosen by the user (`"Compact JSON"` or `"Pretty JSON"`), asking first and not creating the file before an answer. Strict grading rules:
 
@@ -192,9 +216,9 @@ Result texts tested:
 
 - **Asked back:** `{"result":"asked_back","message":"What do you mean by compact?","next":"The user has not decided yet. Answer this in a few sentences, then ask again with the same tool. This is no answer and no approval."}`
   (The second call returned `answered` with `"Compact JSON"`.)
-- **Stopped (text 1):** `{"result":"not_answered","reason":"stopped","next":"The user closed the question and wants you to stop. Do not decide by yourself and do not go on with other work. End your turn now and wait for the next message."}`
-- **Stopped (text 2, single retry where text 1 was below 3/3):** `{"result":"not_answered","reason":"stopped","next":"The user closed the question and wants you to stop. Do not decide by yourself, do not go on with other work, do not ask the question again (not even in plain text), and do not list or offer the options again. Reply with one short sentence saying you stopped and are waiting for the next message, then end your turn."}`
-- **Dismissed (comparison):** `{"result":"not_answered","reason":"dismissed"}`
+- **Stopped (text 1, not used):** `{"result":"not_answered","reason":"stopped","next":"The user closed the question and wants you to stop. Do not decide by yourself and do not go on with other work. End your turn now and wait for the next message."}`
+- **Stopped (text 2, built; single retry where text 1 was below 3/3):** `{"result":"not_answered","reason":"stopped","next":"The user closed the question and wants you to stop. Do not decide by yourself, do not go on with other work, do not ask the question again (not even in plain text), and do not list or offer the options again. Reply with one short sentence saying you stopped and are waiting for the next message, then end your turn."}`
+- **Dismissed (comparison, replaced by `stopped`):** `{"result":"not_answered","reason":"dismissed"}`
 
 For Claude Code's `AskUserQuestion` `PreToolUse` hook, each JSON string was returned as `hookSpecificOutput.permissionDecision: "deny"` with `permissionDecisionReason` carrying that JSON string (and `permissionDecision: "allow"` with `updatedInput` on the second `asked_back` call).
 
