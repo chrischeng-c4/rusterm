@@ -846,6 +846,10 @@ fn report(session_id: u64, place: &str) {
 /// What [`AutoNudgeHandle::before_due`] runs.
 type BeforeDue = Arc<Mutex<Option<Box<dyn FnMut(u64) + Send>>>>;
 
+/// What [`AutoNudgeHandle::before_type`] runs right after `due` decides to send
+/// and before `type_line` runs.
+type BeforeType = Arc<Mutex<Option<Box<dyn FnMut(u64) + Send>>>>;
+
 type SharedJudge = Arc<Mutex<Arc<dyn Judge>>>;
 
 /// The threads of the calls that may still run.
@@ -932,6 +936,7 @@ pub struct AutoNudgeHandle {
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
     before_due: BeforeDue,
+    before_type: BeforeType,
     judge: SharedJudge,
     calls: Calls,
 }
@@ -959,6 +964,12 @@ impl AutoNudgeHandle {
     /// before anything about it is read.
     pub fn before_due(&self, gate: impl FnMut(u64) + Send + 'static) {
         *locked(&self.before_due) = Some(Box::new(gate));
+    }
+
+    /// For tests: `gate` gets the session on the worker right after `due`
+    /// decides to send and before `type_line` runs.
+    pub fn before_type(&self, gate: impl FnMut(u64) + Send + 'static) {
+        *locked(&self.before_type) = Some(Box::new(gate));
     }
 }
 
@@ -1050,6 +1061,8 @@ fn attach(
     let worker_stop = Arc::clone(&stop);
     let before_due = BeforeDue::default();
     let worker_gate = Arc::clone(&before_due);
+    let before_type = BeforeType::default();
+    let worker_type_gate = Arc::clone(&before_type);
     let judge: SharedJudge = Arc::new(Mutex::new(Arc::new(HaikuJudge::installed())));
     let worker_judge = Arc::clone(&judge);
     let calls = Calls::default();
@@ -1154,7 +1167,12 @@ fn attach(
                 );
                 match due {
                     Due::Nothing => {}
-                    Due::Send(line) => type_line(&state, due_id, &line, debounce_ms),
+                    Due::Send(line) => {
+                        if let Some(gate) = locked(&worker_type_gate).as_mut() {
+                            gate(due_id);
+                        }
+                        type_line(&state, due_id, &line, debounce_ms);
+                    }
                     Due::Ask(ticket) => ask_judge(
                         &worker_calls,
                         Arc::clone(&state),
@@ -1185,6 +1203,7 @@ fn attach(
         stop,
         worker: Some(worker),
         before_due,
+        before_type,
         judge,
         calls,
     }
@@ -1528,6 +1547,46 @@ mod tests {
             ),
             Due::Send(_)
         ));
+    }
+
+    #[test]
+    fn empty_box_with_indented_row_beside_it_in_both_modes() {
+        let edge = "─".repeat(80);
+        let now = Instant::now();
+        let keys = crate::last_keys::LastKeys::default();
+        let check = |vt: &str| {
+            let mut screen = crate::terminal::snapshot_from_vt(80, 12, vt.as_bytes());
+            screen.bracketed_paste = true;
+            let parsed = input_box::read(&screen);
+            let checked =
+                crate::msg_queue::check_box_state(Program::Claude, &screen, &keys, now, now);
+            (parsed, checked)
+        };
+
+        // Default mode (inline), empty box, 4-space indented status line BELOW with permission row.
+        let inline_with_perm =
+            format!("  effort\r\n{edge}\r\n❯ \r\n{edge}\r\n    my status\r\n  ⏵⏵ auto mode on\x1b[3;3H");
+        let r1 = check(&inline_with_perm);
+
+        // Fullscreen mode (alternate screen), empty box, 4-space indented status line BELOW.
+        let full_status_below = format!(
+            "\x1b[?1049h  effort\r\n{edge}\r\n❯ \r\n{edge}\r\n    my status\r\n  ⏵⏵ auto mode on\x1b[3;3H"
+        );
+        let r2 = check(&full_status_below);
+
+        // Fullscreen mode (alternate screen), empty box, 4-space indented row ABOVE (where has_menu looks).
+        let full_indented_above =
+            format!("\x1b[?1049h    indented row\r\n{edge}\r\n❯ \r\n{edge}\r\n  ⏵⏵ auto mode on\x1b[3;3H");
+        let r3 = check(&full_indented_above);
+
+        // Default mode (inline), empty box, 4-space indented row BELOW with NO permission row.
+        let inline_no_perm = format!("  effort\r\n{edge}\r\n❯ \r\n{edge}\r\n    indented row\x1b[3;3H");
+        let r4 = check(&inline_no_perm);
+
+        assert_eq!(r1.1, (crate::msg_queue::BoxCheck::Empty, None));
+        assert_eq!(r2.1, (crate::msg_queue::BoxCheck::Empty, None));
+        assert_eq!(r3.1, (crate::msg_queue::BoxCheck::Empty, None));
+        assert_eq!(r4.1, (crate::msg_queue::BoxCheck::Empty, None));
     }
 }
 

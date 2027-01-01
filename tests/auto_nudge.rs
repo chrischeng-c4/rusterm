@@ -398,3 +398,344 @@ fn gui_context_row_auto_ask_pill_toggles_and_shows_inline_nudge_notice() {
     ui.activate("tab-settings-close").unwrap();
     assert!(ui.dom().by_id("tab-settings-dialog").is_none());
 }
+
+/// Number 1 of #569: a key typed right after the end of the paste (`^[[201~`)
+/// must arrive after the Enter (`^[[201~^Mk`), never before it (`^[[201~k^M`).
+#[test]
+fn user_key_after_paste_end_must_follow_enter() {
+    let sock = temp_sock("key-order");
+    let projects = temp_projects_dir("key-order");
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    write_claude_turn(
+        &projects,
+        &cwd,
+        "turn-key-order",
+        "Option A: fast\nOption B: safe\nWhich option do you prefer?",
+    );
+
+    let daemon = DaemonServer::start(&sock).unwrap();
+    let config = AutoNudgeConfig {
+        enabled: true,
+        debounce: Duration::from_millis(80),
+        projects_dir: Some(projects.clone()),
+        ..AutoNudgeConfig::default()
+    };
+    let handle = attach_auto_nudge(daemon.state().clone(), config);
+    let states = watch_states(&daemon);
+    let script = format!(
+        "printf '\\033[?2004h'; {} stty raw -echo; exec cat -v",
+        turn_ends("")
+    );
+    let id = start_turn(
+        &daemon,
+        &states,
+        &cwd,
+        &projects.join("go"),
+        "turn-key-order",
+        &script,
+    );
+    let transport = daemon.state().get_transport(id).unwrap();
+
+    // Wait for the end of the bracketed paste (`^[[201~`), then write `k`.
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let screen = transport.tail_lines(40).join("\n");
+        if screen.contains("^[[201~") {
+            transport.write_user(b"k").unwrap();
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "paste end never appeared; tail:\n{screen}"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    // Wait until both `^M` and `k` appear after `^[[201~`.
+    let deadline = Instant::now() + PATIENCE;
+    let tail = loop {
+        let screen = transport.tail_lines(40).join("\n");
+        if let Some(pos) = screen.find("^[[201~") {
+            let after = &screen[pos + "^[[201~".len()..];
+            if after.contains("^M") && after.contains('k') {
+                break after.to_owned();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing ^M or k after paste end; tail:\n{screen}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+
+    drop(handle);
+    daemon.shutdown();
+    let _ = std::fs::remove_dir_all(&projects);
+
+    assert!(
+        tail.starts_with("^Mk"),
+        "wanted ^[[201~^Mk, got ^[[201~{tail}"
+    );
+}
+
+/// Number 2 of #569: a key typed after the worker reads `user_input_seq` and
+/// decides to send, right before `type_line` runs, must cancel the nudge.
+#[test]
+fn user_key_between_decision_and_type_line_cancels_nudge() {
+    let sock = temp_sock("late-key");
+    let projects = temp_projects_dir("late-key");
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    write_claude_turn(
+        &projects,
+        &cwd,
+        "turn-late-key",
+        "Option A: fast\nOption B: safe\nWhich option do you prefer?",
+    );
+
+    let daemon = DaemonServer::start(&sock).unwrap();
+    let config = AutoNudgeConfig {
+        enabled: true,
+        debounce: Duration::from_millis(80),
+        projects_dir: Some(projects.clone()),
+        ..AutoNudgeConfig::default()
+    };
+    let handle = attach_auto_nudge(daemon.state().clone(), config);
+    let states = watch_states(&daemon);
+
+    let state_for_hook = daemon.state().clone();
+    let (sent_tx, sent_rx) = mpsc::channel();
+    handle.before_type(move |id| {
+        if let Some(t) = state_for_hook.get_transport(id) {
+            t.write_user(b"k").unwrap();
+            let _ = sent_tx.send(id);
+        }
+    });
+
+    // Keep the empty box drawn and delay `cat -v` briefly so `k` is not drawn
+    // yet when `type_line` reads the snapshot (simulating Claude Code before redraw).
+    let script = format!(
+        "printf '\\033[?2004h'; {} stty raw -echo; sleep 0.2; exec cat -v",
+        turn_ends("")
+    );
+    let id = start_turn(
+        &daemon,
+        &states,
+        &cwd,
+        &projects.join("go"),
+        "turn-late-key",
+        &script,
+    );
+    assert_eq!(sent_rx.recv_timeout(PATIENCE), Ok(id));
+
+    let transport = daemon.state().get_transport(id).unwrap();
+    // Wait until `k` is echoed back so any nudge written before or right after would be visible.
+    let deadline = Instant::now() + PATIENCE;
+    let screen = loop {
+        let s = transport.tail_lines(40).join("\n");
+        if s.contains('k') {
+            thread::sleep(Duration::from_millis(120));
+            break transport.tail_lines(40).join("\n");
+        }
+        assert!(Instant::now() < deadline, "k never echoed; tail:\n{s}");
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    drop(handle);
+    daemon.shutdown();
+    let _ = std::fs::remove_dir_all(&projects);
+
+    assert!(
+        !screen.contains("Please present"),
+        "nudge must not be typed after user key arrived before type_line; tail:\n{screen}"
+    );
+}
+
+#[test]
+fn auto_nudge_does_not_count_as_user_input_and_skips_notice_when_not_sent() {
+    let sock = temp_sock("anti-loop-notice");
+    let projects = temp_projects_dir("anti-loop-notice");
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    write_claude_turn(
+        &projects,
+        &cwd,
+        "turn-1",
+        "Option A: fast\nOption B: safe\nWhich option do you prefer?",
+    );
+
+    let daemon = DaemonServer::start(&sock).unwrap();
+    let config = AutoNudgeConfig {
+        enabled: true,
+        debounce: Duration::from_millis(80),
+        projects_dir: Some(projects.clone()),
+        ..AutoNudgeConfig::default()
+    };
+    let handle = attach_auto_nudge(daemon.state().clone(), config);
+    let states = watch_states(&daemon);
+    let (fired_tx, fired_rx) = mpsc::channel();
+    daemon.state().add_event_listener(Arc::new(move |event| {
+        if let DaemonEvent::AutoNudgeFired { id, .. } = event {
+            let _ = fired_tx.send(id);
+        }
+    }));
+
+    // 1. A skipped nudge (user key before type_line) sends NO notice.
+    let state_for_hook = daemon.state().clone();
+    let (hook_tx, hook_rx) = mpsc::channel();
+    handle.before_type(move |id| {
+        if let Some(t) = state_for_hook.get_transport(id) {
+            t.write_user(b"x").unwrap();
+            let _ = hook_tx.send(id);
+        }
+    });
+    let script = format!(
+        "printf '\\033[?2004h'; {} stty raw -echo; sleep 0.2; exec cat -v",
+        turn_ends("")
+    );
+    let skipped = start_turn(
+        &daemon,
+        &states,
+        &cwd,
+        &projects.join("skip"),
+        "turn-1",
+        &script,
+    );
+    assert_eq!(hook_rx.recv_timeout(PATIENCE), Ok(skipped));
+    assert!(
+        fired_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "skipped nudge must emit no AutoNudgeFired notice"
+    );
+
+    // Clear hook for the anti-loop test.
+    handle.before_type(|_| {});
+
+    // 2. After one real nudge, a second Working -> Done without user input
+    //    must NOT nudge again (send_control_input does not bump user_input_seq).
+    let edge = "─".repeat(80);
+    let g1 = projects.join("loop");
+    let g2 = projects.join("loop2");
+    let loop_script = format!(
+        "printf '\\033[?2004h'; \
+         {} printf '\\033]7501;state=working:app=claude-code\\007'; \
+         {} printf '  effort\\r\\n{edge}\\r\\n❯ \\0337\\r\\n{edge}\\r\\n  status\\0338'; \
+         printf '\\033]7501;state=done:app=claude-code\\007'; \
+         {} printf '\\033]7501;state=working:app=claude-code\\007'; \
+         {} printf '  effort\\r\\n{edge}\\r\\n❯ \\0337\\r\\n{edge}\\r\\n  status\\0338'; \
+         printf '\\033]7501;state=done:app=claude-code\\007'; \
+         stty raw -echo; exec cat -v",
+        told(g1.to_str().unwrap()),
+        told(g1.with_extension("done").to_str().unwrap()),
+        told(g2.to_str().unwrap()),
+        told(g2.with_extension("done").to_str().unwrap()),
+    );
+    let id = start_turn(&daemon, &states, &cwd, &g1, "turn-1", &loop_script);
+    assert_eq!(fired_rx.recv_timeout(PATIENCE), Ok(id));
+    assert_eq!(handle.nudge_count(id), 1);
+    let seq_after = daemon
+        .state()
+        .get_transport(id)
+        .unwrap()
+        .user_input_seq();
+    assert_eq!(seq_after, 0, "Auto-Ask must not increment user_input_seq");
+
+    // Second turn finishes with a new transcript turn and no user input.
+    write_claude_turn(
+        &projects,
+        &cwd,
+        "turn-1",
+        "Second turn: Option A or Option B?",
+    );
+    std::fs::write(&g2, "").unwrap();
+    is_seen(&states, id, State::Working);
+    std::fs::write(g2.with_extension("done"), "").unwrap();
+    is_seen(&states, id, State::Done);
+    assert!(
+        fired_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "second turn without user input must not nudge again"
+    );
+    assert_eq!(handle.nudge_count(id), 1);
+
+    drop(handle);
+    daemon.shutdown();
+    let _ = std::fs::remove_dir_all(&projects);
+}
+
+#[test]
+fn hold_waiting_behind_existing_hold_rechecks_inside_hold() {
+    let sock = temp_sock("behind-hold");
+    let projects = temp_projects_dir("behind-hold");
+    let cwd = std::fs::canonicalize("/tmp").unwrap();
+    write_claude_turn(
+        &projects,
+        &cwd,
+        "turn-behind-hold",
+        "Option A: fast\nOption B: safe\nWhich option do you prefer?",
+    );
+
+    let daemon = DaemonServer::start(&sock).unwrap();
+    let config = AutoNudgeConfig {
+        enabled: true,
+        debounce: Duration::from_millis(80),
+        projects_dir: Some(projects.clone()),
+        ..AutoNudgeConfig::default()
+    };
+    let handle = attach_auto_nudge(daemon.state().clone(), config);
+    let states = watch_states(&daemon);
+    let (fired_tx, fired_rx) = mpsc::channel();
+    daemon.state().add_event_listener(Arc::new(move |event| {
+        if let DaemonEvent::AutoNudgeFired { id, .. } = event {
+            let _ = fired_tx.send(id);
+        }
+    }));
+
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let mut release_rx = Some(release_rx);
+    let state_for_hook = daemon.state().clone();
+    let (queued_tx, queued_rx) = mpsc::channel();
+    handle.before_type(move |id| {
+        if let (Some(t), Some(release)) = (state_for_hook.get_transport(id), release_rx.take()) {
+            // Place a hold ahead of Auto-Ask's hold.
+            let (inside_tx, inside_rx) = mpsc::channel();
+            t.hold_input(Box::new(move |_| {
+                let _ = inside_tx.send(());
+                let _ = release.recv_timeout(PATIENCE);
+            }));
+            let _ = inside_rx.recv_timeout(PATIENCE);
+            let _ = queued_tx.send(id);
+        }
+    });
+
+    let go = projects.join("go");
+    let work2 = projects.join("work2");
+    let script = format!(
+        "printf '\\033[?2004h'; {} \
+         {} printf '\\033]7501;state=working:app=claude-code\\007'; \
+         stty raw -echo; exec cat -v",
+        turn_ends(""),
+        told(work2.to_str().unwrap()),
+    );
+    let id = start_turn(&daemon, &states, &cwd, &go, "turn-behind-hold", &script);
+    assert_eq!(queued_rx.recv_timeout(PATIENCE), Ok(id));
+    // Give Auto-Ask time to queue its hold behind our first hold, then move the
+    // tab back to Working before releasing our first hold.
+    thread::sleep(Duration::from_millis(80));
+    std::fs::write(&work2, "").unwrap();
+    is_seen(&states, id, State::Working);
+    release_tx.send(()).unwrap();
+
+    let transport = daemon.state().get_transport(id).unwrap();
+    assert!(
+        fired_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "hold waiting behind another hold must re-check state inside hold"
+    );
+    assert!(
+        !transport
+            .tail_lines(40)
+            .join("\n")
+            .contains("Please present"),
+        "must not type once state left Done while waiting behind another hold"
+    );
+
+    drop(handle);
+    daemon.shutdown();
+    let _ = std::fs::remove_dir_all(&projects);
+}
