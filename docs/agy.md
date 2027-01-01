@@ -113,8 +113,11 @@ Two layouts from issue #512 were not covered by the 1.6.4 measurement above:
   the footer line (for example
   `? for shortcuts                      auto · … · medium · 1 task(s) · /tasks`).
   `agy` also keeps reporting `working` until the background task ends, even
-  after its turn is over, so a queued message waits for the duration of the
-  task and is delivered once after it finishes.
+  after its turn is over, so Rusterm's queue holds a message until the task ends
+  and then delivers it once (in 1.6.7, measured below, a message pasted
+  directly after the turn ends while a non-daemon background task runs is
+  handled immediately by `agy`; both can be true in one version, so no change
+  between 1.6.5 and 1.6.7 is shown).
 - **Box taller than its visible height.** At 80 columns, when a pasted message
   needs more lines than the box shows (seen with about 14 lines), `agy` keeps
   the `>` sign on the first content row and replaces the first line with
@@ -338,3 +341,34 @@ sign in 5 seconds later, it does, unless the user looks at the tab then. Another
 report in the meantime takes its place: a permission question notifies at once,
 also within the 5 seconds. The tab is shown as waiting all along, as before.
 Claude Code and Codex notify at once, as before.
+
+## Background work and the end of a turn (measured with `agy` 1.6.7 on macOS, 2027-01-01, #567)
+
+Eight interactive runs used `agy` 1.6.7 with `--no-server --add-dir <temp-dir> --model gemini-4-hydrogen-low` and `--settings '{"queuedMessages":"…"}'` (session-only, never saved), launched inside a pseudo-terminal (`120×36`) wrapped in `caffeinate -i` with a 240 s hard limit. Environment variables beginning with `RUSTERM`, `RUSH_`, `CLAUDE`, `ANTIGRAVITY`, or `CODEX`, plus `AI_AGENT` and `TERM_SESSION_ID`, are removed; only standard shell essentials (`HOME`, `USER`, `LOGNAME`, clean `PATH` without Rush shims, `TERM=xterm-256color`, `SHELL`) plus the hook log path variable are kept. The PTY answers the OSC 7501 query with `ESC ] 7501 ; ? ESC \`. A temporary hook script in a folder outside every repository logs `PreInvocation` and `Stop` (recording only timestamp, parent process number, event name, `fullyIdle`, `terminationReason`, `executionNum`, `invocationNum`, and payload key names) and returns `{}`. A temporary background script writes start and end timestamps and sleeps for at most 75 s. Follow-up messages use bracketed paste, a 0.6 s pause, and Enter.
+
+All runs finished without macOS sleep. Every hook line came from the run's own `agy` process. No shared `agy` server was running before or after. A follow-up batch (`B1` ×2 and `B2`) added `is_root` (`conversationId == rootConversationId`, logged only as `true`, `false`, or `"missing"`) and a full-screen VT tracker supporting `CSI r` scroll margins and `CSI X` erase characters (tested offline before running any agent). **Only `B1` and `B2` recorded `is_root`;** for the earlier runs (`A1`–`A6`), whether a hook event came from the main conversation is inferred from `B1` and `B2`, not directly recorded.
+
+| Item | Runs | Result (`agy` 1.6.7, `gemini-4-hydrogen-low`, 2027-01-01) |
+| --- | --- | --- |
+| M1 (`Stop` hook) | A1, A2 (×2 non-daemon), B2, A3, A4, B1 (×2), A5, A6 (and A2 run 3) | Normal background task (`●`, or `○` in `B2`) and timer: `Stop` fires once at the end of the turn with `fullyIdle: false`, `terminationReason: "NO_TOOL_CALL"`, `executionNum: 0`, while OSC 7501 stays `working` (`is_root: true` recorded in `B2`; not recorded in `A1`, `A2`, `A3`, or timer `A5`, inferred from `B1`/`B2`). Daemon (A6, and A2 run 3): `Stop` fires with `fullyIdle: true` and OSC 7501 reports `done` even while the task still runs (`is_root` not recorded in `A6` or `A2` run 3). Note: the `○ Running (...)` glyph also appeared on the non-daemon `B2` run, so the glyph itself does not distinguish daemon from non-daemon; `Stop` (`fullyIdle`) and OSC 7501 do. Subagent (A4, B1 ×2): in `B1` (2 of 2, the only subagent runs that recorded `is_root`), `is_root` is `true` for every event of the main conversation and `false` for every event of the subagent (`A4` saw the same event pattern, but did not record `is_root`). In B1 run 1, the subagent finished 16 ms after main's second `Stop` (`is_root: true`, `fullyIdle: false`), so the final `Stop(fullyIdle: true)` came from the subagent (`is_root: false`) 17 ms before OSC 7501 `done`. In B1 run 2, the subagent finished 897 ms earlier, so main's second `Stop` reported `is_root: true`, `fullyIdle: true` 9 ms before OSC 7501 `done`. |
+| M2 (next turn start and order) | A1–A6, B1 (×2), B2 | When OSC 7501 is already `working` (non-daemon task, subagent, or timer), no OSC 7501 report fires on a new message, task completion, subagent wake-up, or timer trigger; only `PreInvocation` (`invocationNum: 0`) fires (`is_root: true` recorded in `B1` and `B2`; inferred for `A1`–`A5`). In B2, `PreInvocation(is_root: true, inv: 0)` arrived **+71 ms** after Enter (during which a tab using only that hook would look "turn over" although the turn runs). When OSC 7501 is `idle` or `done`, OSC 7501 `working` fires first (so the tab already shows a turn running), followed by `PreInvocation` (`invocationNum: 0`) +39 ms to +164 ms later (`B1_1`: +79 ms, `B1_2`: +59 ms, `B2`: +68 ms, all with `is_root: true`; `A1`–`A6` did not record `is_root`). When `Stop` reports `fullyIdle: true`, it always precedes OSC 7501 `done` by +7 ms to +23 ms (+33 ms from main's `Stop(is_root: true, fullyIdle: false)` in B1 run 1). |
+| M3 (message while background script runs) | A2 (`queue`, ×3), B2 (`queue`, ×1 non-daemon), A3 (`send-immediately`, ×1) | Non-daemon `queue`: **3 of 3** (`A2_1`, `A2_2`, `B2`) answered `PAPAYA` while the script still ran, with no `▸ …` or `Press up to edit queued messages` UI. In the third A2 run the model started the script as a daemon and also answered `PAPAYA` while it ran. `send-immediately` (A3): 1 of 1 answered `PAPAYA` while the script still ran, with no queue UI. In all runs (A1, A2, B2, A3, A6), the background task completion result still arrived afterwards; A4 and B1 (×2) received the subagent reply; A5 received `timer_fired`. |
+| M5 (line below the box) | A1–A6, B1 (×2), B2 | Rest before first request: `? for shortcuts   auto · …`. In turn and between tool calls: `esc to cancel   auto · …`. After turn with non-daemon task, daemon, or timer: `? for shortcuts   auto · … · 1 task(s) · /tasks` (with a `● [HH:MM:SS] … running` row above). During a follow-up turn while a task runs: `esc to cancel   auto · … · 1 task(s) · /tasks`. After turn with a subagent (A4, B1): `? for shortcuts   auto · … · 1 subagent · /agents` (not `N task(s)`). During wake-up after task end and at rest after end: `esc to cancel` then `? for shortcuts` without `task(s)`. |
+
+### Is the sign safe for `agy`?
+
+**Yes, when filtered by `conversationId == rootConversationId` (`is_root: true`).** All five points pass:
+
+1. **`Stop` per turn (passed with `is_root: true`):** Non-daemon tasks (`B2` directly; `A1`, `A2`, `A3` inferred) and timer (`A5` inferred) emit one `Stop(fullyIdle: false)` per turn. `is_root` was recorded in `B1` (2 of 2) and `B2`, and cleanly separated main (`true`) from subagent (`false`) events in both `B1` runs. Because a subagent finishing near the end of a main turn can emit the final `Stop(is_root: false, fullyIdle: true)` after main's `Stop(is_root: true, fullyIdle: false)` (B1 run 1), consumers also rely on OSC 7501 `done` to clear the turn once all work finishes.
+2. **Turn-start signal (passed with `is_root: true`):** From `idle`/`done`, OSC 7501 `working` fires first (so hook lag of +39 ms to +164 ms is not a failure). When OSC 7501 stays `working`, `PreInvocation` (`invocationNum: 0`, `is_root: true`) is the only signal — and together with `is_root` filtering it is enough, with a ~71 ms post-Enter window (measured in B2) during which the tab still appears "turn over" until the hook runs.
+3. **Hook/OSC order (known):** `Stop(fullyIdle: true)` precedes OSC 7501 `done` by +7 ms to +23 ms. OSC 7501 `working` precedes `PreInvocation` (`invocationNum: 0`) by +39 ms to +164 ms from `idle`/`done` (`is_root: true` recorded in `B1`/`B2`, inferred in `A1`–`A6`); while already `working`, `PreInvocation(is_root: true, inv: 0)` arrived +71 ms after Enter in `B2`.
+4. **Message handling (passed, 3 of 3):** `A2_1`, `A2_2`, and `B2` (all non-daemon `queue`) answered `PAPAYA` while the script still ran, with no queue UI; `A3` (`send-immediately`, 1 of 1) and `A2_3` (daemon, 1 of 1) did the same.
+5. **Completion delivery (passed):** Every run received its background result, subagent reply, or `timer_fired` afterwards.
+
+**Failed:** nothing among the five points once `is_root` filtering is applied.
+
+**Not proven:** the exact delay from a background script, subagent, or timer finishing to `PreInvocation(is_root: true, inv: 0)` (the runner polled the background marker file every ~200 ms); a message sent while a subagent or timer runs; and behavior under heavy Mac load.
+
+**Limits of the measurement:** tested with `gemini-4-hydrogen-low` only; one A2 run (`A2_3`) started the script as a daemon rather than a non-daemon task (closed by `B2`).
+
+**Line below the box as a second check:** It is useful as a weak check for normal tasks and timers, but not reliable alone: daemons display the identical `1 task(s) · /tasks` footer while reporting `fullyIdle: true` and `done`, and subagents display `1 subagent · /agents` instead of `N task(s)`.
