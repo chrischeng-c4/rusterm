@@ -2196,5 +2196,137 @@ mod tests {
             );
             fs::remove_dir_all(&dir).unwrap();
         }
+
+        #[test]
+        fn save_ids_at_applies_same_conversation_rename_and_skips_noop_writes() {
+            use std::os::unix::fs::MetadataExt;
+
+            let dir = scratch("save-same-conv-rename");
+            let file = write(
+                &dir,
+                json!([{
+                    "folder": "/p",
+                    "claude_session_id": "sess-a",
+                    "session_name": "rusterm:worker",
+                    "named_here": true,
+                    "claude_name": {"conversation": "sess-a"}
+                }]),
+            );
+            let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+
+            // 1. Auto title on same conversation is skipped and does NOT rewrite the file.
+            let before_ino = ino(&file);
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"sess-a","name":"Auto title","nameSource":"auto","startedAt":100}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(ino(&file), before_ino, "skipped auto title must not write");
+            assert_eq!(tabs(&file)[0]["session_name"], "rusterm:worker");
+            assert_eq!(
+                tabs(&file)[0]["claude_name"],
+                json!({"conversation": "sess-a"})
+            );
+
+            // 2. Real `/rename` to the SAME words in the SAME conversation updates and writes.
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"sess-a","name":"Auto title","nameSource":"user","startedAt":100}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            let after_rename_ino = ino(&file);
+            assert_ne!(after_rename_ino, before_ino, "real /rename must write");
+            assert_eq!(tabs(&file)[0]["session_name"], "Auto title");
+            assert_eq!(
+                tabs(&file)[0]["claude_name"],
+                json!({"conversation": "sess-a", "name": "Auto title"})
+            );
+
+            // 3. Repeating the exact same look writes nothing.
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(ino(&file), after_rename_ino, "noop look must not write");
+            fs::remove_dir_all(&dir).unwrap();
+
+            // 4. Unnamed tab keeps claude_name with source via save_ids_at (P1):
+            //    auto 1 saved -> auto 2 replaces it -> repeating auto 2 writes nothing.
+            let dir = scratch("save-unnamed-source");
+            let file = write(
+                &dir,
+                json!([{
+                    "folder": "/p",
+                    "claude_session_id": "sess-a"
+                }]),
+            );
+            let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"sess-a","name":"Auto 1","nameSource":"auto","startedAt":100}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["session_name"], "Auto 1");
+            assert_eq!(
+                tabs(&file)[0]["claude_name"],
+                json!({"conversation": "sess-a", "name": "Auto 1", "source": "auto"})
+            );
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"sess-a","name":"Auto 2","nameSource":"auto","startedAt":100}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["session_name"], "Auto 2");
+            let auto2_ino = ino(&file);
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(ino(&file), auto2_ino, "repeated auto title must not write");
+            fs::remove_dir_all(&dir).unwrap();
+
+            // 5. Older saved tab without named_here or claude_name treats existing name as given:
+            //    auto title does not overwrite it and does not write the file.
+            let dir = scratch("save-old-file-auto");
+            let file = write(
+                &dir,
+                json!([{
+                    "folder": "/p",
+                    "claude_session_id": "sess-a",
+                    "session_name": "typed"
+                }]),
+            );
+            let old_ino = ino(&file);
+            let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"sess-a","name":"Auto title","nameSource":"auto","startedAt":100}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["session_name"], "typed");
+            assert_eq!(ino(&file), old_ino, "old file with skipped auto must not write");
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

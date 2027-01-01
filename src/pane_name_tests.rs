@@ -887,3 +887,64 @@ fn old_and_new_saved_claude_name_files() {
     assert_eq!(old_reader.name.as_deref(), Some("Auto title"));
     assert_eq!(saved_val["source"], "auto");
 }
+
+#[test]
+fn unnamed_tab_keeps_claude_name_across_save_and_restart() {
+    // 1a. Derived name without named_here: saved and restored, next auto title replaces it.
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    let derived = derived_info("one", "main-1a");
+    shown.session_changed(1, None, None, Some(&derived), false);
+    assert_eq!(name(&shown), Some("main-1a"));
+    let saved_json = serde_json::to_value(shown.saved()).unwrap();
+    assert_eq!(
+        saved_json["workspaces"][0]["tabs"][0]["claude_name"],
+        json!({"conversation": "one", "name": "main-1a", "source": "derived"})
+    );
+    let saved = serde_json::from_value(saved_json).unwrap();
+    let mut again = Rusterm::restored(&saved, |path| path.display().to_string());
+    again.workspaces[0].sessions[0].live = Some(1);
+    let auto = auto_info("one", "Auto title");
+    again.session_changed(1, None, None, Some(&auto), false);
+    assert_eq!(name(&again), Some("Auto title"));
+
+    // 1b. Auto name without named_here: saved and restored, next auto title replaces it.
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    let auto1 = auto_info("one", "Auto 1");
+    shown.session_changed(1, None, None, Some(&auto1), false);
+    assert_eq!(name(&shown), Some("Auto 1"));
+    let saved = serde_json::from_value(serde_json::to_value(shown.saved()).unwrap()).unwrap();
+    let mut again = Rusterm::restored(&saved, |path| path.display().to_string());
+    again.workspaces[0].sessions[0].live = Some(1);
+    let auto2 = auto_info("one", "Auto 2");
+    again.session_changed(1, None, None, Some(&auto2), false);
+    assert_eq!(name(&again), Some("Auto 2"));
+
+    // 1c. Given name of outer conversation saved while inner claude holds the id:
+    //     after restart, conversation id stays "inner" (#558), and when outer
+    //     returns with an auto title, the given name stays.
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    let outer_given = given_info("outer", "mine-by-rename");
+    shown.session_changed(1, None, None, Some(&outer_given), false);
+    let inner = inner_info("inner", Some("Inner"), json!({"auto": true}));
+    shown.session_changed(1, None, None, Some(&inner), false);
+    assert_eq!(
+        shown.workspaces[0].sessions[0].claude_session_id.as_deref(),
+        Some("inner")
+    );
+    assert_eq!(name(&shown), Some("mine-by-rename"));
+    let saved_json = serde_json::to_value(shown.saved()).unwrap();
+    assert_eq!(
+        saved_json["workspaces"][0]["tabs"][0]["claude_name"],
+        json!({"conversation": "outer", "name": "mine-by-rename"})
+    );
+    let saved = serde_json::from_value(saved_json).unwrap();
+    let mut again = Rusterm::restored(&saved, |path| path.display().to_string());
+    again.workspaces[0].sessions[0].live = Some(1);
+    assert_eq!(
+        again.workspaces[0].sessions[0].claude_session_id.as_deref(),
+        Some("inner")
+    );
+    let outer_auto = auto_info("outer", "Auto outer");
+    again.session_changed(1, None, None, Some(&outer_auto), false);
+    assert_eq!(name(&again), Some("mine-by-rename"));
+}
