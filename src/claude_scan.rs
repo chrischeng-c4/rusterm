@@ -2711,5 +2711,170 @@ mod tests {
             assert_eq!(tabs(&file)[0]["session_name"], "Auto A");
             fs::remove_dir_all(&dir).unwrap();
         }
+
+        #[test]
+        fn name_owner_table_in_save_ids_at_and_old_tab_inner_claude() {
+            use std::os::unix::fs::MetadataExt;
+
+            #[derive(Clone, Copy, Debug)]
+            enum SeenKind {
+                Absent,
+                Same,
+                Other,
+            }
+            #[derive(Clone, Copy, Debug)]
+            enum FoundKind {
+                None,
+                Derived,
+                Auto,
+                Given,
+            }
+
+            let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+            let dir = scratch("save-owner-table");
+            let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+
+            for seen_kind in [SeenKind::Absent, SeenKind::Same, SeenKind::Other] {
+                for held_same in [false, true] {
+                    for named_here in [false, true] {
+                        for found_kind in [
+                            FoundKind::None,
+                            FoundKind::Derived,
+                            FoundKind::Auto,
+                            FoundKind::Given,
+                        ] {
+                            let expected = match (named_here, seen_kind, held_same, found_kind) {
+                                (true, SeenKind::Same, _, FoundKind::Given) => Some("g"),
+                                (true, _, _, _) => Some("curr"),
+                                (false, SeenKind::Same, _, FoundKind::Given)
+                                | (false, SeenKind::Absent, true, FoundKind::Given) => Some("g"),
+                                (false, SeenKind::Same, _, _)
+                                | (false, SeenKind::Absent, true, _) => Some("curr"),
+                                (false, _, _, FoundKind::None) => None,
+                                (false, _, _, FoundKind::Derived) => Some("d"),
+                                (false, _, _, FoundKind::Auto) => Some("a"),
+                                (false, _, _, FoundKind::Given) => Some("g"),
+                            };
+
+                            let mut tab = json!({
+                                "folder": "/p",
+                                "session_name": "curr",
+                                "claude_session_id": if held_same { "in" } else { "held" },
+                            });
+                            if named_here {
+                                tab["named_here"] = true.into();
+                            }
+                            match seen_kind {
+                                SeenKind::Absent => {}
+                                SeenKind::Same => {
+                                    tab["claude_name"] =
+                                        json!({"conversation": "in", "name": "old"});
+                                }
+                                SeenKind::Other => {
+                                    tab["claude_name"] =
+                                        json!({"conversation": "other", "name": "old-other"});
+                                }
+                            }
+                            let file = write(&dir, json!([tab]));
+                            let session_json = match found_kind {
+                                FoundKind::None => r#"{"sessionId":"in","startedAt":200}"#,
+                                FoundKind::Derived => {
+                                    r#"{"sessionId":"in","name":"d","nameSource":"derived","startedAt":200}"#
+                                }
+                                FoundKind::Auto => {
+                                    r#"{"sessionId":"in","name":"a","nameSource":"auto","startedAt":200}"#
+                                }
+                                FoundKind::Given => {
+                                    r#"{"sessionId":"in","name":"g","nameSource":"user","startedAt":200}"#
+                                }
+                            };
+                            fs::write(dir.join("101.json"), session_json).unwrap();
+                            assert_eq!(
+                                save_ids(&daemon_status, &file, &dir, three_trees()),
+                                Ok(Vec::new())
+                            );
+                            let after = &tabs(&file)[0];
+                            assert_eq!(
+                                after.get("session_name").and_then(Value::as_str),
+                                expected,
+                                "save_ids_at cell seen={seen_kind:?} held_same={held_same} named_here={named_here} found={found_kind:?}"
+                            );
+                            // Repeating the exact same look writes nothing.
+                            let stable_ino = ino(&file);
+                            assert_eq!(
+                                save_ids(&daemon_status, &file, &dir, three_trees()),
+                                Ok(Vec::new())
+                            );
+                            assert_eq!(
+                                ino(&file),
+                                stable_ino,
+                                "repeat must not write for seen={seen_kind:?} held_same={held_same} named_here={named_here} found={found_kind:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            fs::remove_dir_all(&dir).unwrap();
+
+            // Older saved tab with name "name-a" and held id "a" but NO claude_name:
+            // when an inner claude "inner" takes the id, the owner "a" is recorded
+            // first so "a" keeps its name when it returns without a name.
+            let dir = scratch("save-old-tab-inner");
+            let file = write(
+                &dir,
+                json!([{
+                    "folder": "/p",
+                    "claude_session_id": "a",
+                    "session_name": "name-a"
+                }]),
+            );
+            let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            let inner_table: Table = Arc::new(|| vec![(100, 1), (101, 100), (102, 101)]);
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"a","name":"name-a","startedAt":100}"#,
+            )
+            .unwrap();
+            fs::write(
+                dir.join("102.json"),
+                r#"{"sessionId":"inner","name":"Inner","startedAt":200}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, Arc::clone(&inner_table)),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["claude_session_id"], "inner");
+            assert_eq!(tabs(&file)[0]["session_name"], "name-a");
+            assert_eq!(
+                tabs(&file)[0]["claude_name"],
+                json!({"conversation": "a", "name": "name-a"})
+            );
+            let inner_ino = ino(&file);
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, inner_table),
+                Ok(Vec::new())
+            );
+            assert_eq!(ino(&file), inner_ino, "repeated inner must not write");
+
+            fs::remove_file(dir.join("102.json")).unwrap();
+            fs::write(dir.join("101.json"), r#"{"sessionId":"a","startedAt":100}"#).unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["session_name"], "name-a");
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"a","name":"Auto A","nameSource":"auto","startedAt":100}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["session_name"], "name-a");
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

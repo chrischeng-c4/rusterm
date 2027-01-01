@@ -1021,3 +1021,131 @@ fn outer_name_survives_returning_without_name_after_inner_claude_and_a_b_a_clear
     shown.session_changed(1, None, None, Some(&a_auto), false);
     assert_eq!(name(&shown), Some("Auto A"));
 }
+
+#[test]
+fn name_owner_table_in_window_and_old_tab_inner_claude() {
+    // 48-cell table over:
+    //   claude_name: absent | same ("in", "old", given) | other ("other", "old-other", given)
+    //   held_id:     same ("in") | other ("held")
+    //   named_here:  false | true
+    //   found:       None | derived ("d") | auto ("a") | given ("g")
+    // Every cell starts with session_name = "curr".
+    #[derive(Clone, Copy, Debug)]
+    enum SeenKind {
+        Absent,
+        Same,
+        Other,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum FoundKind {
+        None,
+        Derived,
+        Auto,
+        Given,
+    }
+
+    for seen_kind in [SeenKind::Absent, SeenKind::Same, SeenKind::Other] {
+        for held_same in [false, true] {
+            for named_here in [false, true] {
+                for found_kind in [
+                    FoundKind::None,
+                    FoundKind::Derived,
+                    FoundKind::Auto,
+                    FoundKind::Given,
+                ] {
+                    let expected = match (named_here, seen_kind, held_same, found_kind) {
+                        // Set in Rusterm: stays except a `/rename` on the same remembered conversation.
+                        (true, SeenKind::Same, _, FoundKind::Given) => Some("g"),
+                        (true, _, _, _) => Some("curr"),
+                        // Never named in Rusterm, owner is "in" (claude_name == same, OR absent && held == same).
+                        (false, SeenKind::Same, _, FoundKind::Given)
+                        | (false, SeenKind::Absent, true, FoundKind::Given) => Some("g"),
+                        (false, SeenKind::Same, _, _)
+                        | (false, SeenKind::Absent, true, _) => Some("curr"),
+                        // Never named in Rusterm, owner is NOT "in".
+                        (false, _, _, FoundKind::None) => None,
+                        (false, _, _, FoundKind::Derived) => Some("d"),
+                        (false, _, _, FoundKind::Auto) => Some("a"),
+                        (false, _, _, FoundKind::Given) => Some("g"),
+                    };
+
+                    let mut tab = pane(1, "/x/a");
+                    tab.session_name = Some("curr".to_owned());
+                    tab.named_here = named_here;
+                    tab.claude_session_id = Some(if held_same { "in" } else { "held" }.to_owned());
+                    tab.claude_name = match seen_kind {
+                        SeenKind::Absent => None,
+                        SeenKind::Same => Some(super::ClaudeName {
+                            conversation: "in".to_owned(),
+                            name: Some("old".to_owned()),
+                            source: crate::claude_session::NameSource::Given,
+                        }),
+                        SeenKind::Other => Some(super::ClaudeName {
+                            conversation: "other".to_owned(),
+                            name: Some("old-other".to_owned()),
+                            source: crate::claude_session::NameSource::Given,
+                        }),
+                    };
+                    let incoming = match found_kind {
+                        FoundKind::None => claude("in", None),
+                        FoundKind::Derived => derived_info("in", "d"),
+                        FoundKind::Auto => auto_info("in", "a"),
+                        FoundKind::Given => given_info("in", "g"),
+                    };
+                    let mut shown = window(vec![tab]);
+                    shown.session_changed(1, None, None, Some(&incoming), false);
+                    assert_eq!(
+                        name(&shown),
+                        expected,
+                        "window cell seen={seen_kind:?} held_same={held_same} named_here={named_here} found={found_kind:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Older tab with name "name-a" and held id "a" but NO claude_name:
+    // when an inner claude "inner" takes the id, the owner "a" is recorded
+    // first so "a" keeps its name when it returns without a name.
+    let mut tab = pane(1, "/x/a");
+    tab.session_name = Some("name-a".to_owned());
+    tab.claude_session_id = Some("a".to_owned());
+    tab.named_here = false;
+    tab.claude_name = None;
+    let mut shown = window(vec![tab]);
+    let inner = inner_info("inner", Some("Inner"), json!({}));
+    shown.session_changed(1, None, None, Some(&inner), false);
+    assert_eq!(
+        shown.workspaces[0].sessions[0].claude_session_id.as_deref(),
+        Some("inner")
+    );
+    assert_eq!(name(&shown), Some("name-a"));
+    assert_eq!(
+        serde_json::to_value(&shown.workspaces[0].sessions[0].claude_name).unwrap(),
+        json!({"conversation": "a", "name": "name-a"})
+    );
+    let a_none = claude("a", None);
+    shown.session_changed(1, None, None, Some(&a_none), false);
+    assert_eq!(
+        name(&shown),
+        Some("name-a"),
+        "older tab must keep name-a when a returns without a name after inner"
+    );
+    let a_auto = auto_info("a", "Auto A");
+    shown.session_changed(1, None, None, Some(&a_auto), false);
+    assert_eq!(name(&shown), Some("name-a"));
+
+    // Same for a named_here tab with NO claude_name: inner does NOT write a
+    // fake empty claude_name, so a's first look with a given name still stays.
+    let mut tab = pane(1, "/x/a");
+    tab.session_name = Some("rusterm:worker".to_owned());
+    tab.claude_session_id = Some("a".to_owned());
+    tab.named_here = true;
+    tab.claude_name = None;
+    let mut shown = window(vec![tab]);
+    shown.session_changed(1, None, None, Some(&inner), false);
+    assert!(shown.workspaces[0].sessions[0].claude_name.is_none());
+    let a_given = given_info("a", "old-a");
+    shown.session_changed(1, None, None, Some(&a_given), false);
+    assert_eq!(name(&shown), Some("rusterm:worker"));
+}
