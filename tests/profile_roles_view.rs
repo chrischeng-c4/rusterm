@@ -10,6 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use home::Alone;
@@ -24,6 +25,17 @@ use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+// All tests in this binary share one isolated HOME and therefore one
+// `agent-catalog-agy.json` cache file. Serialize tests that run `agent_catalog::load`
+// against live stand-ins so one test cannot overwrite the cache with another
+// test's temporary `program_path` between a load and its follow-up cache read.
+static CATALOG_CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_catalog_cache() -> MutexGuard<'static, ()> {
+    CATALOG_CACHE_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 struct TempDir(PathBuf);
 impl TempDir {
@@ -352,6 +364,7 @@ fn sample_with_profile_roles(roles: Value) -> (TempDir, PathBuf) {
 
 #[test]
 fn changing_all_four_roles_updates_rpc_and_preserves_unknown_fields() {
+    let _catalog_lock = lock_catalog_cache();
     let bins = TempDir::new("change-bins");
     let data = TempDir::new("change-data");
     install_standins(bins.path(), data.path());
@@ -507,6 +520,7 @@ fn changing_all_four_roles_updates_rpc_and_preserves_unknown_fields() {
 
 #[test]
 fn slow_catalog_does_not_block_clicks_and_control_updates_screen() {
+    let _catalog_lock = lock_catalog_cache();
     let bins = TempDir::new("slow-cat-bins");
     let data = TempDir::new("slow-cat-data");
     install_standins(bins.path(), data.path());
@@ -554,6 +568,7 @@ fn slow_catalog_does_not_block_clicks_and_control_updates_screen() {
 
 #[test]
 fn reopening_settings_during_slow_catalog_loads_fresh_list() {
+    let _catalog_lock = lock_catalog_cache();
     let bins = TempDir::new("reopen-cat-bins");
     let data = TempDir::new("reopen-cat-data");
     install_standins(bins.path(), data.path());
@@ -604,6 +619,7 @@ fn reopening_settings_during_slow_catalog_loads_fresh_list() {
 
 #[test]
 fn empty_saved_role_object_keeps_file_unchanged_when_picking_same_agent() {
+    let _catalog_lock = lock_catalog_cache();
     let bins = TempDir::new("empty-role-bins");
     let data = TempDir::new("empty-role-data");
     install_standins(bins.path(), data.path());
@@ -667,6 +683,7 @@ fn empty_saved_role_object_keeps_file_unchanged_when_picking_same_agent() {
 
 #[test]
 fn keyboard_order_escape_focus_and_leaving_page() {
+    let _catalog_lock = lock_catalog_cache();
     let bins = TempDir::new("kbd-bins");
     let data = TempDir::new("kbd-data");
     install_standins(bins.path(), data.path());
