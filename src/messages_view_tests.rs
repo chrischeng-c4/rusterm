@@ -533,6 +533,190 @@ fn earliest_messages_tick_includes_shown_history_and_skips_zero_timestamp() {
     );
 }
 
+#[test]
+fn history_orders_by_sent_at_ms_then_id_before_limiting() {
+    let profile = unique("prof-order");
+    let recv = unique("recv-order");
+    let mut hub = crate::MessageHub::default();
+    let push = |hub: &mut crate::MessageHub, id: u64, sent_at_ms: u64, body: &str| {
+        hub.history.push_back(crate::MsgRecord {
+            profile_id: profile.clone(),
+            id,
+            from_session_id: Some(1),
+            from_tab_id: Some("s".to_owned()),
+            from_label: "alpha".to_owned(),
+            tab_id: recv.clone(),
+            to_session_id: Some(2),
+            to_name: Some("beta".to_owned()),
+            workspace: "ws".to_owned(),
+            message: body.to_owned(),
+            status: "delivered".to_owned(),
+            reason: None,
+            outcome_unknown: false,
+            sent_at_ms,
+        });
+    };
+
+    // Five newer messages recorded first (including two with equal sent_at_ms).
+    push(&mut hub, 1, 2_000, "t-2000");
+    push(&mut hub, 2, 2_100, "t-2100");
+    push(&mut hub, 3, 2_200, "t-2200");
+    push(&mut hub, 10, 3_000, "tie-10");
+    push(&mut hub, 11, 3_000, "tie-11");
+    // Slow earlier message appended last must NOT push out any newer message.
+    push(&mut hub, 99, 1_000, "slow-old");
+
+    let snap = read_history_snapshot_from(
+        &hub,
+        make_key(&profile, &recv, Some(2), MessageDirection::Received, false),
+    );
+    assert_eq!(snap.total_count, 6);
+    let ids: Vec<u64> = snap.entries.iter().map(|e| e.id).collect();
+    assert_eq!(ids, vec![11, 10, 3, 2, 1]);
+}
+
+#[test]
+fn hidden_panel_clears_snapshot_and_resets_show_all_on_tab_change() {
+    let profile = unique("prof-reopen");
+    let mut s1 = Session::new("~/a", None, Program::Claude, Status::Running);
+    s1.tab_id = unique("tab-a");
+    let mut s2 = Session::new("~/b", None, Program::Claude, Status::Running);
+    s2.tab_id = unique("tab-b");
+    let mut app = Rusterm::new(vec![Workspace::new("w", vec![s1.clone(), s2])]);
+    app.profile.id = profile.clone();
+    app.window = (1280., 800.);
+    app.inspector_open = true;
+    app.inspector_sections
+        .set_open(InspectorSection::Messages, true);
+
+    app.sync_messages_history(false);
+    assert!(app.messages_panel.snapshot.is_some());
+    assert_eq!(app.messages_panel.read_count(), 1);
+    app.messages_panel.activate_show_all(&s1.tab_id);
+    assert!(app.messages_panel.is_show_all(&s1.tab_id));
+
+    // Fold Messages: snapshot cleared (no extra history read).
+    app.inspector_sections
+        .set_open(InspectorSection::Messages, false);
+    app.sync_messages_history(false);
+    assert!(app.messages_panel.snapshot.is_none());
+    assert_eq!(app.messages_panel.read_count(), 1);
+
+    // Reopen on same tab: reads fresh once immediately.
+    app.inspector_sections
+        .set_open(InspectorSection::Messages, true);
+    app.sync_messages_history(false);
+    assert!(app.messages_panel.snapshot.is_some());
+    assert_eq!(app.messages_panel.read_count(), 2);
+
+    // Fold Messages, switch to tab 2, switch back to tab 1, reopen:
+    // Show all must have been cleared.
+    app.inspector_sections
+        .set_open(InspectorSection::Messages, false);
+    app.sync_messages_history(false);
+    app.workspaces[0].selected = 1;
+    app.sync_messages_history(false);
+    app.workspaces[0].selected = 0;
+    app.inspector_sections
+        .set_open(InspectorSection::Messages, true);
+    app.sync_messages_history(false);
+    assert!(!app.messages_panel.is_show_all(&s1.tab_id));
+}
+
+#[test]
+fn raw_prefix_bounds_control_char_flood_and_sanitizes_after() {
+    let profile = unique("prof-ctrl");
+    let recv = unique("recv-ctrl");
+    let mut hub = crate::MessageHub::default();
+
+    let mut flood = "\x07".repeat(64 * 1024);
+    flood.push_str("after-secret");
+    hub.history.push_back(crate::MsgRecord {
+        profile_id: profile.clone(),
+        id: 1,
+        from_session_id: Some(1),
+        from_tab_id: Some("s".to_owned()),
+        from_label: "alpha".to_owned(),
+        tab_id: recv.clone(),
+        to_session_id: Some(2),
+        to_name: Some("beta".to_owned()),
+        workspace: "ws".to_owned(),
+        message: flood,
+        status: "delivered".to_owned(),
+        reason: None,
+        outcome_unknown: false,
+        sent_at_ms: 5_000,
+    });
+    hub.history.push_back(crate::MsgRecord {
+        profile_id: profile.clone(),
+        id: 2,
+        from_session_id: Some(1),
+        from_tab_id: Some("s".to_owned()),
+        from_label: "alpha".to_owned(),
+        tab_id: recv.clone(),
+        to_session_id: Some(2),
+        to_name: Some("beta".to_owned()),
+        workspace: "ws".to_owned(),
+        message: "\x07\x1b\u{202e}".to_owned(),
+        status: "delivered".to_owned(),
+        reason: None,
+        outcome_unknown: false,
+        sent_at_ms: 6_000,
+    });
+
+    let snap = read_history_snapshot_from(
+        &hub,
+        make_key(&profile, &recv, Some(2), MessageDirection::Received, true),
+    );
+    // id=1 had 64 KiB of control chars followed by visible text past the raw cap.
+    // Because we bound the raw prefix under the lock, "after-secret" is NOT read
+    // or displayed; the entry keeps empty preview with truncated=true -> ["…"].
+    let entry_flood = snap.entries.iter().find(|e| e.id == 1).unwrap();
+    assert_eq!(entry_flood.preview, "");
+    assert!(entry_flood.truncated);
+    assert_eq!(
+        two_lines(&entry_flood.preview, entry_flood.truncated, BODY_TEXT_WIDTH, BODY_TEXT_SIZE),
+        vec!["…".to_owned()]
+    );
+
+    // id=2 was short and control-only (not truncated): empty preview, no lines.
+    let entry_short = snap.entries.iter().find(|e| e.id == 2).unwrap();
+    assert_eq!(entry_short.preview, "");
+    assert!(!entry_short.truncated);
+    assert!(
+        two_lines(&entry_short.preview, entry_short.truncated, BODY_TEXT_WIDTH, BODY_TEXT_SIZE)
+            .is_empty()
+    );
+}
+
+#[test]
+fn status_lines_wrap_and_ellipsize_without_overflowing_width() {
+    let medium = "Not certain: handed over before restart; result is not known";
+    let lines = status_lines(medium, BODY_TEXT_WIDTH);
+    assert!(lines.len() >= 2, "expected wrapping for long reason: {lines:?}");
+    for line in &lines {
+        assert!(
+            crate::inspector::width_of(line, STATUS_TEXT_SIZE) <= BODY_TEXT_WIDTH + 0.5,
+            "status line overflowed width: {line}"
+        );
+    }
+    assert_eq!(lines.join(" "), medium);
+
+    let huge = format!("Not certain: {}", "very long reason detail ".repeat(8));
+    let huge_lines = status_lines(&huge, BODY_TEXT_WIDTH);
+    assert!(huge_lines.len() <= 2, "must cap status lines: {huge_lines:?}");
+    assert!(
+        huge_lines.last().unwrap().ends_with('…'),
+        "truncated status must end with ellipsis: {huge_lines:?}"
+    );
+    for line in &huge_lines {
+        assert!(
+            crate::inspector::width_of(line, STATUS_TEXT_SIZE) <= BODY_TEXT_WIDTH + 0.5,
+            "status line overflowed width: {line}"
+        );
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn write_bmp(path: &std::path::Path, shot: &surface_wgpu::Capture) {
     let mut file = b"BM".to_vec();

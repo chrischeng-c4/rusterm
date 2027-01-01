@@ -2646,6 +2646,106 @@ while (1) {{
         );
     }
 
+    #[test]
+    fn heard_of_text_keeps_unknown_outcome_for_both_history_paths() {
+        let _home = Home::new();
+        let tab_id = "held-unknown-outcome-tab";
+        let mut s = crate::resume_guard::tests::tab(None, None);
+        s.tab_id = tab_id.to_owned();
+        let mut rusterm = crate::resume_guard::tests::rusterm(vec![s]);
+
+        // Path A: History::Has(id) with outcome: "unknown".
+        let id_unknown = record_msg(0, tab_id, "maybe-arrived");
+        rusterm.awaited.insert(
+            tab_id.to_owned(),
+            Awaited {
+                typing: Some(History::Has(id_unknown)),
+                ..Awaited::default()
+            },
+        );
+        let unknown_answer = serde_json::json!({
+            "status": "failed",
+            "reason": "connection broke mid-paste",
+            "outcome": "unknown",
+        });
+        rusterm.heard_of_text(tab_id, &unknown_answer, false);
+        {
+            let hub = crate::msg_hub().lock().unwrap();
+            let rec = hub
+                .history
+                .iter()
+                .find(|r| r.id == id_unknown)
+                .expect("record has");
+            assert_eq!(rec.status, "failed");
+            assert!(
+                rec.outcome_unknown,
+                "History::Has must preserve outcome: unknown"
+            );
+        }
+
+        // Path B: History::IfItFails(record) with outcome: "unknown".
+        let marker = "held-if-it-fails-unknown-marker";
+        let rec = MsgRecord {
+            profile_id: String::new(),
+            id: 0,
+            from_session_id: None,
+            from_tab_id: None,
+            from_label: "cli".into(),
+            tab_id: tab_id.to_owned(),
+            to_session_id: None,
+            to_name: None,
+            workspace: "home".into(),
+            message: marker.to_owned(),
+            status: String::new(),
+            reason: None,
+            outcome_unknown: false,
+            sent_at_ms: 0,
+        };
+        rusterm.awaited.insert(
+            tab_id.to_owned(),
+            Awaited {
+                typing: Some(History::IfItFails(Box::new(rec))),
+                ..Awaited::default()
+            },
+        );
+        rusterm.heard_of_text(tab_id, &unknown_answer, false);
+        {
+            let hub = crate::msg_hub().lock().unwrap();
+            let rec = hub
+                .history
+                .iter()
+                .find(|r| r.message == marker)
+                .expect("record if_it_fails");
+            assert_eq!(rec.status, "failed");
+            assert!(
+                rec.outcome_unknown,
+                "History::IfItFails must preserve outcome: unknown"
+            );
+        }
+
+        // Known failure (no outcome: "unknown") stays false.
+        let id_known = record_msg(0, tab_id, "definitely-not-sent");
+        rusterm.awaited.insert(
+            tab_id.to_owned(),
+            Awaited {
+                typing: Some(History::Has(id_known)),
+                ..Awaited::default()
+            },
+        );
+        rusterm.heard_of_text(
+            tab_id,
+            &serde_json::json!({ "status": "failed", "reason": "tab closed" }),
+            false,
+        );
+        let hub = crate::msg_hub().lock().unwrap();
+        let rec = hub
+            .history
+            .iter()
+            .find(|r| r.id == id_known)
+            .expect("record known");
+        assert!(!rec.outcome_unknown);
+    }
+
     fn pump_until_tab(
         window: &mut Harness,
         state: Shared,

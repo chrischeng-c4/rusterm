@@ -792,3 +792,75 @@ fn messages_section_in_shell_tab_and_default_folded() {
     assert!(oy < my, "Messages must sit below Overview on shell tab");
     let _ = Write::flush(&mut std::io::sink());
 }
+
+#[test]
+fn messages_section_refreshes_on_reopen_and_resets_show_all_when_tab_changes_while_hidden() {
+    let dir = Scratch::new("reopen");
+    let root = dir.path();
+    let mut w = MsgWindow::open(
+        WIDE,
+        vec![json!({ "folder": root }), json!({ "folder": root })],
+        IDLE_SCRIPT,
+    );
+    w.shows("inspector-section-messages");
+    let tabs = w.tab_list();
+    let sid0 = tabs[0]["session_id"].as_u64().unwrap();
+    let sid1 = tabs[1]["session_id"].as_u64().unwrap();
+
+    // Send 7 messages from tab 0 to tab 1 (fail oversize so no delivery wait needed).
+    let big = "x".repeat(65 * 1024);
+    for i in 1..=7 {
+        let res = w.rpc(
+            "msg.send",
+            json!({
+                "to": sid1.to_string(),
+                "from_session_id": sid0,
+                "from_label": "alpha",
+                "message": format!("reopen-{i}-{big}"),
+            }),
+        );
+        assert_eq!(res["deliveries"][0]["status"], "failed");
+    }
+
+    // Open Messages on tab 0, switch to Sent, expand Show all (7).
+    press(&mut w.harness, "inspector-section-messages");
+    press(&mut w.harness, "inspector-messages-dir-sent");
+    w.shows("inspector-messages-show-all");
+    press(&mut w.harness, "inspector-messages-show-all");
+    assert!(!has(&w.harness, "inspector-messages-show-all"));
+
+    // Fold Messages, record an 8th message while folded, then unfold on the same tab.
+    press(&mut w.harness, "inspector-section-messages");
+    assert_eq!(
+        expanded_of(&w.harness, "inspector-section-messages"),
+        Some(false)
+    );
+    let res8 = w.rpc(
+        "msg.send",
+        json!({
+            "to": sid1.to_string(),
+            "from_session_id": sid0,
+            "from_label": "alpha",
+            "message": format!("reopen-8-{big}"),
+        }),
+    );
+    assert_eq!(res8["deliveries"][0]["status"], "failed");
+
+    press(&mut w.harness, "inspector-section-messages");
+    w.wait_for("8th message appears immediately on reopen", |h| {
+        texts_of(h, "inspector-card-messages").contains("reopen-8-")
+    });
+
+    // While Messages is folded, switch away to tab 1 and back to tab 0:
+    // Show all must be reset when unfolded again on tab 0.
+    press(&mut w.harness, "inspector-section-messages");
+    press(&mut w.harness, "session-1");
+    press(&mut w.harness, "session-0");
+    press(&mut w.harness, "inspector-section-messages");
+    w.shows("inspector-messages-show-all");
+    assert!(
+        texts_of(&w.harness, "inspector-messages-show-all").contains("Show all (8)"),
+        "expected Show all (8) after hidden tab switch, got: {}",
+        texts_of(&w.harness, "inspector-messages-show-all")
+    );
+}
