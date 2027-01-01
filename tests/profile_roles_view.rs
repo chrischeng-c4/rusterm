@@ -577,7 +577,10 @@ fn reopening_settings_during_slow_catalog_loads_fresh_list() {
     click(&mut win.harness, "profile-menu-button");
     click(&mut win.harness, "profile-manage");
 
-    // Change the stand-in output for the follow-up load, then release the first load.
+    // Release the first load after rewriting `agy.models`. Load 1's reply is
+    // discarded because closing bumped the generation, and the single queued
+    // follow-up `load(..., false)` populates the reopened dialog (reading the
+    // fresh cache that load 1 wrote, so `agy models` runs only once here).
     fs::write(
         data.path().join("agy.models"),
         "gemini-helium-high\tFresh After Reopen (High)\n",
@@ -585,7 +588,6 @@ fn reopening_settings_during_slow_catalog_loads_fresh_list() {
     .unwrap();
     fs::remove_file(data.path().join("agy.models.wait")).unwrap();
 
-    // The first load's reply is discarded; a single queued follow-up loads the fresh list.
     win.wait_for(
         "follow-up agy catalog visible after reopen",
         Duration::from_secs(15),
@@ -596,7 +598,7 @@ fn reopening_settings_during_slow_catalog_loads_fresh_list() {
             .unwrap()
             .lines()
             .count(),
-        2
+        1
     );
 }
 
@@ -625,12 +627,16 @@ fn empty_saved_role_object_keeps_file_unchanged_when_picking_same_agent() {
         Duration::from_secs(12),
         Some(file.clone()),
     );
-    win.wait_for("initial startup save settled", Duration::from_secs(10), |_| {
-        fs::read_to_string(&file)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .is_some_and(|v| v["workspaces"][0]["tabs"][0].get("tab_id").is_some())
-    });
+    win.wait_for(
+        "initial startup save settled",
+        Duration::from_secs(10),
+        |_| {
+            fs::read_to_string(&file)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .is_some_and(|v| v["workspaces"][0]["tabs"][0].get("tab_id").is_some())
+        },
+    );
     let settled_file = fs::read_to_string(&file).unwrap();
     let settled_json: Value = serde_json::from_str(&settled_file).unwrap();
     assert_eq!(settled_json["profile"]["roles"]["worker"], json!({}));

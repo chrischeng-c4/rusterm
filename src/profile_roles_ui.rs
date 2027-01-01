@@ -171,12 +171,12 @@ pub(crate) fn distinct_efforts(catalog: &AgentCatalog) -> Vec<String> {
     out
 }
 
-enum ParsedRole {
+pub(crate) enum ParsedRole {
     Valid(AgentKind, RoleSpec),
     Broken { raw_agent: Option<String> },
 }
 
-fn parse_saved_role(defaults: &RoleDefaults, role: AgentRole) -> ParsedRole {
+pub(crate) fn parse_saved_role(defaults: &RoleDefaults, role: AgentRole) -> ParsedRole {
     match defaults {
         RoleDefaults::Empty => {
             let spec = role.default_spec();
