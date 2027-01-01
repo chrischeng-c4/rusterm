@@ -504,11 +504,16 @@ fn multi_source_queue_and_dismiss_one_leave_other_sources_intact() {
     assert!(window.has("ask-queue-next"));
     assert!(window.texts().contains("billing-worker"));
 
-    // Closing the active question sends dismissed ONLY to w1 and leaves w2 intact.
+    // Closing the active question asks first, then sends stopped ONLY to w1 and leaves w2 intact.
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     assert_eq!(
         window.answer_of(q1),
-        json!({"result": "not_answered", "reason": "dismissed"})
+        json!({
+            "result": "not_answered",
+            "reason": "stopped",
+            "next": "The user closed the question and wants you to stop. Do not decide by yourself, do not go on with other work, do not ask the question again (not even in plain text), and do not list or offer the options again. Reply with one short sentence saying you stopped and are waiting for the next message, then end your turn."
+        })
     );
     window.until("q2 promoted", |w| w.texts().contains("Invoice format?"));
     assert!(window.texts().contains("Pending 1 / 1"));
@@ -949,6 +954,7 @@ fn ambiguous_console_stays_local_and_console_self_ask_has_no_waiting_strip() {
     assert!(err.contains("multiple tabs named 'console'"), "{err}");
 
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(local);
 
     // Designate tab 2 (`c2`) as console, then console asks itself -> stays local directly.
@@ -3349,10 +3355,16 @@ fn console_ask_first_and_stop_route_only_to_asking_worker_and_advance_queue() {
     window.open_tab_menu(0);
     window.press("tab-menu-console");
 
-    let q1 = w1.ask(&[], &call(&[question("Auth", "Auth method?", &["OAuth", "Key"])]));
+    let q1 = w1.ask(
+        &[],
+        &call(&[question("Auth", "Auth method?", &["OAuth", "Key"])]),
+    );
     window.open_questions();
     window.until("q1", |w| w.texts().contains("Auth method?"));
-    let q2 = w2.ask(&[], &call(&[question("Bill", "Invoice format?", &["PDF", "CSV"])]));
+    let q2 = w2.ask(
+        &[],
+        &call(&[question("Bill", "Invoice format?", &["PDF", "CSV"])]),
+    );
     window.until("q2", |w| w.texts().contains("Pending 1 / 2"));
 
     // Ask the agent first on worker 1: only w1 gets asked_back, w2 stays queued.

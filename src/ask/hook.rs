@@ -52,8 +52,28 @@ pub(crate) fn run(
     0
 }
 
-fn hook_output(_tool: &Value, _answer: &Value) -> Option<Value> {
-    None
+fn hook_output(tool: &Value, answer: &Value) -> Option<Value> {
+    if answer["result"] == "asked_back"
+        || (answer["result"] == "not_answered" && answer["reason"] == "stopped")
+    {
+        return Some(json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": answer.to_string(),
+            }
+        }));
+    }
+    let answers = answers(&tool["questions"], answer)?;
+    let mut updated = tool.clone();
+    updated["answers"] = answers.into();
+    Some(json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "updatedInput": updated,
+        }
+    }))
 }
 
 /// What the hook says, when the user answered in the window.
@@ -82,14 +102,7 @@ fn answer(socket: &Path, take: Duration, input: &str) -> Option<Value> {
         client::Asker::Hook,
     )
     .ok()??;
-    let answers = answers(&tool["questions"], &answer)?;
-    let mut updated = tool.clone();
-    updated["answers"] = answers.into();
-    Some(json!({"hookSpecificOutput": {
-        "hookEventName": "PreToolUse",
-        "permissionDecision": "allow",
-        "updatedInput": updated,
-    }}))
+    hook_output(tool, &answer)
 }
 
 /// How often the program looks whether the script that started it is there.
@@ -318,12 +331,19 @@ mod tests {
         assert!(answers(&tool["questions"], &stopped).is_none());
         assert!(answers(&tool["questions"], &json!({"result": "future_kind"})).is_none());
         assert!(answers(&tool["questions"], &super::super::not_answered("timeout")).is_none());
-        assert!(answers(&tool["questions"], &super::super::not_answered("tab_closed")).is_none());
+        assert!(answers(
+            &tool["questions"],
+            &super::super::not_answered("tab_closed")
+        )
+        .is_none());
         assert!(answers(&tool["questions"], &super::super::not_answered("dismissed")).is_none());
 
         // Full hook decision output must deny with full JSON in permissionDecisionReason.
         let got_back = super::hook_output(&tool, &asked_back).expect("deny for asked_back");
-        assert_eq!(got_back["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+        assert_eq!(
+            got_back["hookSpecificOutput"]["hookEventName"],
+            "PreToolUse"
+        );
         assert_eq!(got_back["hookSpecificOutput"]["permissionDecision"], "deny");
         assert_eq!(
             got_back["hookSpecificOutput"]["permissionDecisionReason"],
@@ -350,7 +370,10 @@ mod tests {
         );
 
         let got_stop = super::hook_output(&tool, &stopped).expect("deny for stopped");
-        assert_eq!(got_stop["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+        assert_eq!(
+            got_stop["hookSpecificOutput"]["hookEventName"],
+            "PreToolUse"
+        );
         assert_eq!(got_stop["hookSpecificOutput"]["permissionDecision"], "deny");
         assert_eq!(
             got_stop["hookSpecificOutput"]["permissionDecisionReason"],

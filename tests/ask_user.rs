@@ -551,7 +551,11 @@ fn a_closed_question_is_not_answered() {
     window.shows("inspector-waiting-dot");
     window.open_questions();
     window.press("ask-close");
-    assert_eq!(window.answer_of(asked), not_answered("dismissed"));
+    window.press("ask-stop-confirm");
+    assert_eq!(
+        window.answer_of(asked),
+        json!({"result": "not_answered", "reason": "stopped", "next": STOPPED_NEXT})
+    );
     window.gone("ask-panel");
     assert!(!window.has("ask-notice"));
 }
@@ -601,6 +605,7 @@ fn a_tab_with_a_question_waits_for_the_user() {
     window.until("output", |w| w.has("ask-panel"));
     assert_eq!(window.status(&caller), "waiting");
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
     assert_eq!(window.status(&caller), before);
 }
@@ -737,6 +742,7 @@ fn the_panel_changes_the_size_of_the_terminal_once() {
     window.shows("ask-panel");
     wait(&mut window, &caller, 1);
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
     wait(&mut window, &caller, 1);
 }
@@ -876,6 +882,7 @@ fn a_line_break_in_a_question_or_an_explanation_becomes_a_blank() {
     assert!(texts.contains("Which sign-in?"), "{texts}");
     assert!(texts.contains("No passwords kept."), "{texts}");
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 }
 
@@ -1498,6 +1505,7 @@ fn the_measures_of_a_layout_grow_in_a_straight_line_with_the_texts() {
         });
         let count = measures_of_a_layout(&window);
         window.press("ask-close");
+        window.press("ask-stop-confirm");
         window.answer_of(asked);
         count
     };
@@ -1598,6 +1606,7 @@ fn long_texts_wrap_and_every_control_stays_in_the_window() {
     // Two lines of the question and one of the answer, one below the other.
     assert!(row.height > 55., "{row:?}");
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 
     // Long-text multi-choice question where Next (ask-send) is shown: verify
@@ -1639,6 +1648,7 @@ fn long_texts_wrap_and_every_control_stays_in_the_window() {
         }
     }
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked_multi);
 }
 
@@ -1694,6 +1704,7 @@ fn the_choice_with_the_keyboard_is_scrolled_into_view() {
     assert_eq!(window.focused().as_deref(), Some("ask-option-3"));
     assert!(in_view(&window, "ask-option-3"));
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 }
 
@@ -1762,6 +1773,7 @@ fn a_small_window_gives_the_panel_more_and_keeps_six_rows_of_the_terminal() {
     window.harness.settle(Duration::from_millis(50), LIMIT);
     window.harness.draw();
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(second);
 }
 
@@ -1870,6 +1882,7 @@ fn a_long_name_of_a_question_is_one_line() {
         assert!(name <= 20., "the name of question {n} takes {name} px");
     }
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 }
 
@@ -1949,6 +1962,7 @@ fn the_scroll_bar_lies_over_no_text_of_a_question() {
         );
     }
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 }
 
@@ -2005,6 +2019,7 @@ fn the_header_of_long_names_stays_one_line() {
             }
         }
         window.press("ask-close");
+        window.press("ask-stop-confirm");
         window.answer_of(asked);
         window.gone("ask-panel");
         window.harness.resize(1200., 800.);
@@ -2167,7 +2182,22 @@ fn a_question_that_the_user_closes_goes_back_to_claude_code() {
     window.shows("inspector-waiting-dot");
     window.open_questions();
     window.press("ask-close");
-    says_nothing(&mut window, hook, "closed");
+    window.press("ask-stop-confirm");
+    // #537: closing sends `stopped`, so the hook denies with the full JSON in permissionDecisionReason.
+    let (code, out, _) = window.end_of(hook);
+    assert_eq!(code, 0);
+    let hook_out: Value = serde_json::from_str(&out).expect("hook json");
+    assert_eq!(hook_out["hookSpecificOutput"]["permissionDecision"], "deny");
+    let reason: Value = serde_json::from_str(
+        hook_out["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        reason,
+        json!({"result": "not_answered", "reason": "stopped", "next": STOPPED_NEXT})
+    );
 }
 
 #[test]
@@ -2302,11 +2332,30 @@ fn rustermd_hears_which_tabs_have_a_panel() {
     let mut window = Window::on(Arc::new(rusterm::notify::NoopNotifier), socket);
     let caller = window.caller();
     hears(&mut window, &asking, &[]);
+    // Answering clears `asking`.
+    let asked = caller.ask(&[], &login());
+    hears(&mut window, &asking, &[caller.session]);
+    window.open_questions();
+    window.press("ask-option-0");
+    window.press("ask-send");
+    window.answer_of(asked);
+    hears(&mut window, &asking, &[]);
+
+    // #537 Rule 11: after `stopped`, the tab stays in `asking` so Auto-Ask leaves it alone.
     let asked = caller.ask(&[], &login());
     hears(&mut window, &asking, &[caller.session]);
     window.open_questions();
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
+    let_pass(&mut window, Duration::from_millis(200));
+    assert!(asking.try_iter().all(|heard| heard == [caller.session]));
+
+    // Clear `stopped` by sending a message to the tab (next input or message resumes Auto-Ask).
+    window.rpc(
+        "tab.send",
+        json!({"session_id": caller.session, "text": "ok", "enter": true}),
+    );
     hears(&mut window, &asking, &[]);
 
     let mut asked = caller.ask(&[], &login());
@@ -2754,7 +2803,11 @@ fn arrow_up_down_moves_within_question_and_left_right_switches_questions_with_im
     assert!(window.texts().contains("Custom scope"));
     assert_eq!(window.focused().as_deref(), Some("ask-option-1"));
     window.press("ask-close");
-    assert_eq!(window.answer_of(asked), not_answered("dismissed"));
+    window.press("ask-stop-confirm");
+    assert_eq!(
+        window.answer_of(asked),
+        json!({"result": "not_answered", "reason": "stopped", "next": STOPPED_NEXT})
+    );
 
     // Fresh call: test ArrowRight + immediate Enter (0ms wait) on Q2, ArrowDown + immediate Enter on Q3,
     // and missing-answer jump-back to unanswered Q1!
@@ -3003,6 +3056,7 @@ fn same_spot_rapid_double_click_is_blocked_while_different_spot_works_immediatel
     );
 
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 }
 
@@ -3093,6 +3147,7 @@ fn same_spot_double_click_guards_back_cancel_review_tabs_next_and_ignores_stale_
     window.press("ask-cancel");
     window.shows("ask-row-2");
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 
     // 5. Rapid double-click on Next (ask-send) from Q2 -> Review must NOT submit Review.
@@ -3130,6 +3185,7 @@ fn same_spot_double_click_guards_back_cancel_review_tabs_next_and_ignores_stale_
         "Rapid double-click on Next must not immediately submit Review"
     );
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 
     // 6. Stale coordinates: non-transitioning click or cancelled drag followed by
@@ -3158,6 +3214,7 @@ fn same_spot_double_click_guards_back_cancel_review_tabs_next_and_ignores_stale_
         "Click at pos0 after keyboard transition must work immediately"
     );
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 
     // Cancelled drag (down on Q1 opt0, up outside) + keyboard ArrowRight -> immediate click on Q2 opt0 works.
@@ -3185,6 +3242,7 @@ fn same_spot_double_click_guards_back_cancel_review_tabs_next_and_ignores_stale_
         "Click after cancelled drag + ArrowRight must work immediately"
     );
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 }
 
@@ -3223,6 +3281,7 @@ fn held_pointer_or_space_across_question_switch_does_not_activate_new_question()
         window.texts()
     );
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 
     // 2. Space cross-question release on single-choice Q1 -> advances to Q2 -> release does NOT pick Q2.
@@ -3247,6 +3306,7 @@ fn held_pointer_or_space_across_question_switch_does_not_activate_new_question()
         "Releasing Space held from Q1 onto Q2 must NOT pick Q2"
     );
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 
     // 3. Space on multi-choice Q1 -> ArrowRight to Q2 -> release does NOT toggle Q2.
@@ -3280,6 +3340,7 @@ fn held_pointer_or_space_across_question_switch_does_not_activate_new_question()
         "Releasing Space held from multi Q1 onto multi Q2 must NOT toggle Q2"
     );
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 
     // 4. Native Space-on-release button (ask-tab-0 on Q1 -> ArrowRight to Q2 -> release)
@@ -3310,6 +3371,7 @@ fn held_pointer_or_space_across_question_switch_does_not_activate_new_question()
         "Releasing Space held on ask-tab-0 across question switch must NOT jump back to Q1"
     );
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 }
 
@@ -3430,6 +3492,7 @@ fn options_stack_vertically_on_wide_windows_with_compact_rows_and_shortcut_hints
         "{texts}"
     );
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 
     // Verify long descriptions genuinely wrap on both narrow and wide widths.
@@ -3468,6 +3531,7 @@ fn options_stack_vertically_on_wide_windows_with_compact_rows_and_shortcut_hints
         );
     }
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked_long);
 }
 
@@ -3519,6 +3583,7 @@ fn modified_enter_and_space_do_not_bypass_guards_or_submit() {
         "Shift+Enter / Shift+Space on option must not pick or advance"
     );
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 
     // 2. Single-question Answer (ask-send): modified Enter/Space must not submit inside or after guard.
@@ -3621,12 +3686,20 @@ fn held_enter_and_space_on_fold_close_and_send_do_not_leak_to_terminal() {
     stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
     wait_line(&mut window, &caller, "LINE-1:[]");
 
-    // 2. Close via held Enter -> trailing repeats must not reach terminal; normal Enter still works.
+    // 2. Close via held Enter -> first Enter opens confirmation focused on Keep;
+    //    Enter on Tell it to stop sends `stopped`, and trailing repeats must not reach terminal.
     window.press("ask-open");
     window.shows("ask-close");
     focus_id(&mut window, "ask-close");
     stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
-    assert_eq!(window.answer_of(asked), not_answered("dismissed"));
+    window.shows("ask-stop-bar");
+    assert_eq!(window.focused().as_deref(), Some("ask-stop-keep"));
+    focus_id(&mut window, "ask-stop-confirm");
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    assert_eq!(
+        window.answer_of(asked),
+        json!({"result": "not_answered", "reason": "stopped", "next": STOPPED_NEXT})
+    );
     window.until("terminal focus after close", |w| {
         w.focused().as_deref() == Some(term_id.as_str())
     });
@@ -3693,10 +3766,37 @@ fn held_enter_and_space_on_fold_close_and_send_do_not_leak_to_terminal() {
     }
     assert!(
         window.has("ask-panel"),
-        "Space on ask-close must not dismiss before release"
+        "Space on ask-close must not open confirmation before release"
     );
     release_key(&mut window, Key::Space);
-    assert_eq!(window.answer_of(asked), not_answered("dismissed"));
+    window.shows("ask-stop-bar");
+    assert_eq!(window.focused().as_deref(), Some("ask-stop-keep"));
+    focus_id(&mut window, "ask-stop-confirm");
+    stroke_key(
+        &mut window,
+        Key::Space,
+        Some(" "),
+        Modifiers::default(),
+        false,
+    );
+    for _ in 0..2 {
+        stroke_key(
+            &mut window,
+            Key::Space,
+            Some(" "),
+            Modifiers::default(),
+            true,
+        );
+    }
+    assert!(
+        window.has("ask-stop-bar"),
+        "Space on ask-stop-confirm must not stop before release"
+    );
+    release_key(&mut window, Key::Space);
+    assert_eq!(
+        window.answer_of(asked),
+        json!({"result": "not_answered", "reason": "stopped", "next": STOPPED_NEXT})
+    );
     window.until("terminal focus after Space close", |w| {
         w.focused().as_deref() == Some(term_id.as_str())
     });
@@ -3799,14 +3899,16 @@ fn tab_entry_from_outside_options_remembers_focused_option() {
         "Tab from ask-close into option 0 must be remembered"
     );
 
-    // On Q2 (has Back): Shift+Tab from ask-own -> ask-back -> ask-option-2 -> remembered.
+    // On Q2 (has Back): ask-own sits above the button row, so Shift+Tab from
+    // ask-own returns directly to ask-option-2 and Tab from ask-own moves to ask-back.
     window.press("ask-tab-1");
     window.shows("ask-back");
     focus_id(&mut window, "ask-own");
     stroke_key(&mut window, Key::Tab, None, shift, false);
-    assert_eq!(window.focused().as_deref(), Some("ask-back"));
-    stroke_key(&mut window, Key::Tab, None, shift, false);
     assert_eq!(window.focused().as_deref(), Some("ask-option-2"));
+    focus_id(&mut window, "ask-own");
+    stroke_key(&mut window, Key::Tab, None, Modifiers::default(), false);
+    assert_eq!(window.focused().as_deref(), Some("ask-back"));
     window.press("ask-tab-0");
     window.press("ask-tab-1");
     assert_eq!(
@@ -3815,6 +3917,7 @@ fn tab_entry_from_outside_options_remembers_focused_option() {
         "Shift+Tab from ask-back into last option must be remembered"
     );
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 
     // Narrow (900x600): tabs sit in second row before ask-option-0.
@@ -3838,6 +3941,7 @@ fn tab_entry_from_outside_options_remembers_focused_option() {
         "Tab from narrow ask-tab-2 into option 0 must be remembered"
     );
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 }
 
@@ -4307,6 +4411,7 @@ fn non_input_controls_support_arrows_and_digits_while_own_field_keeps_arrows_and
     );
     window.press("ask-cancel");
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 
     // Single-choice question with option already picked + empty own-answer field:
@@ -4362,6 +4467,7 @@ fn non_input_controls_support_arrows_and_digits_while_own_field_keeps_arrows_and
         "用郵件"
     );
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 
     // Multi-question single-choice with option picked + empty own field -> Enter must not advance!
@@ -4388,6 +4494,7 @@ fn non_input_controls_support_arrows_and_digits_while_own_field_keeps_arrows_and
         "Enter in empty ask-own on multi-question single-choice must not advance with old pick"
     );
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 }
 
@@ -4468,6 +4575,7 @@ fn tab_option_focus_is_remembered_across_question_switches() {
     );
 
     window.press("ask-close");
+    window.press("ask-stop-confirm");
     window.answer_of(asked);
 }
 
@@ -4494,8 +4602,10 @@ fn is_disabled(window: &Window, id: &str) -> bool {
 
 fn set_text(window: &mut Window, id: &str, text: &str) {
     window.press(id);
-    let mut cmd_a = Modifiers::default();
-    cmd_a.meta = true;
+    let cmd_a = Modifiers {
+        meta: true,
+        ..Modifiers::default()
+    };
     stroke_key(window, Key::Character("a".into()), Some("a"), cmd_a, false);
     window
         .harness
@@ -4528,7 +4638,9 @@ fn ask_the_agent_first_sends_exact_result_once_and_keeps_drafts_apart() {
         .texts()
         .contains("What do you want to know? The agent explains and asks again."));
     assert!(window.texts().contains("Back to the choices"));
-    assert!(window.texts().contains("Enter Ask · Esc Back to the choices"));
+    assert!(window
+        .texts()
+        .contains("Enter Ask · Esc Back to the choices"));
 
     // Blank-only text cannot be sent.
     set_text(&mut window, "ask-back-input", "   ");
@@ -4537,7 +4649,11 @@ fn ask_the_agent_first_sends_exact_result_once_and_keeps_drafts_apart() {
     assert!(window.has("ask-panel"));
 
     // Type a question back, go back with Esc, verify both drafts survive.
-    set_text(&mut window, "ask-back-input", "What do you mean by compact?");
+    set_text(
+        &mut window,
+        "ask-back-input",
+        "What do you mean by compact?",
+    );
     stroke_key(&mut window, Key::Escape, None, Modifiers::default(), false);
     window.gone("ask-back-input");
     assert_eq!(value_of(&window, "ask-own"), "my own draft");
@@ -4561,6 +4677,8 @@ fn ask_the_agent_first_sends_exact_result_once_and_keeps_drafts_apart() {
             "next": ASKED_BACK_NEXT
         })
     );
+    // #539 Rule 5: unfold Questions to inspect the brief outcome note.
+    window.open_questions();
     window.until("outcome", |w| {
         w.texts()
             .contains("Your question went to the agent. It explains and asks again.")
@@ -4690,6 +4808,8 @@ fn close_confirms_first_blocks_keys_behind_and_sends_stopped_once() {
             "next": STOPPED_NEXT
         })
     );
+    // #539 Rule 5: unfold Questions to inspect the brief outcome note.
+    window.open_questions();
     window.until("stopped outcome", |w| {
         w.texts()
             .contains("The agent was told to stop and wait for you.")
@@ -4744,13 +4864,14 @@ fn caller_gone_while_asking_back_or_confirming_stop_shows_left_notice() {
 fn mcp_and_hook_end_to_end_receive_asked_back_and_stopped() {
     let mut window = Window::open();
     let caller = window.caller();
-    window.open_questions();
 
     // 1. MCP asked_back
     let mut server = Mcp::start(&caller, &[]);
     server.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}));
     let _ = server.next(&mut window);
     server.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rusterm_ask_user","arguments":login()}}));
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
     window.shows("ask-first");
     window.press("ask-first");
     set_text(&mut window, "ask-back-input", "Which option is safer?");
@@ -4770,6 +4891,7 @@ fn mcp_and_hook_end_to_end_receive_asked_back_and_stopped() {
 
     // 2. MCP stopped
     server.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rusterm_ask_user","arguments":login()}}));
+    window.open_questions();
     window.shows("ask-close");
     window.press("ask-close");
     window.press("ask-stop-confirm");

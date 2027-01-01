@@ -55,9 +55,21 @@ pub(crate) struct Asks {
     pub returned: HashMap<SessionId, String>,
     /// What a tab says of the answer that was just sent.
     pub answered: HashMap<SessionId, (u64, String)>,
+    /// Brief non-answer feedback after `asked_back` or `stopped` (#537).
+    pub outcome: HashMap<SessionId, (u64, Outcome)>,
+    /// Originating tabs stopped by the user (#537): kept in `panels()` so
+    /// Auto-Ask stays silent until the next user input or message.
+    pub stopped: HashMap<SessionId, u64>,
     count: u64,
     /// The tabs whose question came or went since the window last looked.
     pub news: Vec<SessionId>,
+}
+
+/// Non-answer outcome shown briefly after sending `asked_back` or `stopped` (#537).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    AskedBack,
+    Stopped,
 }
 
 /// Source metadata for the cancellation notice shown on a tab (#499).
@@ -136,6 +148,16 @@ pub(crate) struct Draft {
     /// Monotonic token for each forward confirmation bar open/close so a stale
     /// confirm action delivered after `Esc` is ignored (#499).
     pub confirm_forward_seq: u64,
+    /// True while writing a clarification question back to the agent (#537).
+    pub ask_back_open: bool,
+    /// Per-question text written back to the agent, kept apart from `own` (#537).
+    pub ask_back_text: Vec<String>,
+    /// Monotonic guard token for each ask-back open/close (#537).
+    pub ask_back_seq: u64,
+    /// True while confirming **Tell the agent to stop** (#537).
+    pub confirming_stop: bool,
+    /// Monotonic guard token for each stop confirmation open/close (#537).
+    pub confirm_stop_seq: u64,
     pub folded: bool,
 }
 
@@ -144,6 +166,21 @@ impl Waiting {
         !self.is_forwarded()
             && self.draft.confirming_forward
             && self.draft.confirm_forward_seq == seq
+    }
+
+    pub(crate) fn can_confirm_stop(&self, seq: u64) -> bool {
+        self.draft.confirming_stop && self.draft.confirm_stop_seq == seq
+    }
+
+    pub(crate) fn ask_back_text_at(&self, at: usize) -> &str {
+        self.draft.ask_back_text.get(at).map_or("", String::as_str)
+    }
+
+    pub(crate) fn can_send_ask_back(&self, seq: u64) -> bool {
+        self.draft.ask_back_open
+            && self.draft.ask_back_seq == seq
+            && self.draft.at < self.questions.len()
+            && !self.ask_back_text_at(self.draft.at).trim().is_empty()
     }
     pub(crate) fn is_forwarded(&self) -> bool {
         self.origin != self.answering
@@ -254,10 +291,14 @@ impl Waiting {
     }
 
     fn send(&self, result: Value) {
+        let _ = self.send_result(result);
+    }
+
+    fn send_result(&self, result: Value) -> bool {
         // A caller that left does not listen.
-        let _ = self
-            .reply
-            .try_send(ControlResponse::ok(self.request.clone(), result));
+        self.reply
+            .try_send(ControlResponse::ok(self.request.clone(), result))
+            .is_ok()
     }
 }
 
@@ -423,6 +464,9 @@ impl Asks {
                 one.draft.enter_guard_until = None;
                 one.draft.confirming_forward = false;
                 one.draft.confirm_forward_seq = one.draft.confirm_forward_seq.saturating_add(1);
+                one.draft.confirming_stop = false;
+                one.draft.confirm_stop_seq = one.draft.confirm_stop_seq.saturating_add(1);
+                one.draft.ask_back_seq = one.draft.ask_back_seq.saturating_add(1);
                 moved_origins.push(one.origin);
                 moved.push(one);
             } else {
@@ -484,6 +528,9 @@ impl Asks {
                 one.draft.enter_guard_until = None;
                 one.draft.confirming_forward = false;
                 one.draft.confirm_forward_seq = one.draft.confirm_forward_seq.saturating_add(1);
+                one.draft.confirming_stop = false;
+                one.draft.confirm_stop_seq = one.draft.confirm_stop_seq.saturating_add(1);
+                one.draft.ask_back_seq = one.draft.ask_back_seq.saturating_add(1);
                 returned_origins.push(origin);
                 fresh_targets.push(origin);
                 self.returned.insert(origin, reason.to_owned());
@@ -572,21 +619,33 @@ impl Asks {
                     .filter(|id| !self.went_back.contains(id))
                     .copied(),
             )
+            .chain(self.stopped.keys().copied())
             .collect();
         all.sort_unstable();
         all.dedup();
         all
     }
 
+    pub(crate) fn is_stopped(&self, session: SessionId) -> bool {
+        self.stopped.contains_key(&session)
+    }
+
+    pub(crate) fn stopped_before(&self, session: SessionId, input_seq: u64) -> bool {
+        self.stopped
+            .get(&session)
+            .is_some_and(|&seq| input_seq > seq)
+    }
+
     /// Whether `session` has any visible content for the Inspector Questions page
     /// (an active request, a read-only waiting card, a cancellation notice, a
-    /// return banner, or a brief answered confirmation).
+    /// return banner, or a brief answered/outcome confirmation).
     pub(crate) fn has_tab_panel(&self, session: SessionId) -> bool {
         self.of(session).is_some()
             || self.forwarded_from(session).is_some()
             || self.notices.contains_key(&session)
             || self.returned.contains_key(&session)
             || self.answered.contains_key(&session)
+            || self.outcome.contains_key(&session)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -601,6 +660,8 @@ impl Asks {
             || !self.notice_locked.is_empty()
             || !self.returned.is_empty()
             || !self.answered.is_empty()
+            || !self.outcome.is_empty()
+            || !self.stopped.is_empty()
     }
 }
 
@@ -634,6 +695,8 @@ pub(crate) fn orphans(app: &Rusterm) -> Vec<SessionId> {
         .chain(app.asks.notice_locked.iter().copied())
         .chain(app.asks.returned.keys().copied())
         .chain(app.asks.answered.keys().copied())
+        .chain(app.asks.outcome.keys().copied())
+        .chain(app.asks.stopped.keys().copied())
         .collect();
     gone.sort_unstable();
     gone.dedup();
@@ -798,8 +861,28 @@ pub(crate) fn handle_dead_session(
     app.asks.notice_locked.remove(&id);
     app.asks.returned.remove(&id);
     app.asks.answered.remove(&id);
+    app.asks.outcome.remove(&id);
+    app.asks.stopped.remove(&id);
     mark(app, id);
     timers
+}
+
+/// Clears `stopped` suppression for `id` when a message reaches the tab.
+pub(crate) fn clear_stopped(app: &mut Rusterm, id: SessionId) -> bool {
+    let removed = app.asks.stopped.remove(&id).is_some();
+    if removed {
+        app.asks.news.push(id);
+    }
+    removed
+}
+
+/// Clears `stopped` suppression for `id` once `user_input_seq` advances past
+/// the sequence recorded when the user confirmed **Tell it to stop**.
+pub(crate) fn check_stopped_input(app: &mut Rusterm, id: SessionId, input_seq: u64) -> bool {
+    if app.asks.stopped_before(id, input_seq) {
+        return clear_stopped(app, id);
+    }
+    false
 }
 
 /// Sets whether the tab of `id` waits for an answer here. The window has to
@@ -852,6 +935,7 @@ pub(crate) fn take(shared: Shared, envelope: ControlEnvelope) {
             }
             shared.1.update(|h| {
                 h.asks.answered.remove(&answering);
+                h.asks.outcome.remove(&answering);
                 h.asks.waiting.push(Waiting {
                     token,
                     generation: 1,
@@ -862,6 +946,7 @@ pub(crate) fn take(shared: Shared, envelope: ControlEnvelope) {
                     draft: Draft {
                         picks: vec![BTreeSet::new(); count],
                         own: vec![String::new(); count],
+                        ask_back_text: vec![String::new(); count],
                         focus: vec![0; count],
                         ..Draft::default()
                     },
@@ -1127,8 +1212,25 @@ pub(crate) enum Act {
         seq: u64,
         key: Option<RepeatKey>,
     },
-    Dismiss {
-        from_enter: bool,
+    /// Opens the "Ask the agent first" input view (#537).
+    StartAskBack,
+    /// Closes the "Ask the agent first" input view, keeping its text (#537).
+    CancelAskBack,
+    /// Updates the text for the current question's "Ask the agent first" field (#537).
+    AskBackText(String),
+    /// Sends `asked_back` for the active question (#537).
+    SendAskBack {
+        seq: u64,
+        key: Option<RepeatKey>,
+    },
+    /// Opens the ✕ **Tell the agent to stop?** confirmation bar (#537).
+    StartStopConfirm,
+    /// Closes the stop confirmation bar and keeps the question (#537).
+    CancelStopConfirm,
+    /// Confirms stopping the agent and sends `not_answered` with reason `stopped` (#537).
+    ConfirmStop {
+        seq: u64,
+        key: Option<RepeatKey>,
     },
 }
 
@@ -1233,10 +1335,19 @@ pub(crate) fn act(
     }
     let mut applied = false;
     let mut sent = None;
+    let mut sent_outcome = None;
+    let mut keep_focus_notice = false;
     let mut submitted_key = None;
     let mut next = None;
     let mut forwarded = false;
     let mut forward_timers = Vec::new();
+    let origin_input_seq = shared.0.with(|h| {
+        h.asks
+            .of(id)
+            .filter(|one| one.token == token)
+            .and_then(|one| sessions.live(one.origin))
+            .map_or(0, |live| live.transport().user_input_seq())
+    });
     shared.1.update(|h| {
         let live_pair = h
             .asks
@@ -1256,6 +1367,31 @@ pub(crate) fn act(
         };
         let count = one.questions.len();
         let at = one.draft.at;
+        let stop_open = one.draft.confirming_stop;
+        let ask_back_open = one.draft.ask_back_open;
+        if stop_open
+            && !matches!(
+                act,
+                Act::Fold(_)
+                    | Act::CancelStopConfirm
+                    | Act::ConfirmStop { .. }
+                    | Act::StartStopConfirm
+            )
+        {
+            return;
+        }
+        if ask_back_open
+            && !matches!(
+                act,
+                Act::Fold(_)
+                    | Act::CancelAskBack
+                    | Act::AskBackText(_)
+                    | Act::SendAskBack { .. }
+                    | Act::StartStopConfirm
+            )
+        {
+            return;
+        }
         match act {
             Act::Noop => {}
             Act::FocusOption(option) => {
@@ -1515,6 +1651,11 @@ pub(crate) fn act(
                             one.draft.confirming_forward = true;
                             one.draft.confirm_forward_seq =
                                 one.draft.confirm_forward_seq.saturating_add(1);
+                            one.draft.confirming_stop = false;
+                            one.draft.confirm_stop_seq =
+                                one.draft.confirm_stop_seq.saturating_add(1);
+                            one.draft.ask_back_open = false;
+                            one.draft.ask_back_seq = one.draft.ask_back_seq.saturating_add(1);
                             one.draft.notice = None;
                             applied = true;
                         }
@@ -1562,6 +1703,9 @@ pub(crate) fn act(
                     moved.draft.confirming_forward = false;
                     moved.draft.confirm_forward_seq =
                         moved.draft.confirm_forward_seq.saturating_add(1);
+                    moved.draft.confirming_stop = false;
+                    moved.draft.confirm_stop_seq = moved.draft.confirm_stop_seq.saturating_add(1);
+                    moved.draft.ask_back_seq = moved.draft.ask_back_seq.saturating_add(1);
                     moved.clear_pending_pointer();
                     moved.presses.borrow_mut().handles.clear();
                     moved.draft.last_transition_click = None;
@@ -1587,13 +1731,120 @@ pub(crate) fn act(
                     applied = true;
                 }
             }
-            Act::Dismiss { from_enter } => {
-                let at = h.asks.waiting.iter().position(|one| one.answering == id);
-                if let Some(at) = at {
-                    let one = h.asks.waiting.remove(at);
+            Act::StartAskBack => {
+                if at < count {
+                    one.clear_pending_pointer();
+                    one.draft.ask_back_open = true;
+                    one.draft.ask_back_seq = one.draft.ask_back_seq.saturating_add(1);
+                    one.draft.confirming_stop = false;
+                    one.draft.confirm_stop_seq = one.draft.confirm_stop_seq.saturating_add(1);
+                    one.draft.confirming_forward = false;
+                    one.draft.confirm_forward_seq = one.draft.confirm_forward_seq.saturating_add(1);
+                    one.draft.notice = None;
+                    if one.draft.ask_back_text.len() < count {
+                        one.draft.ask_back_text.resize(count, String::new());
+                    }
+                    applied = true;
+                }
+            }
+            Act::CancelAskBack => {
+                one.clear_pending_pointer();
+                one.draft.ask_back_open = false;
+                one.draft.ask_back_seq = one.draft.ask_back_seq.saturating_add(1);
+                applied = true;
+            }
+            Act::AskBackText(text) => {
+                if at < count {
+                    if one.draft.ask_back_text.len() < count {
+                        one.draft.ask_back_text.resize(count, String::new());
+                    }
+                    one.draft.ask_back_text[at] = super::clean_user_text(&text);
+                    applied = true;
+                }
+            }
+            Act::SendAskBack { seq, key } => {
+                if !one.can_send_ask_back(seq) {
+                    return;
+                }
+                let at_pos = h
+                    .asks
+                    .waiting
+                    .iter()
+                    .position(|w| w.answering == id && w.token == token);
+                if let Some(at_pos) = at_pos {
+                    let one = h.asks.waiting.remove(at_pos);
                     let origin = one.origin;
-                    one.send(super::not_answered("dismissed"));
-                    submitted_key = from_enter.then_some(RepeatKey::Enter);
+                    let name = (one.questions.len() > 1).then_some(one.questions[at].name.as_str());
+                    let msg = one.ask_back_text_at(at).trim();
+                    let delivered = one.send_result(super::asked_back(name, msg));
+                    if delivered {
+                        h.asks.count += 1;
+                        let out_seq = h.asks.count;
+                        h.asks.answered.remove(&id);
+                        h.asks.outcome.insert(id, (out_seq, Outcome::AskedBack));
+                        sent_outcome = Some(out_seq);
+                        submitted_key = key;
+                    } else {
+                        h.asks.keep(&one, false);
+                        if h.asks.of(id).is_some() || origin != id {
+                            h.asks.notice_locked.insert(id);
+                        }
+                        keep_focus_notice = true;
+                    }
+                    sent = Some(None);
+                    mark(h, id);
+                    if origin != id {
+                        mark(h, origin);
+                    }
+                    applied = true;
+                }
+            }
+            Act::StartStopConfirm => {
+                one.clear_pending_pointer();
+                if !one.draft.confirming_stop {
+                    one.draft.confirming_stop = true;
+                    one.draft.confirm_stop_seq = one.draft.confirm_stop_seq.saturating_add(1);
+                    one.draft.ask_back_open = false;
+                    one.draft.ask_back_seq = one.draft.ask_back_seq.saturating_add(1);
+                    one.draft.confirming_forward = false;
+                    one.draft.confirm_forward_seq = one.draft.confirm_forward_seq.saturating_add(1);
+                }
+                applied = true;
+            }
+            Act::CancelStopConfirm => {
+                one.clear_pending_pointer();
+                one.draft.confirming_stop = false;
+                one.draft.confirm_stop_seq = one.draft.confirm_stop_seq.saturating_add(1);
+                applied = true;
+            }
+            Act::ConfirmStop { seq, key } => {
+                if !one.can_confirm_stop(seq) {
+                    return;
+                }
+                let at_pos = h
+                    .asks
+                    .waiting
+                    .iter()
+                    .position(|w| w.answering == id && w.token == token);
+                if let Some(at_pos) = at_pos {
+                    let one = h.asks.waiting.remove(at_pos);
+                    let origin = one.origin;
+                    let delivered = one.send_result(super::stopped());
+                    if delivered {
+                        h.asks.stopped.insert(origin, origin_input_seq);
+                        h.asks.count += 1;
+                        let out_seq = h.asks.count;
+                        h.asks.answered.remove(&id);
+                        h.asks.outcome.insert(id, (out_seq, Outcome::Stopped));
+                        sent_outcome = Some(out_seq);
+                        submitted_key = key;
+                    } else {
+                        h.asks.keep(&one, false);
+                        if h.asks.of(id).is_some() || origin != id {
+                            h.asks.notice_locked.insert(id);
+                        }
+                        keep_focus_notice = true;
+                    }
                     sent = Some(None);
                     mark(h, id);
                     if origin != id {
@@ -1603,7 +1854,7 @@ pub(crate) fn act(
                 }
             }
         }
-        if applied {
+        if applied && !keep_focus_notice {
             h.asks.notice_locked.remove(&id);
         }
         if sent.is_some() {
@@ -1635,12 +1886,14 @@ pub(crate) fn act(
     for id in take_news(shared) {
         sessions.wake(id);
     }
-    if let Some(key) = submitted_key {
+    if keep_focus_notice {
+        sessions.focus_node("ask-notice");
+    } else if let Some(key) = submitted_key {
         sessions.focus_after_key(id, key);
     } else {
         sessions.focus(Some(id));
     }
-    if let Some(seq) = answered {
+    if let Some(seq) = answered.or(sent_outcome) {
         sessions.after(id, seq, ANSWERED);
     }
     if let Some(line) = next {
@@ -1670,6 +1923,7 @@ fn finish(app: &mut Rusterm, id: SessionId) -> Option<u64> {
     app.asks.count += 1;
     let seq = app.asks.count;
     // A text of an answer has no line break, so this parts them.
+    app.asks.outcome.remove(&id);
     app.asks.answered.insert(id, (seq, said.join("\n")));
     if origin != id {
         mark(app, origin);
@@ -1677,14 +1931,19 @@ fn finish(app: &mut Rusterm, id: SessionId) -> Option<u64> {
     Some(seq)
 }
 
-/// The time of the line "Answered: …", or of a fresh question, is over.
+/// The time of the line "Answered: …", of an outcome note, or of a fresh
+/// question, is over.
 pub(crate) fn time_is_over(shared: Shared, (id, line): (SessionId, u64)) {
     let said = |h: &Rusterm| h.asks.answered.get(&id).is_some_and(|said| said.0 == line);
+    let outcome = |h: &Rusterm| h.asks.outcome.get(&id).is_some_and(|out| out.0 == line);
     let fresh = |h: &Rusterm| h.asks.of(id).is_some_and(|one| one.fresh == Some(line));
-    if shared.0.with(|h| said(h) || fresh(h)) {
+    if shared.0.with(|h| said(h) || outcome(h) || fresh(h)) {
         shared.1.update(|h| {
             if said(h) {
                 h.asks.answered.remove(&id);
+            }
+            if outcome(h) {
+                h.asks.outcome.remove(&id);
             }
             if let Some(one) = h.asks.of_mut(id).filter(|one| one.fresh == Some(line)) {
                 one.fresh = None;
@@ -1700,6 +1959,10 @@ pub(crate) fn first_node(app: &Rusterm) -> Option<String> {
     let one = app.asks.of(session)?;
     Some(if one.draft.folded {
         "ask-open".to_owned()
+    } else if one.draft.confirming_stop {
+        "ask-stop-keep".to_owned()
+    } else if one.draft.ask_back_open {
+        "ask-back-input".to_owned()
     } else if one.draft.at == one.questions.len() {
         "ask-send".to_owned()
     } else {
@@ -3179,5 +3442,229 @@ mod tests {
                 "locked={locked}: reply must be sent exactly once"
             );
         }
+    }
+
+    #[test]
+    fn ask_back_text_cleaned_capped_and_kept_apart_across_transfers() {
+        let mut ws = crate::Workspace::new(
+            "proj",
+            vec![
+                live_tab("/tmp/c", Some("console"), 1),
+                live_tab("/tmp/w", Some("worker"), 2),
+            ],
+        );
+        ws.selected = 1;
+        let mut app = Rusterm::new(vec![ws]);
+        let (mut w, rx) = make_waiting_rx("q-ab", 2, 1);
+        w.draft.ask_back_text = vec!["initial".to_owned()];
+        app.asks.waiting.push(w);
+        let (_harness, state, sessions) = open_ask_harness(app);
+
+        // Open ask-first, write 2001 chars + control chars + line breaks.
+        assert!(act(
+            state,
+            &sessions,
+            ActTarget {
+                id: 1,
+                token: "q-ab",
+                generation: Some(1),
+            },
+            Some(StepContext {
+                at: 0,
+                editing: false
+            }),
+            None,
+            Act::StartAskBack,
+        ));
+        let messy = format!("line1\nline2\u{0007}{}", "a".repeat(2005));
+        assert!(act(
+            state,
+            &sessions,
+            ActTarget {
+                id: 1,
+                token: "q-ab",
+                generation: Some(1),
+            },
+            Some(StepContext {
+                at: 0,
+                editing: false
+            }),
+            None,
+            Act::AskBackText(messy),
+        ));
+        let cleaned = state.0.with(|h| {
+            let q = h.asks.of(1).unwrap();
+            assert_eq!(q.draft.own[0], "draft-note");
+            assert_eq!(q.draft.picks[0], BTreeSet::from([0]));
+            q.ask_back_text_at(0).to_owned()
+        });
+        assert_eq!(cleaned.chars().count(), super::super::OWN);
+        assert!(cleaned.starts_with("line1 line2aaa"));
+        assert!(!cleaned.contains('\u{0007}'));
+
+        // Transfer back to origin keeps ask_back_text, own, and picks apart.
+        state.1.update(|h| {
+            let _ = h.asks.return_forwarded_timed(1, "unset");
+            h.asks.of_mut(2).unwrap().fresh = None;
+        });
+        let (new_gen, seq) = state.0.with(|h| {
+            let q = h.asks.of(2).unwrap();
+            assert_eq!(q.ask_back_text_at(0), cleaned);
+            assert_eq!(q.draft.own[0], "draft-note");
+            assert_eq!(q.draft.picks[0], BTreeSet::from([0]));
+            (q.generation, q.draft.ask_back_seq)
+        });
+        // Send exact asked_back (no "name" field for 1 question).
+        assert!(act(
+            state,
+            &sessions,
+            ActTarget {
+                id: 2,
+                token: "q-ab",
+                generation: Some(new_gen),
+            },
+            Some(StepContext {
+                at: 0,
+                editing: false
+            }),
+            None,
+            Act::SendAskBack { seq, key: None },
+        ));
+        let resp = rx.try_recv().expect("asked_back reply");
+        assert_eq!(
+            resp.result.as_ref().unwrap(),
+            &json!({
+                "result": "asked_back",
+                "message": cleaned,
+                "next": super::super::ASKED_BACK_NEXT,
+            })
+        );
+        state.0.with(|h| {
+            assert!(h.asks.answered.is_empty());
+            assert_eq!(
+                h.asks.outcome.get(&2).map(|o| o.1),
+                Some(Outcome::AskedBack)
+            );
+        });
+    }
+
+    #[test]
+    fn send_result_closed_channel_shows_left_notice_and_does_not_mark_stopped() {
+        // Case 1: asked_back with dropped receiver.
+        {
+            let ws = crate::Workspace::new("proj", vec![live_tab("/tmp/w", Some("worker"), 2)]);
+            let mut app = Rusterm::new(vec![ws]);
+            let (mut w, rx) = make_waiting_rx("q-drop-ab", 2, 2);
+            w.draft.ask_back_open = true;
+            w.draft.ask_back_seq = 1;
+            w.draft.ask_back_text = vec!["why?".to_owned()];
+            app.asks.waiting.push(w);
+            drop(rx);
+            let (_harness, state, sessions) = open_ask_harness(app);
+
+            assert!(act(
+                state,
+                &sessions,
+                ActTarget {
+                    id: 2,
+                    token: "q-drop-ab",
+                    generation: Some(1),
+                },
+                Some(StepContext {
+                    at: 0,
+                    editing: false
+                }),
+                None,
+                Act::SendAskBack { seq: 1, key: None },
+            ));
+            state.0.with(|h| {
+                assert!(h.asks.notices.contains_key(&2));
+                assert!(h.asks.outcome.is_empty());
+                assert!(h.asks.answered.is_empty());
+            });
+        }
+        // Case 2: stopped with dropped receiver does NOT mark stopped or show outcome.
+        {
+            let ws = crate::Workspace::new("proj", vec![live_tab("/tmp/w", Some("worker"), 2)]);
+            let mut app = Rusterm::new(vec![ws]);
+            let (mut w, rx) = make_waiting_rx("q-drop-stop", 2, 2);
+            w.draft.confirming_stop = true;
+            w.draft.confirm_stop_seq = 1;
+            app.asks.waiting.push(w);
+            drop(rx);
+            let (_harness, state, sessions) = open_ask_harness(app);
+
+            assert!(act(
+                state,
+                &sessions,
+                ActTarget {
+                    id: 2,
+                    token: "q-drop-stop",
+                    generation: Some(1),
+                },
+                None,
+                None,
+                Act::ConfirmStop { seq: 1, key: None },
+            ));
+            state.0.with(|h| {
+                assert!(h.asks.notices.contains_key(&2));
+                assert!(h.asks.outcome.is_empty());
+                assert!(!h.asks.is_stopped(2));
+            });
+        }
+    }
+
+    #[test]
+    fn stopped_origin_stays_in_live_panels_until_next_input_or_message() {
+        let ws = crate::Workspace::new(
+            "proj",
+            vec![
+                live_tab("/tmp/c", Some("console"), 1),
+                live_tab("/tmp/w", Some("worker"), 2),
+            ],
+        );
+        let mut app = Rusterm::new(vec![ws]);
+        let (mut w, rx) = make_waiting_rx("q-stop-fwd", 2, 1);
+        w.draft.confirming_stop = true;
+        w.draft.confirm_stop_seq = 1;
+        app.asks.waiting.push(w);
+        let (_harness, state, sessions) = open_ask_harness(app);
+
+        assert!(act(
+            state,
+            &sessions,
+            ActTarget {
+                id: 1,
+                token: "q-stop-fwd",
+                generation: Some(1),
+            },
+            None,
+            None,
+            Act::ConfirmStop { seq: 1, key: None },
+        ));
+        let resp = rx.try_recv().expect("stopped reply");
+        assert_eq!(resp.result.as_ref().unwrap(), &super::super::stopped());
+        state.0.with(|h| {
+            assert!(h.asks.is_stopped(2));
+            assert!(!h.asks.is_stopped(1), "only origin worker is stopped");
+            assert!(live_panels(h).contains(&2));
+            assert!(!live_panels(h).contains(&1));
+            assert!(!h.workspaces[0].sessions[1].asking);
+        });
+        // Same input_seq does not clear; advancing input_seq clears it.
+        state.1.update(|h| {
+            assert!(!check_stopped_input(h, 2, 0));
+            assert!(h.asks.is_stopped(2));
+            assert!(check_stopped_input(h, 2, 1));
+            assert!(!h.asks.is_stopped(2));
+            assert!(!live_panels(h).contains(&2));
+        });
+        // Re-stop and clear via message delivery (`clear_stopped`).
+        state.1.update(|h| {
+            h.asks.stopped.insert(2, 5);
+            assert!(live_panels(h).contains(&2));
+            assert!(clear_stopped(h, 2));
+            assert!(!h.asks.is_stopped(2));
+        });
     }
 }
