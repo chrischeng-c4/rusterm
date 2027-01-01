@@ -18,12 +18,31 @@ Claude Code still gets the name at its start (`claude --name=<name>`, in `wt new
 
 ## The latest change counts
 
-Rusterm does not compare times. It remembers, for each pane, the name that Claude Code last showed and for which conversation:
+Rusterm does not compare times. It remembers, for each pane, the name that Claude Code last showed, which conversation it belonged to, and its source (`claude_name`).
 
-- The same conversation shows **another** name: that is a `/rename`, and it is the latest change.
-- The same name again, or no name: nothing changed.
-- A name that nobody gave does not count. Claude Code writes `<folder>-xx` with `"nameSource": "derived"` when a conversation has no name; such a name replaces no name set in Rusterm, and no name that the same conversation has. A name that came from Claude Code belongs to its conversation: when the pane gets another one, that name goes and the new conversation's name counts, a made up one too. Without the field, or with a value that Rusterm does not know, the name counts as given, so that a `/rename` in such a Claude Code still reaches the pane.
-- **Another** conversation (a start, `/resume`, `/clear`): a pane that Rusterm named keeps its name. A pane that Rusterm never named takes the name of the conversation, as before.
+Claude Code names have three sources (`nameSource`):
+
+- **made up** (`derived`): `<folder>-xx` when a conversation has no name.
+- **automatic** (`auto`): a title written by Claude Code itself.
+- **given**: everything else (`user`, a missing field, or an unknown value), so a `/rename` still reaches the pane.
+
+What a name from the Claude Code of the tab does:
+
+| The name of the tab now | made up | automatic | given |
+| --- | --- | --- | --- |
+| Set in Rusterm (also taken away with `clear_name`), first look at a conversation | stays | stays | stays |
+| Set in Rusterm, the same conversation shows another name | stays | stays | changes (a `/rename`) |
+| None, never named in Rusterm | taken | taken | taken |
+| From the same conversation, made up | stays | changes | changes |
+| From the same conversation, automatic | stays | changes | changes |
+| From the same conversation, given | stays | stays | changes |
+| From another conversation, never named in Rusterm | taken | taken | taken |
+
+- The same name again with the same source, or no name: nothing changed.
+- An automatic title that is skipped is not remembered as a `/rename`, so a later `/rename` still counts, including one to the same words once Claude Code writes it as given.
+- A name that came from Claude Code belongs to its conversation: when the pane gets another one, that name goes and the new conversation's name counts.
+- **Inner `claude`.** When another agent sits between a `claude` process and the tab's shell — another Claude Code (interactive, `-p`, or a background job), `agy`, or Codex (including under `node`) — that `claude` is inner and changes no name, neither with a title, `--name`, or `/rename`, nor when it starts or ends. This applies to tabs with and without a name from Rusterm. A `claude` started directly in a shell, by a script or `Makefile`, after an earlier `claude` or `agy` ended or was stopped with Ctrl+Z, via `claude attach`, or directly behind a wrapper such as `node` that is the agent itself is not inner. If the way up to the shell cannot be read (for example because a process just ended), the name stays as it is for that look and nothing is remembered, so the next look decides.
+- Inner detection only governs names; which conversation a tab holds is unchanged (#558).
 
 A pane that Rusterm named keeps the name when its agent ends, and after a new start of the window or of `rustermd`, a reopened tab and a resumed conversation. A name that came only from Claude Code goes with its conversation, as before.
 
@@ -31,6 +50,8 @@ Limits:
 
 - A `/rename` to the name that Claude Code already has changes nothing that Rusterm can see. A pane that was renamed with `tab rename` in between keeps that name.
 - The order is the order in which Rusterm sees the changes. A `/rename` that was not yet read when `tab rename` ran counts as the later one.
+- While an inner `claude` runs, Rusterm sees only that process. A `/rename` in the tab's own Claude Code counts once the inner one has ended.
+- A name that was lost before this change does not come back.
 
 ## What a name may be
 
@@ -63,7 +84,7 @@ New code asks for a name by `session_id`. A split view then needs no second chan
 
 ## In the file
 
-A tab in `workspaces.json` keeps `session_name` and two fields that an older version ignores and leaves out at its next save: `named_here` and `claude_name` (the conversation and its name, as last seen). After an older window saved the file, a new one treats the name as one that came from Claude Code.
+A tab in `workspaces.json` keeps `session_name` and two fields that an older version ignores and leaves out at its next save: `named_here` and `claude_name` (the conversation, its name, and an optional `source` omitted when given, as last seen). Older files without `source` treat the remembered name as given; older versions reading a new file ignore `source`. After an older window saved the file, a new one treats the name as one that came from Claude Code.
 
 ## In the window
 

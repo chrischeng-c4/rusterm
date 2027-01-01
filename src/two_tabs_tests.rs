@@ -232,6 +232,8 @@ fn names_the_tab(app: &mut Rusterm) {
         name: None,
         resumed: None,
         derived: false,
+        auto: false,
+        inner: false,
     };
     app.session_changed(77, None, None, Some(&own), false);
     assert_eq!(ids(&app.workspaces[0].sessions[1]).0.as_deref(), Some("y"));

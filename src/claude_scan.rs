@@ -820,7 +820,7 @@ fn save_ids(
         }
     };
     let at = |desks: &[&Value]| places(status, desks);
-    save_ids_at(
+    save_ids_keeping(
         status,
         file,
         &at,
@@ -828,6 +828,7 @@ fn save_ids(
         table,
         &claude_session::process_args,
         claude_session::starts(),
+        false,
     )
 }
 
@@ -835,6 +836,7 @@ fn save_ids(
 /// (`at`), where its session files are, what the arguments of a process are and
 /// when it started.
 /// A Claude session without a place is among the names that come back.
+#[cfg(test)]
 pub(crate) fn save_ids_at(
     status: &DaemonStatus,
     file: &Path,
@@ -843,6 +845,36 @@ pub(crate) fn save_ids_at(
     table: Table,
     args: &dyn Fn(u32) -> Vec<String>,
     starts: Starts,
+) -> Result<Vec<String>, String> {
+    save_ids_keeping(status, file, at, sessions_dir, table, args, starts, false)
+}
+
+/// As [`save_ids_at`], keeping any existing `session_name` when `follow`
+/// returns `None` (used by `move_in`, which never drops a name from the old
+/// app's file).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_ids_at_keeping_names(
+    status: &DaemonStatus,
+    file: &Path,
+    at: &dyn Fn(&[&Value]) -> HashMap<SessionId, Place>,
+    sessions_dir: &dyn Fn(&crate::profiles::Binding) -> Option<PathBuf>,
+    table: Table,
+    args: &dyn Fn(u32) -> Vec<String>,
+    starts: Starts,
+) -> Result<Vec<String>, String> {
+    save_ids_keeping(status, file, at, sessions_dir, table, args, starts, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_ids_keeping(
+    status: &DaemonStatus,
+    file: &Path,
+    at: &dyn Fn(&[&Value]) -> HashMap<SessionId, Place>,
+    sessions_dir: &dyn Fn(&crate::profiles::Binding) -> Option<PathBuf>,
+    table: Table,
+    args: &dyn Fn(u32) -> Vec<String>,
+    starts: Starts,
+    keep_existing_name: bool,
 ) -> Result<Vec<String>, String> {
     let failed = |e: &dyn std::fmt::Display| format!("cannot use {}: {e}", file.display());
     // Through a link, so that the link stays one.
@@ -973,12 +1005,14 @@ pub(crate) fn save_ids_at(
             }
             continue;
         };
-        if tab["claude_session_id"] != claude.id.as_str() {
+        let held = tab["claude_session_id"].as_str().map(str::to_owned);
+        if held.as_deref() != Some(claude.id.as_str()) {
             keep_the_replaced(tab, claude);
             tab["claude_session_id"] = claude.id.clone().into();
-            crate::pane_name::apply_saved(tab, claude);
             changed = true;
         }
+        changed |=
+            crate::pane_name::apply_saved_with(tab, claude, held.as_deref(), keep_existing_name);
     }
     name_the_doubles(&saved, &mut missing);
     if changed {
@@ -1184,6 +1218,8 @@ mod tests {
             name: name.map(str::to_owned),
             resumed: None,
             derived: false,
+            auto: false,
+            inner: false,
         }
     }
 
@@ -2128,6 +2164,749 @@ mod tests {
                 save_ids(&status, &dir.join("none.json"), &dir, three_trees())
                     .is_err_and(|why| why.contains("none.json"))
             );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn save_ids_at_keeps_name_for_auto_title_and_inner_claude() {
+            // 1. Auto title on a new conversation keeps the Rusterm name.
+            let dir = scratch("save-auto");
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"sess-b","name":"Auto title","nameSource":"auto","startedAt":200}"#,
+            )
+            .unwrap();
+            let file = write(
+                &dir,
+                json!([{
+                    "folder": "/p",
+                    "claude_session_id": "sess-a",
+                    "session_name": "rusterm:worker",
+                    "named_here": true
+                }]),
+            );
+            let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            let tab = &tabs(&file)[0];
+            assert_eq!(tab["claude_session_id"], "sess-b");
+            assert_eq!(tab["session_name"], "rusterm:worker");
+            fs::remove_dir_all(&dir).unwrap();
+
+            // 2. Inner claude under another claude keeps both session_name and claude_name,
+            //    while still updating claude_session_id (rule 6).
+            let dir = scratch("save-inner");
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"sess-outer","name":"outer","startedAt":100}"#,
+            )
+            .unwrap();
+            fs::write(
+                dir.join("102.json"),
+                r#"{"sessionId":"sess-inner","name":"Inner rename","startedAt":200}"#,
+            )
+            .unwrap();
+            let file = write(
+                &dir,
+                json!([{
+                    "folder": "/p",
+                    "claude_session_id": "sess-outer",
+                    "session_name": "rusterm:worker",
+                    "named_here": true,
+                    "claude_name": {"conversation": "sess-outer", "name": "outer"}
+                }]),
+            );
+            let table: Table = Arc::new(|| vec![(100, 1), (101, 100), (102, 101)]);
+            let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            assert_eq!(save_ids(&daemon_status, &file, &dir, table), Ok(Vec::new()));
+            let tab = &tabs(&file)[0];
+            assert_eq!(tab["claude_session_id"], "sess-inner");
+            assert_eq!(tab["session_name"], "rusterm:worker");
+            assert_eq!(
+                tab["claude_name"],
+                json!({"conversation": "sess-outer", "name": "outer"})
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn save_ids_at_applies_same_conversation_rename_and_skips_noop_writes() {
+            use std::os::unix::fs::MetadataExt;
+
+            let dir = scratch("save-same-conv-rename");
+            let file = write(
+                &dir,
+                json!([{
+                    "folder": "/p",
+                    "claude_session_id": "sess-a",
+                    "session_name": "rusterm:worker",
+                    "named_here": true,
+                    "claude_name": {"conversation": "sess-a"}
+                }]),
+            );
+            let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+
+            // 1. Auto title on same conversation is skipped and does NOT rewrite the file.
+            let before_ino = ino(&file);
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"sess-a","name":"Auto title","nameSource":"auto","startedAt":100}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(ino(&file), before_ino, "skipped auto title must not write");
+            assert_eq!(tabs(&file)[0]["session_name"], "rusterm:worker");
+            assert_eq!(
+                tabs(&file)[0]["claude_name"],
+                json!({"conversation": "sess-a"})
+            );
+
+            // 2. Real `/rename` to the SAME words in the SAME conversation updates and writes.
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"sess-a","name":"Auto title","nameSource":"user","startedAt":100}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            let after_rename_ino = ino(&file);
+            assert_ne!(after_rename_ino, before_ino, "real /rename must write");
+            assert_eq!(tabs(&file)[0]["session_name"], "Auto title");
+            assert_eq!(
+                tabs(&file)[0]["claude_name"],
+                json!({"conversation": "sess-a", "name": "Auto title"})
+            );
+
+            // 3. Repeating the exact same look writes nothing.
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(ino(&file), after_rename_ino, "noop look must not write");
+            fs::remove_dir_all(&dir).unwrap();
+
+            // 4. Unnamed tab keeps claude_name with source via save_ids_at (P1):
+            //    auto 1 saved -> auto 2 replaces it -> repeating auto 2 writes nothing.
+            let dir = scratch("save-unnamed-source");
+            let file = write(
+                &dir,
+                json!([{
+                    "folder": "/p",
+                    "claude_session_id": "sess-a"
+                }]),
+            );
+            let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"sess-a","name":"Auto 1","nameSource":"auto","startedAt":100}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["session_name"], "Auto 1");
+            assert_eq!(
+                tabs(&file)[0]["claude_name"],
+                json!({"conversation": "sess-a", "name": "Auto 1", "source": "auto"})
+            );
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"sess-a","name":"Auto 2","nameSource":"auto","startedAt":100}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["session_name"], "Auto 2");
+            let auto2_ino = ino(&file);
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(ino(&file), auto2_ino, "repeated auto title must not write");
+            fs::remove_dir_all(&dir).unwrap();
+
+            // 5. Older saved tab without named_here or claude_name treats existing name as given:
+            //    auto title does not overwrite it and does not write the file.
+            let dir = scratch("save-old-file-auto");
+            let file = write(
+                &dir,
+                json!([{
+                    "folder": "/p",
+                    "claude_session_id": "sess-a",
+                    "session_name": "typed"
+                }]),
+            );
+            let old_ino = ino(&file);
+            let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"sess-a","name":"Auto title","nameSource":"auto","startedAt":100}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["session_name"], "typed");
+            assert_eq!(
+                ino(&file),
+                old_ino,
+                "old file with skipped auto must not write"
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn save_ids_at_clears_old_name_for_unnamed_new_conversation_like_window() {
+            use std::os::unix::fs::MetadataExt;
+
+            let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+
+            // 1. Unnamed tab (both with and without prior claude_name):
+            //    named conversation A -> B without name -> B with auto title.
+            for (label, initial_tab) in [
+                (
+                    "save-switch-to-unnamed-with-seen",
+                    json!({
+                        "folder": "/p",
+                        "claude_session_id": "sess-a",
+                        "session_name": "name-a",
+                        "claude_name": {"conversation": "sess-a", "name": "name-a"}
+                    }),
+                ),
+                (
+                    "save-switch-to-unnamed-no-seen",
+                    json!({
+                        "folder": "/p",
+                        "claude_session_id": "sess-a",
+                        "session_name": "name-a"
+                    }),
+                ),
+            ] {
+                let dir = scratch(label);
+                let file = write(&dir, json!([initial_tab]));
+                let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+
+                fs::write(
+                    dir.join("101.json"),
+                    r#"{"sessionId":"sess-b","startedAt":200}"#,
+                )
+                .unwrap();
+                assert_eq!(
+                    save_ids(&daemon_status, &file, &dir, three_trees()),
+                    Ok(Vec::new())
+                );
+                let tab = &tabs(&file)[0];
+                assert_eq!(tab["claude_session_id"], "sess-b", "{label}");
+                assert!(
+                    tab.get("session_name").is_none(),
+                    "old name must be cleared for {label}: {tab}"
+                );
+                assert_eq!(
+                    tab["claude_name"],
+                    json!({"conversation": "sess-b"}),
+                    "{label}"
+                );
+
+                // Repeating B without a name writes nothing.
+                let after_b_none = ino(&file);
+                assert_eq!(
+                    save_ids(&daemon_status, &file, &dir, three_trees()),
+                    Ok(Vec::new())
+                );
+                assert_eq!(
+                    ino(&file),
+                    after_b_none,
+                    "repeated B without name must not write for {label}"
+                );
+
+                // B then gets an automatic title: it is taken (not blocked by A's name).
+                fs::write(
+                    dir.join("101.json"),
+                    r#"{"sessionId":"sess-b","name":"Auto B","nameSource":"auto","startedAt":200}"#,
+                )
+                .unwrap();
+                assert_eq!(
+                    save_ids(&daemon_status, &file, &dir, three_trees()),
+                    Ok(Vec::new())
+                );
+                let tab = &tabs(&file)[0];
+                assert_eq!(tab["claude_session_id"], "sess-b", "{label}");
+                assert_eq!(tab["session_name"], "Auto B", "{label}");
+                assert_eq!(
+                    tab["claude_name"],
+                    json!({"conversation": "sess-b", "name": "Auto B", "source": "auto"}),
+                    "{label}"
+                );
+                let after_b_auto = ino(&file);
+                assert_eq!(
+                    save_ids(&daemon_status, &file, &dir, three_trees()),
+                    Ok(Vec::new())
+                );
+                assert_eq!(
+                    ino(&file),
+                    after_b_auto,
+                    "repeated Auto B must not write for {label}"
+                );
+
+                // Same steps in the window produce the exact same end state.
+                let mut s =
+                    crate::Session::new("/p", None, crate::Program::Claude, crate::Status::Running);
+                s.live = Some(1);
+                let mut win = crate::Rusterm::new(vec![crate::Workspace::new("ws", vec![s])]);
+                let a_info = info("sess-a", Some("name-a"));
+                let b_none = info("sess-b", None);
+                let b_auto = ClaudeSessionInfo {
+                    auto: true,
+                    ..info("sess-b", Some("Auto B"))
+                };
+                win.session_changed(1, None, None, Some(&a_info), false);
+                win.session_changed(1, None, None, Some(&b_none), false);
+                let wtab = &win.workspaces[0].sessions[0];
+                assert_eq!(wtab.claude_session_id.as_deref(), Some("sess-b"));
+                assert_eq!(wtab.session_name, None);
+                assert_eq!(
+                    serde_json::to_value(&wtab.claude_name).unwrap(),
+                    json!({"conversation": "sess-b"})
+                );
+                win.session_changed(1, None, None, Some(&b_auto), false);
+                let wtab = &win.workspaces[0].sessions[0];
+                assert_eq!(wtab.claude_session_id.as_deref(), Some("sess-b"));
+                assert_eq!(wtab.session_name.as_deref(), Some("Auto B"));
+                assert_eq!(
+                    serde_json::to_value(&wtab.claude_name).unwrap(),
+                    tab["claude_name"]
+                );
+                fs::remove_dir_all(&dir).unwrap();
+            }
+
+            // 2. named_here tab: keeps its name across B without name and B with auto title.
+            let dir = scratch("save-named-here-switch-to-unnamed");
+            let file = write(
+                &dir,
+                json!([{
+                    "folder": "/p",
+                    "claude_session_id": "sess-a",
+                    "session_name": "rusterm:worker",
+                    "named_here": true,
+                    "claude_name": {"conversation": "sess-a", "name": "name-a"}
+                }]),
+            );
+            let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"sess-b","startedAt":200}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["session_name"], "rusterm:worker");
+            assert_eq!(
+                tabs(&file)[0]["claude_name"],
+                json!({"conversation": "sess-b"})
+            );
+            let kept_ino = ino(&file);
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"sess-b","name":"Auto B","nameSource":"auto","startedAt":200}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["session_name"], "rusterm:worker");
+            assert_eq!(
+                ino(&file),
+                kept_ino,
+                "skipped auto on named_here must not write"
+            );
+            fs::remove_dir_all(&dir).unwrap();
+
+            // 3. Old file without claude_name, same conversation without name: keeps name, no write.
+            let dir = scratch("save-old-file-same-none");
+            let file = write(
+                &dir,
+                json!([{
+                    "folder": "/p",
+                    "claude_session_id": "sess-a",
+                    "session_name": "typed"
+                }]),
+            );
+            let old_ino = ino(&file);
+            let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"sess-a","startedAt":100}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["session_name"], "typed");
+            assert_eq!(
+                ino(&file),
+                old_ino,
+                "old file same conv without name must not write"
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn save_ids_at_keeps_outer_name_when_outer_returns_without_name_after_inner() {
+            use std::os::unix::fs::MetadataExt;
+
+            let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+            let inner_table: Table = Arc::new(|| vec![(100, 1), (101, 100), (102, 101)]);
+
+            // 1. Outer given name -> inner claude -> outer without name -> outer auto title.
+            let dir = scratch("save-outer-given-return-none");
+            let file = write(
+                &dir,
+                json!([{
+                    "folder": "/p",
+                    "claude_session_id": "outer",
+                    "session_name": "mine-by-rename",
+                    "claude_name": {"conversation": "outer", "name": "mine-by-rename"}
+                }]),
+            );
+            let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"outer","name":"mine-by-rename","startedAt":100}"#,
+            )
+            .unwrap();
+            fs::write(
+                dir.join("102.json"),
+                r#"{"sessionId":"inner","name":"Inner","startedAt":200}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, Arc::clone(&inner_table)),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["claude_session_id"], "inner");
+            assert_eq!(tabs(&file)[0]["session_name"], "mine-by-rename");
+
+            // Inner ends; outer momentarily reports no name.
+            fs::remove_file(dir.join("102.json")).unwrap();
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"outer","startedAt":100}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["claude_session_id"], "outer");
+            assert_eq!(
+                tabs(&file)[0]["session_name"],
+                "mine-by-rename",
+                "outer given name must stay when outer returns without a name"
+            );
+            assert_eq!(
+                tabs(&file)[0]["claude_name"],
+                json!({"conversation": "outer", "name": "mine-by-rename"})
+            );
+
+            // Outer then shows an automatic title: given name stays, no write.
+            let after_return = ino(&file);
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"outer","name":"Auto outer","nameSource":"auto","startedAt":100}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["session_name"], "mine-by-rename");
+            assert_eq!(ino(&file), after_return, "skipped auto must not write");
+            fs::remove_dir_all(&dir).unwrap();
+
+            // 2. Outer automatic name -> inner claude -> outer without name -> outer auto 2.
+            let dir = scratch("save-outer-auto-return-none");
+            let file = write(
+                &dir,
+                json!([{
+                    "folder": "/p",
+                    "claude_session_id": "outer",
+                    "session_name": "Auto 1",
+                    "claude_name": {"conversation": "outer", "name": "Auto 1", "source": "auto"}
+                }]),
+            );
+            let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"outer","name":"Auto 1","nameSource":"auto","startedAt":100}"#,
+            )
+            .unwrap();
+            fs::write(
+                dir.join("102.json"),
+                r#"{"sessionId":"inner","name":"Inner","startedAt":200}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, Arc::clone(&inner_table)),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["claude_session_id"], "inner");
+            assert_eq!(tabs(&file)[0]["session_name"], "Auto 1");
+
+            fs::remove_file(dir.join("102.json")).unwrap();
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"outer","startedAt":100}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["claude_session_id"], "outer");
+            assert_eq!(
+                tabs(&file)[0]["session_name"],
+                "Auto 1",
+                "outer auto name must stay when outer returns without a name"
+            );
+            assert_eq!(
+                tabs(&file)[0]["claude_name"],
+                json!({"conversation": "outer", "name": "Auto 1", "source": "auto"})
+            );
+
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"outer","name":"Auto 2","nameSource":"auto","startedAt":100}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["session_name"], "Auto 2");
+            assert_eq!(
+                tabs(&file)[0]["claude_name"],
+                json!({"conversation": "outer", "name": "Auto 2", "source": "auto"})
+            );
+            fs::remove_dir_all(&dir).unwrap();
+
+            // 3. Real switch A -> B (no name) -> A (no name) -> A (auto): clears on B,
+            //    stays None on A without name, takes Auto A.
+            let dir = scratch("save-a-b-a");
+            let file = write(
+                &dir,
+                json!([{
+                    "folder": "/p",
+                    "claude_session_id": "a",
+                    "session_name": "name-a",
+                    "claude_name": {"conversation": "a", "name": "name-a"}
+                }]),
+            );
+            let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            fs::write(dir.join("101.json"), r#"{"sessionId":"b","startedAt":200}"#).unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert!(tabs(&file)[0].get("session_name").is_none());
+            fs::write(dir.join("101.json"), r#"{"sessionId":"a","startedAt":300}"#).unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert!(tabs(&file)[0].get("session_name").is_none());
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"a","name":"Auto A","nameSource":"auto","startedAt":300}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["session_name"], "Auto A");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn name_owner_table_in_save_ids_at_and_old_tab_inner_claude() {
+            use std::os::unix::fs::MetadataExt;
+
+            #[derive(Clone, Copy, Debug)]
+            enum SeenKind {
+                Absent,
+                Same,
+                Other,
+            }
+            #[derive(Clone, Copy, Debug)]
+            enum FoundKind {
+                None,
+                Derived,
+                Auto,
+                Given,
+            }
+
+            let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+            let dir = scratch("save-owner-table");
+            let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+
+            for seen_kind in [SeenKind::Absent, SeenKind::Same, SeenKind::Other] {
+                for held_same in [false, true] {
+                    for named_here in [false, true] {
+                        for found_kind in [
+                            FoundKind::None,
+                            FoundKind::Derived,
+                            FoundKind::Auto,
+                            FoundKind::Given,
+                        ] {
+                            let expected = match (named_here, seen_kind, held_same, found_kind) {
+                                (true, SeenKind::Same, _, FoundKind::Given) => Some("g"),
+                                (true, _, _, _) => Some("curr"),
+                                (false, SeenKind::Same, _, FoundKind::Given)
+                                | (false, SeenKind::Absent, true, FoundKind::Given) => Some("g"),
+                                (false, SeenKind::Same, _, _)
+                                | (false, SeenKind::Absent, true, _) => Some("curr"),
+                                (false, _, _, FoundKind::None) => None,
+                                (false, _, _, FoundKind::Derived) => Some("d"),
+                                (false, _, _, FoundKind::Auto) => Some("a"),
+                                (false, _, _, FoundKind::Given) => Some("g"),
+                            };
+
+                            let mut tab = json!({
+                                "folder": "/p",
+                                "session_name": "curr",
+                                "claude_session_id": if held_same { "in" } else { "held" },
+                            });
+                            if named_here {
+                                tab["named_here"] = true.into();
+                            }
+                            match seen_kind {
+                                SeenKind::Absent => {}
+                                SeenKind::Same => {
+                                    tab["claude_name"] =
+                                        json!({"conversation": "in", "name": "old"});
+                                }
+                                SeenKind::Other => {
+                                    tab["claude_name"] =
+                                        json!({"conversation": "other", "name": "old-other"});
+                                }
+                            }
+                            let file = write(&dir, json!([tab]));
+                            let session_json = match found_kind {
+                                FoundKind::None => r#"{"sessionId":"in","startedAt":200}"#,
+                                FoundKind::Derived => {
+                                    r#"{"sessionId":"in","name":"d","nameSource":"derived","startedAt":200}"#
+                                }
+                                FoundKind::Auto => {
+                                    r#"{"sessionId":"in","name":"a","nameSource":"auto","startedAt":200}"#
+                                }
+                                FoundKind::Given => {
+                                    r#"{"sessionId":"in","name":"g","nameSource":"user","startedAt":200}"#
+                                }
+                            };
+                            fs::write(dir.join("101.json"), session_json).unwrap();
+                            assert_eq!(
+                                save_ids(&daemon_status, &file, &dir, three_trees()),
+                                Ok(Vec::new())
+                            );
+                            let after = &tabs(&file)[0];
+                            assert_eq!(
+                                after.get("session_name").and_then(Value::as_str),
+                                expected,
+                                "save_ids_at cell seen={seen_kind:?} held_same={held_same} named_here={named_here} found={found_kind:?}"
+                            );
+                            // Repeating the exact same look writes nothing.
+                            let stable_ino = ino(&file);
+                            assert_eq!(
+                                save_ids(&daemon_status, &file, &dir, three_trees()),
+                                Ok(Vec::new())
+                            );
+                            assert_eq!(
+                                ino(&file),
+                                stable_ino,
+                                "repeat must not write for seen={seen_kind:?} held_same={held_same} named_here={named_here} found={found_kind:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            fs::remove_dir_all(&dir).unwrap();
+
+            // Older saved tab with name "name-a" and held id "a" but NO claude_name:
+            // when an inner claude "inner" takes the id, the owner "a" is recorded
+            // first so "a" keeps its name when it returns without a name.
+            let dir = scratch("save-old-tab-inner");
+            let file = write(
+                &dir,
+                json!([{
+                    "folder": "/p",
+                    "claude_session_id": "a",
+                    "session_name": "name-a"
+                }]),
+            );
+            let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            let inner_table: Table = Arc::new(|| vec![(100, 1), (101, 100), (102, 101)]);
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"a","name":"name-a","startedAt":100}"#,
+            )
+            .unwrap();
+            fs::write(
+                dir.join("102.json"),
+                r#"{"sessionId":"inner","name":"Inner","startedAt":200}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, Arc::clone(&inner_table)),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["claude_session_id"], "inner");
+            assert_eq!(tabs(&file)[0]["session_name"], "name-a");
+            assert_eq!(
+                tabs(&file)[0]["claude_name"],
+                json!({"conversation": "a", "name": "name-a"})
+            );
+            let inner_ino = ino(&file);
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, inner_table),
+                Ok(Vec::new())
+            );
+            assert_eq!(ino(&file), inner_ino, "repeated inner must not write");
+
+            fs::remove_file(dir.join("102.json")).unwrap();
+            fs::write(dir.join("101.json"), r#"{"sessionId":"a","startedAt":100}"#).unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["session_name"], "name-a");
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"a","name":"Auto A","nameSource":"auto","startedAt":100}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            assert_eq!(tabs(&file)[0]["session_name"], "name-a");
             fs::remove_dir_all(&dir).unwrap();
         }
     }

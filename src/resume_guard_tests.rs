@@ -909,6 +909,8 @@ pub(crate) fn info(id: &str, resumed: Option<&str>) -> Option<ClaudeSessionInfo>
         name: None,
         resumed: resumed.map(str::to_owned),
         derived: false,
+        auto: false,
+        inner: false,
     })
 }
 
@@ -1452,6 +1454,8 @@ fn a_conversation_that_runs_in_its_own_tab_by_now_stays_in_it() {
             name: None,
             resumed: None,
             derived: false,
+            auto: false,
+            inner: false,
         });
         shown.resume_confirmed(vec![(wait, found)], &sessions);
         assert_eq!(ids(first(&shown)), both(Some("x"), None), "{n}");

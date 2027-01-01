@@ -825,15 +825,30 @@ pub(crate) fn resolved_claude(
     detected: Option<&ClaudeSessionInfo>,
 ) -> HeldClaude {
     if let Some(info) = detected {
-        let own = session.claude_session_id.as_deref() == Some(info.id.as_str());
+        if info.inner {
+            let seen = session.claude_name.clone().or_else(|| {
+                pane_name::keep_owner_for_inner(
+                    session.session_name.as_deref(),
+                    session.named_here,
+                    session.claude_session_id.as_deref(),
+                    session.claude_name.as_ref(),
+                )
+            });
+            return HeldClaude {
+                id: Some(info.id.clone()),
+                name: session.session_name.clone(),
+                seen,
+                resume_pending: false,
+            };
+        }
         let (name, seen) = pane_name::follow(
             session.session_name.as_deref(),
             session.named_here,
-            own,
+            session.claude_session_id.as_deref(),
             session.claude_name.as_ref(),
             &info.id,
             info.name.as_deref(),
-            info.derived,
+            info.name_source(),
         );
         return HeldClaude {
             id: Some(info.id.clone()),
@@ -2754,8 +2769,9 @@ impl Rusterm {
                 .clone()
                 .filter(|former| session.session_name.as_ref() != Some(former)),
             named_here: session.named_here,
-            // It only tells a `/rename` from the name that Rusterm gave.
-            claude_name: session.claude_name.clone().filter(|_| session.named_here),
+            // Keeps the conversation and name source across restarts, including
+            // for tabs not named in Rusterm and while an inner `claude` holds the id.
+            claude_name: session.claude_name.clone(),
             last_status: session
                 .parked_status
                 .or(Some(session.status).filter(|status| *status != Status::Idle))
@@ -10688,6 +10704,8 @@ mod tests {
             name: None,
             resumed: None,
             derived: false,
+            auto: false,
+            inner: false,
         };
         assert!(rusterm.is_outdated(7, None, None, Some(&resumed_info)));
         rusterm.session_changed(7, None, None, Some(&resumed_info), false);
@@ -10703,6 +10721,8 @@ mod tests {
             name: Some("qa:billing".to_owned()),
             resumed: None,
             derived: false,
+            auto: false,
+            inner: false,
         };
         assert!(rusterm.is_outdated(7, None, None, Some(&renamed_info)));
         rusterm.session_changed(7, None, None, Some(&renamed_info), false);
