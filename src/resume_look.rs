@@ -279,21 +279,26 @@ impl Changes {
                 return;
             }
             if sight.adds_a_name(last) {
-                if let (Some(last), Some(now)) = (&mut last.claude, sight.claude) {
-                    let replaces = now.name.is_some()
-                        && (last.name.is_none()
-                            || matches!(
-                                (last.name_source(), now.name_source()),
-                                (_, NameSource::Given)
-                                    | (NameSource::Derived | NameSource::Auto, NameSource::Auto)
-                            ));
-                    if replaces {
-                        last.name = now.name;
-                        last.derived = now.derived;
-                        last.auto = now.auto;
-                    }
+                let Some(last_c) = &last.claude else {
+                    return;
+                };
+                let Some(now_c) = &sight.claude else {
+                    return;
+                };
+                if !supersedes(last_c, now_c) {
+                    return;
                 }
-                return;
+                // A given name after an earlier look must not replace the look
+                // that established the conversation (else a tab named in Rusterm
+                // would take the `/rename` for its first look and ignore it).
+                if now_c.name_source() != NameSource::Given {
+                    if let (Some(last_c), Some(now_c)) = (&mut last.claude, sight.claude) {
+                        last_c.name = now_c.name;
+                        last_c.derived = now_c.derived;
+                        last_c.auto = now_c.auto;
+                    }
+                    return;
+                }
             }
         }
         self.push(Event::Seen(sight));
@@ -303,17 +308,55 @@ impl Changes {
     fn is_new(&self, sight: &Sight) -> bool {
         match self.list.back().map(|last| &last.event) {
             Some(Event::Seen(last)) => {
-                let named = |s: &Sight| {
-                    s.claude
-                        .as_ref()
-                        .and_then(|c| c.name.as_ref().map(|n| (n.clone(), c.name_source())))
-                };
-                let same = sight == last
-                    || sight.adds_a_name(last)
-                        && (named(sight).is_none() || named(sight) == named(last));
-                !same
+                if sight == last {
+                    return false;
+                }
+                if sight.adds_a_name(last) {
+                    return match (&last.claude, &sight.claude) {
+                        (Some(last_c), Some(now_c)) => supersedes(last_c, now_c),
+                        _ => false,
+                    };
+                }
+                true
             }
             _ => true,
+        }
+    }
+}
+
+/// Whether `now` brings a name that can change what `last` already says.
+fn supersedes(last: &ClaudeSessionInfo, now: &ClaudeSessionInfo) -> bool {
+    let Some(now_name) = &now.name else {
+        return false;
+    };
+    if last.name.is_none() {
+        return true;
+    }
+    if last.name.as_ref() == Some(now_name) && last.name_source() == now.name_source() {
+        return false;
+    }
+    matches!(
+        (last.name_source(), now.name_source()),
+        (_, NameSource::Given) | (NameSource::Derived | NameSource::Auto, NameSource::Auto)
+    )
+}
+
+/// Copies transcript chains from a finished look to the immediately following
+/// look of the same conversation so keeping both does not ask the disk twice.
+fn share_chains(done: &Change, next: Option<&mut Change>) {
+    if let (
+        Event::Seen(done_sight),
+        Some(Change {
+            event: Event::Seen(next_sight),
+            chains,
+            ..
+        }),
+    ) = (&done.event, next)
+    {
+        if next_sight.adds_a_name(done_sight) {
+            for (k, v) in &done.chains {
+                chains.entry(k.clone()).or_insert_with(|| v.clone());
+            }
         }
     }
 }
@@ -610,7 +653,8 @@ impl Without {
 /// case in which that forgets one.
 fn without_the_disk(tab: &Session, elsewhere: &dyn Fn(&str) -> bool) -> Session {
     let mut tab = tab.clone();
-    for change in std::mem::take(&mut tab.changes.list) {
+    let mut list = std::mem::take(&mut tab.changes.list);
+    while let Some(change) = list.pop_front() {
         match &change.event {
             Event::Seen(sight) => {
                 let mut links = Links::of(&change.chains);
@@ -619,6 +663,7 @@ fn without_the_disk(tab: &Session, elsewhere: &dyn Fn(&str) -> bool) -> Session 
             Event::SignedIn => signed_in(&mut tab),
             Event::Held => {}
         }
+        share_chains(&change, list.front_mut());
     }
     tab
 }
@@ -816,7 +861,9 @@ impl Rusterm {
             if let Some(info) = info {
                 next.changes.kept = Some((info.id.clone(), known));
             }
-            next.changes.list.pop_front();
+            if let Some(done) = next.changes.list.pop_front() {
+                share_chains(&done, next.changes.list.front_mut());
+            }
             *tab = next;
             decided = true;
             // The notice of a conversation that was given up is over, and stays
@@ -1290,19 +1337,26 @@ mod name_source_tests {
         let inner = make(serde_json::json!({"id": "one", "name": "Inner", "inner": true}));
         let other_auto = make(serde_json::json!({"id": "one", "name": "Other", "auto": true}));
 
-        // `auto` followed by `given` with the SAME words is new and replaces it.
+        // `auto` followed by `given` with the SAME words is new and keeps the
+        // first look so it still establishes the conversation.
         let mut changes = Changes::default();
         changes.see(auto.clone());
         assert!(changes.is_new(&given_same));
         changes.see(given_same.clone());
-        assert_eq!(changes.list.len(), 1);
+        assert_eq!(changes.list.len(), 2);
+        assert_eq!(
+            changes.list.front().map(|c| &c.event),
+            Some(&Event::Seen(auto))
+        );
         assert_eq!(
             changes.list.back().map(|c| &c.event),
             Some(&Event::Seen(given_same.clone()))
         );
 
-        // `given` followed by `auto` does not lose `given`.
+        // `given` followed by `auto` does not lose `given` (and is not new).
+        assert!(!changes.is_new(&other_auto));
         changes.see(other_auto);
+        assert_eq!(changes.list.len(), 2);
         assert_eq!(
             changes.list.back().map(|c| &c.event),
             Some(&Event::Seen(given_same.clone()))
@@ -1312,7 +1366,7 @@ mod name_source_tests {
         assert!(!inner.adds_a_name(&given_same));
         assert!(changes.is_new(&inner));
         changes.see(inner.clone());
-        assert_eq!(changes.list.len(), 2);
+        assert_eq!(changes.list.len(), 3);
         assert_eq!(
             changes.list.back().map(|c| &c.event),
             Some(&Event::Seen(inner))

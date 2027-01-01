@@ -973,12 +973,13 @@ pub(crate) fn save_ids_at(
             }
             continue;
         };
-        if tab["claude_session_id"] != claude.id.as_str() {
+        let same = tab["claude_session_id"] == claude.id.as_str();
+        if !same {
             keep_the_replaced(tab, claude);
             tab["claude_session_id"] = claude.id.clone().into();
-            crate::pane_name::apply_saved(tab, claude);
             changed = true;
         }
+        changed |= crate::pane_name::apply_saved_for(tab, claude, same);
     }
     name_the_doubles(&saved, &mut missing);
     if changed {
@@ -2325,7 +2326,11 @@ mod tests {
                 Ok(Vec::new())
             );
             assert_eq!(tabs(&file)[0]["session_name"], "typed");
-            assert_eq!(ino(&file), old_ino, "old file with skipped auto must not write");
+            assert_eq!(
+                ino(&file),
+                old_ino,
+                "old file with skipped auto must not write"
+            );
             fs::remove_dir_all(&dir).unwrap();
         }
     }

@@ -2761,8 +2761,9 @@ impl Rusterm {
                 .clone()
                 .filter(|former| session.session_name.as_ref() != Some(former)),
             named_here: session.named_here,
-            // It only tells a `/rename` from the name that Rusterm gave.
-            claude_name: session.claude_name.clone().filter(|_| session.named_here),
+            // Keeps the conversation and name source across restarts, including
+            // for tabs not named in Rusterm and while an inner `claude` holds the id.
+            claude_name: session.claude_name.clone(),
             last_status: session
                 .parked_status
                 .or(Some(session.status).filter(|status| *status != Status::Idle))

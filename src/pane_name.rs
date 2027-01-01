@@ -211,29 +211,52 @@ impl Rusterm {
 }
 
 /// What a saved tab takes of the name of `claude`, which runs in it.
-pub(crate) fn apply_saved(tab: &mut Value, claude: &ClaudeSessionInfo) {
+/// Returns `true` when `tab` changed.
+#[cfg(test)]
+pub(crate) fn apply_saved(tab: &mut Value, claude: &ClaudeSessionInfo) -> bool {
+    let own = tab["claude_session_id"].as_str() == Some(claude.id.as_str());
+    apply_saved_for(tab, claude, own)
+}
+
+/// As [`apply_saved`], with `own` saying whether the tab already held
+/// `claude.id` before this look (used by `save_ids_at` after updating the id).
+pub(crate) fn apply_saved_for(tab: &mut Value, claude: &ClaudeSessionInfo, own: bool) -> bool {
     if claude.inner {
-        return;
+        return false;
     }
+    let here = tab["named_here"] == true;
     let seen = serde_json::from_value::<ClaudeName>(tab["claude_name"].clone()).ok();
     let (name, seen) = follow(
         tab["session_name"].as_str(),
-        tab["named_here"] == true,
-        false,
+        here,
+        own,
         seen.as_ref(),
         &claude.id,
         claude.name.as_deref(),
         claude.name_source(),
     );
+    let mut changed = false;
     if let Some(name) = name {
-        tab["session_name"] = name.into();
+        if tab.get("session_name").and_then(Value::as_str) != Some(name.as_str()) {
+            tab["session_name"] = name.into();
+            changed = true;
+        }
     }
-    if tab["named_here"] != true {
-        return;
+    if let Some(seen) = seen {
+        // Skip storing an empty remembered entry when the tab was never named
+        // here and had nothing remembered yet (keeps existing saved files minimal
+        // and avoids writing on skipped auto titles over older saved files).
+        let empty_new = seen.name.is_none() && tab.get("claude_name").is_none() && !here;
+        if !empty_new {
+            if let Ok(seen) = serde_json::to_value(seen) {
+                if tab.get("claude_name") != Some(&seen) {
+                    tab["claude_name"] = seen;
+                    changed = true;
+                }
+            }
+        }
     }
-    if let Ok(seen) = serde_json::to_value(seen) {
-        tab["claude_name"] = seen;
-    }
+    changed
 }
 
 #[cfg(test)]
