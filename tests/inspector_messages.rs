@@ -5,7 +5,7 @@
 #[path = "support/home.rs"]
 mod home;
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,7 +19,7 @@ use rusterm::terminal::SpawnOptions;
 use rusterm::Launch;
 use serde_json::{json, Value};
 use surface::{Rect, Role};
-use surface_app::{Event, Key, KeyPress, Modifiers};
+use surface_app::{Event, Key, KeyOutcome, KeyPress, KeyStroke, Modifiers};
 use surface_platform::Clipboard;
 use weave_desktop::testing::Harness;
 
@@ -62,13 +62,117 @@ fn socket_path(label: &str) -> PathBuf {
     path
 }
 
-fn sh(script: &str) -> SpawnOptions {
-    let mut options = SpawnOptions::new("/bin/sh", "/tmp")
+fn sh(script: &str, cwd: &Path) -> SpawnOptions {
+    let mut options = SpawnOptions::new("/bin/sh", cwd)
         .args(["-c", script])
         .env("PATH", "/usr/bin:/bin")
         .env("PS1", "$ ");
     options.alone();
     options
+}
+
+fn fake_agent_options(cwd: &Path, flag: &Path) -> SpawnOptions {
+    let exe = std::env::current_exe().expect("test executable");
+    let mut options = SpawnOptions::new(exe, cwd)
+        .args(["--exact", "stand_in_agent", "--ignored", "--nocapture"])
+        .env("PATH", "/usr/bin:/bin")
+        .env("RUST_TEST_THREADS", "1")
+        .env("FAKE_READY_FLAG", flag);
+    options.alone();
+    options
+}
+
+#[test]
+#[ignore = "stand-in agent process for inspector_messages tests"]
+fn stand_in_agent() {
+    let Ok(flag) = std::env::var("FAKE_READY_FLAG") else {
+        return;
+    };
+    let flag = PathBuf::from(flag);
+    // Put terminal in raw mode without echo.
+    let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::tcgetattr(0, &mut orig);
+        let mut raw = orig;
+        libc::cfmakeraw(&mut raw);
+        libc::tcsetattr(0, libc::TCSANOW, &raw);
+    }
+    let draw = |state: &str, text: &str| {
+        let cols = unsafe {
+            let mut ws: libc::winsize = std::mem::zeroed();
+            libc::ioctl(0, libc::TIOCGWINSZ, &mut ws);
+            if ws.ws_col > 4 {
+                ws.ws_col as usize
+            } else {
+                72
+            }
+        };
+        let rule = "─".repeat(cols);
+        let out = format!(
+            "\x1b]7501;state={state}:app=claude-code\x1b\\\x1b[2J\x1b[1;1H{rule}\x1b[2;1H❯ {text}\x1b[K\x1b[3;1H{rule}\x1b[2;{}H",
+            3 + text.chars().count()
+        );
+        let _ = std::io::stdout().write_all(out.as_bytes());
+        let _ = std::io::stdout().flush();
+    };
+    let _ = std::io::stdout().write_all(b"\x1b[?2004h");
+    draw("working", "");
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match std::io::stdin().read(&mut buf) {
+                Ok(n @ 1..) => {
+                    let _ = tx.send(buf[..n].to_vec());
+                }
+                _ => return,
+            }
+        }
+    });
+    let mut is_done = false;
+    let mut line = String::new();
+    let mut in_paste = false;
+    let mut pending = Vec::<u8>::new();
+    loop {
+        if !is_done && flag.exists() {
+            is_done = true;
+            draw("done", &line);
+        }
+        match rx.recv_timeout(Duration::from_millis(40)) {
+            Ok(bytes) => {
+                pending.extend(bytes);
+                let mut i = 0;
+                while i < pending.len() {
+                    if pending[i..].starts_with(b"\x1b[200~") {
+                        in_paste = true;
+                        i += 6;
+                    } else if pending[i..].starts_with(b"\x1b[201~") {
+                        in_paste = false;
+                        i += 6;
+                    } else if !in_paste && (pending[i] == b'\r' || pending[i] == b'\n') {
+                        line.clear();
+                        i += 1;
+                    } else if !in_paste && (pending[i] == 0x7f || pending[i] == 0x08) {
+                        line.pop();
+                        i += 1;
+                    } else {
+                        let ch = pending[i] as char;
+                        if ch >= ' ' && ch != '\x7f' {
+                            line.push(ch);
+                        }
+                        i += 1;
+                    }
+                }
+                pending.clear();
+                draw(if is_done { "done" } else { "working" }, &line);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    unsafe {
+        libc::tcsetattr(0, libc::TCSANOW, &orig);
+    }
 }
 
 struct MsgWindow {
@@ -97,13 +201,58 @@ impl MsgWindow {
         let socket = socket_path("win");
         let for_app = socket.clone();
         let script = script.to_owned();
+        let root_for_sh = scratch.path().to_path_buf();
         let harness = Harness::open(size.0, size.1, move |wake| {
             let script = script.clone();
+            let root_for_sh = root_for_sh.clone();
             rusterm::live_app_with_control(
                 move || wake.wake(),
                 move || {
                     Ok(Launch {
-                        options: sh(&script),
+                        options: sh(&script, &root_for_sh),
+                        fallback: false,
+                    })
+                },
+                Clipboard::memory(),
+                Some(file.clone()),
+                for_app.clone(),
+            )
+        });
+        Self {
+            harness,
+            socket,
+            _scratch: scratch,
+        }
+    }
+
+    fn open_with_agent(size: (f32, f32), tabs: Vec<Value>) -> Self {
+        let scratch = Scratch::new("agent");
+        let file = scratch.path().join("workspaces.json");
+        let flag = scratch.path().join("ready");
+        let initial = json!({
+            "version": 2,
+            "profile": { "id": "default", "name": "Default" },
+            "selected": 0,
+            "inspector_open": true,
+            "workspaces": [{
+                "name": "home",
+                "folder": null,
+                "selected": 0,
+                "tabs": tabs,
+            }],
+        });
+        std::fs::write(&file, serde_json::to_vec(&initial).unwrap()).unwrap();
+        let socket = socket_path("agent");
+        let for_app = socket.clone();
+        let root_for_sh = scratch.path().to_path_buf();
+        let harness = Harness::open(size.0, size.1, move |wake| {
+            let root_for_sh = root_for_sh.clone();
+            let flag = flag.clone();
+            rusterm::live_app_with_control(
+                move || wake.wake(),
+                move || {
+                    Ok(Launch {
+                        options: fake_agent_options(&root_for_sh, &flag),
                         fallback: false,
                     })
                 },
@@ -169,11 +318,22 @@ impl MsgWindow {
     }
 
     fn tab_list(&mut self) -> Vec<Value> {
+        // Saved tabs after index 0 start on first show; activate session-1
+        // once so both tabs spawn and report before returning to session-0.
+        if has(&self.harness, "session-1") {
+            press(&mut self.harness, "session-1");
+            press(&mut self.harness, "session-0");
+        }
         let deadline = Instant::now() + LIMIT;
         loop {
             let list = self.rpc("tab.list", json!({}));
             if let Some(tabs) = list["tabs"].as_array() {
-                if tabs.iter().all(|t| t["session_id"].is_u64()) {
+                if !tabs.is_empty()
+                    && tabs.iter().all(|t| {
+                        t["session_id"].is_u64()
+                            && matches!(t["status"].as_str(), Some("running" | "done"))
+                    })
+                {
                     return tabs.clone();
                 }
             }
@@ -258,9 +418,15 @@ fn press(h: &mut Harness, id: &str) {
 }
 
 fn key(h: &mut Harness, k: Key, modifiers: Modifiers) {
-    let p = KeyPress::new(k, modifiers);
+    let p = KeyPress::new(k.clone(), modifiers);
     if !h.runtime_mut().key(&p).unwrap() {
-        h.runtime_mut().shortcut(&p).unwrap();
+        let outcome = h
+            .runtime_mut()
+            .key_stroke(&KeyStroke::new(Some(k), modifiers), || None)
+            .unwrap();
+        if let KeyOutcome::Dispatch(event) = outcome {
+            h.runtime_mut().dispatch(event).unwrap();
+        }
     }
     h.draw();
     h.draw();
@@ -322,26 +488,6 @@ fn term_input_id(h: &Harness) -> String {
         .expect("terminal-input node")
 }
 
-/// Stand-in agent that starts working (reports OSC 7501 working) and flips to
-/// idle/done when it receives `done\n` on stdin.
-const AGENT_SCRIPT: &str = r#"stty -echo
-printf '\033]7501;state=working:app=claude-code\033\\'
-while IFS= read -r line; do
-  case "$line" in
-    done)
-      printf '\033]7501;state=done:app=claude-code\033\\'
-      printf '\033]133;A\007❯ \033]133;B\007'
-      ;;
-    work)
-      printf '\033]7501;state=working:app=claude-code\033\\'
-      ;;
-    exit)
-      exit 0
-      ;;
-  esac
-done
-"#;
-
 /// Stand-in agent that immediately reports idle/done with a prompt.
 const IDLE_SCRIPT: &str = r#"stty -echo
 printf '\033]7501;state=done:app=claude-code\033\\'
@@ -357,10 +503,9 @@ done
 fn messages_section_header_badge_waiting_delivered_and_sent() {
     let dir = Scratch::new("dirs");
     let root = dir.path();
-    let mut w = MsgWindow::open(
+    let mut w = MsgWindow::open_with_agent(
         WIDE,
         vec![json!({ "folder": root }), json!({ "folder": root })],
-        AGENT_SCRIPT,
     );
     w.shows("inspector-section-messages");
     assert_eq!(
@@ -378,12 +523,13 @@ fn messages_section_header_badge_waiting_delivered_and_sent() {
     let sid1 = tabs[1]["session_id"].as_u64().unwrap();
     let profile = tabs[0]["profile_id"].as_str().unwrap().to_owned();
 
-    // Unfold Messages and switch to tab 1 (receiver).
+    // Unfold Messages on empty tab: shows single quiet empty line (matching design).
     press(&mut w.harness, "inspector-section-messages");
-    w.shows("inspector-messages-direction");
-    assert_eq!(
-        role_of(&w.harness, "inspector-messages-direction"),
-        Role::RadioGroup
+    w.shows("inspector-messages");
+    assert!(
+        texts_of(&w.harness, "inspector-messages")
+            .contains("No messages. What other tabs send to this tab appears here."),
+        "empty Messages section must match design empty copy"
     );
     press(&mut w.harness, "session-1");
     w.wait_for("beta busy", |h| has(h, "inspector-section-messages"));
@@ -433,12 +579,24 @@ fn messages_section_header_badge_waiting_delivered_and_sent() {
         .expect("sent_at_ms field in msg.history");
     assert!(sent_at_ms > 0, "sent_at_ms must be non-zero");
 
-    // Flip tab 1 to done so the queued message is delivered.
-    let _ = w.rpc("tab.send", json!({ "target": sid1.to_string(), "text": "done", "enter": true }));
-    w.wait_for("queued delivered", |h| {
-        let txt = texts_of(h, "inspector-card-messages");
-        txt.contains("Delivered") && !has(h, "inspector-section-messages-badge")
-    });
+    // Flip tab 1 to done (via its flag file) so the queued message is delivered.
+    std::fs::write(w._scratch.path().join("ready"), b"ok").unwrap();
+    let deadline = Instant::now() + LIMIT;
+    while !(texts_of(&w.harness, "inspector-card-messages").contains("Delivered")
+        && !has(&w.harness, "inspector-section-messages-badge"))
+    {
+        if Instant::now() >= deadline {
+            let hist = w.rpc("msg.history", json!({ "limit": 10 }));
+            let queue = w.msg_queue_cli(sid1, &profile);
+            let card0 = texts_of(&w.harness, "inspector-card-messages");
+            press(&mut w.harness, "session-1");
+            let card1 = texts_of(&w.harness, "inspector-card-messages");
+            let tabs = w.rpc("tab.list", json!({}));
+            panic!("timed out waiting for queued delivered\ncard0={card0}\ncard1={card1}\nqueue={queue}\nhist={hist}\ntabs={tabs}");
+        }
+        w.harness.take_wake(Duration::from_millis(50));
+        w.harness.draw();
+    }
     assert!(!has(&w.harness, "inspector-queue-count"));
     assert!(!has(&w.harness, "session-1-queue"));
     assert_eq!(
@@ -470,7 +628,7 @@ fn messages_section_shows_failed_reason_and_updates_without_polling() {
     );
     w.shows("inspector-section-messages");
     press(&mut w.harness, "inspector-section-messages");
-    w.shows("inspector-messages-direction");
+    w.shows("inspector-messages");
 
     let tabs = w.tab_list();
     let sid0 = tabs[0]["session_id"].as_u64().unwrap();
@@ -519,10 +677,9 @@ fn messages_section_shows_failed_reason_and_updates_without_polling() {
 fn messages_section_show_all_direction_keys_and_keeps_focus_and_size() {
     let dir = Scratch::new("keys");
     let root = dir.path();
-    let mut w = MsgWindow::open(
+    let mut w = MsgWindow::open_with_agent(
         WIDE,
         vec![json!({ "folder": root }), json!({ "folder": root })],
-        AGENT_SCRIPT,
     );
     w.shows("inspector-section-messages");
 
@@ -558,14 +715,20 @@ fn messages_section_show_all_direction_keys_and_keeps_focus_and_size() {
 
     // Keyboard: focus Received radio, ArrowRight focuses Sent, Space selects Sent.
     focus_id(&mut w.harness, "inspector-messages-dir-received");
-    assert_eq!(checked_of(&w.harness, "inspector-messages-dir-received"), Some(true));
+    assert_eq!(
+        checked_of(&w.harness, "inspector-messages-dir-received"),
+        Some(true)
+    );
     key(&mut w.harness, Key::ArrowRight, Modifiers::default());
     assert_eq!(
         w.harness.runtime().focused(),
         Some("inspector-messages-dir-sent")
     );
     key(&mut w.harness, Key::Space, Modifiers::default());
-    assert_eq!(checked_of(&w.harness, "inspector-messages-dir-sent"), Some(true));
+    assert_eq!(
+        checked_of(&w.harness, "inspector-messages-dir-sent"),
+        Some(true)
+    );
 
     w.shows("inspector-messages-show-all");
     let show_all_label = texts_of(&w.harness, "inspector-messages-show-all");
@@ -603,7 +766,12 @@ fn messages_section_show_all_direction_keys_and_keeps_focus_and_size() {
     w.shows("inspector-messages-show-all");
     assert_eq!(w.term_size(), size_before);
 
-    let _ = w.harness.runtime_mut().dispatch(Event::FocusNext { reverse: false });
+    let _ = w
+        .harness
+        .runtime_mut()
+        .dispatch(Event::FocusNext { reverse: false });
+    // Suppress unused import warning on role_of if empty branch no longer calls it.
+    let _ = role_of(&w.harness, "inspector-messages-direction");
 }
 
 #[test]

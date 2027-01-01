@@ -116,10 +116,11 @@ pub(crate) struct SavedInspectorSection {
 
 /// Default built-in Inspector sections order and folding (#539).
 pub(crate) fn is_default_inspector_sections(entries: &[SavedInspectorSection]) -> bool {
-    const DEFAULT: [(&str, bool); 3] = [
+    const DEFAULT: [(&str, bool); 4] = [
         ("overview", true),
         ("processes", false),
         ("questions", false),
+        ("messages", false),
     ];
     entries.is_empty()
         || (entries.len() == DEFAULT.len()

@@ -650,25 +650,33 @@ fn review12_rpc_queue_next_withdraw_and_history_states() {
         profile_id: rusterm.profile.id.clone(),
         id: 0,
         from_session_id: Some(9),
+        from_tab_id: None,
         from_label: "worker-a".to_owned(),
         tab_id: "tab-rpc".to_owned(),
         to_session_id: Some(42),
+        to_name: None,
         workspace: "demo".to_owned(),
         message: "msg-one".to_owned(),
         status: "queued".to_owned(),
         reason: None,
+        outcome_unknown: false,
+        sent_at_ms: 0,
     });
     let id2 = crate::keep_message(crate::MsgRecord {
         profile_id: rusterm.profile.id.clone(),
         id: 0,
         from_session_id: Some(9),
+        from_tab_id: None,
         from_label: "worker-a".to_owned(),
         tab_id: "tab-rpc".to_owned(),
         to_session_id: Some(42),
+        to_name: None,
         workspace: "demo".to_owned(),
         message: "msg-two".to_owned(),
         status: "queued".to_owned(),
         reason: None,
+        outcome_unknown: false,
+        sent_at_ms: 0,
     });
     rusterm
         .msg_queue

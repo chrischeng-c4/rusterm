@@ -1042,7 +1042,6 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
                     let mut parts = Vec::new();
                     parts.extend(task(session));
                     parts.extend(subtasks(session));
-                    parts.extend(crate::msg_queue_view::section(app, session, state, ui));
                     parts.extend(crate::context_view::parts(app, session));
                     parts.extend(crate::start_claude_view::parts(app, session, state, ui));
                     parts.extend(changes(app, session));
@@ -1064,6 +1063,9 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
                     ui,
                     grow || explicit_height.is_some(),
                 )),
+                process_page::InspectorSection::Messages => {
+                    Some(crate::messages_view::body(app, session, state, ui))
+                }
             }
         };
         cards.push(process_page::section_card(

@@ -268,7 +268,7 @@ pub(crate) struct Held {
 pub(crate) enum History {
     Has(u64),
     /// Only a text that was not sent is put there.
-    IfItFails(MsgRecord),
+    IfItFails(Box<MsgRecord>),
 }
 
 enum Now {
@@ -819,7 +819,7 @@ impl Rusterm {
                     to_session_id: number.or(record.to_session_id),
                     status: "failed".to_owned(),
                     reason: Some(why.to_owned()),
-                    ..record
+                    ..*record
                 });
             }
             (History::IfItFails(_), None) => {}
@@ -941,18 +941,22 @@ pub(crate) mod tests {
         let (_window, state, sessions, id) = after_an_earlier_claude("refused");
         // Only a text that was not sent gets into the history.
         let waited = Held {
-            history: History::IfItFails(MsgRecord {
+            history: History::IfItFails(Box::new(MsgRecord {
                 profile_id: String::new(),
                 id: 0,
                 from_session_id: None,
+                from_tab_id: None,
                 from_label: String::new(),
                 tab_id: id.clone(),
                 to_session_id: None,
+                to_name: None,
                 workspace: String::new(),
                 message: id.clone(),
                 status: String::new(),
                 reason: None,
-            }),
+                outcome_unknown: false,
+                sent_at_ms: 0,
+            })),
             ..held(0)
         };
         state.1.update(|h| {
@@ -1277,13 +1281,17 @@ while (1) {{
             profile_id: String::new(),
             id: assigned,
             from_session_id: None,
+            from_tab_id: None,
             from_label: "tester".into(),
             tab_id: tab_id.to_owned(),
             to_session_id: None,
+            to_name: None,
             workspace: "home".into(),
             message: text.to_owned(),
             status: "starting".into(),
             reason: None,
+            outcome_unknown: false,
+            sent_at_ms: 0,
         });
         assigned
     }

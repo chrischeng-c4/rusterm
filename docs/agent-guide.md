@@ -79,6 +79,8 @@ rusterm msg send 12 'Check the API tests and report the failures.' --json
 rusterm msg history --session 12 --limit 5 --json
 ```
 
+Each entry in `msg history --json` (and the `rusterm_message_history` MCP tool) includes `sent_at_ms` (Unix milliseconds when the message was sent).
+
 Messages include a sender label. When the user has a draft in the input box of Claude Code, Rusterm puts it aside, sends the message alone and sees that the draft comes back. The command answers when that is done, after 15 seconds at most. Delivery does not mean the task finished.
 
 ## When you do not know whether a command was carried out

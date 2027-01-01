@@ -16,7 +16,8 @@ use weave_reactive::{effect, ReadSignal};
 
 use crate::inspector::{fitted, memory, one_line, WHOLE, WIDTH};
 use crate::look::{
-    ON_SURFACE, ON_SURFACE_VARIANT, SURFACE, SURFACE_HIGH, WAITING, WARNING_CONTAINER,
+    ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT, SECONDARY_CONTAINER, SURFACE,
+    SURFACE_HIGH, WAITING, WARNING_CONTAINER,
 };
 use crate::processes::{ProcessRow, RowOrigin, TabProcesses};
 use crate::sessions::Sessions;
@@ -38,22 +39,29 @@ pub(crate) const HEADER_HEIGHT: f32 = 38.;
 /// Folded section card height plus the gap to the next card.
 pub(crate) const FOLDED_SLOT_HEIGHT: f32 = HEADER_HEIGHT + 6.;
 
-/// A built-in foldable section of the Tab Inspector (#539 PR 1).
+/// A built-in foldable section of the Tab Inspector (#539).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum InspectorSection {
     Overview,
     Processes,
     Questions,
+    Messages,
 }
 
 impl InspectorSection {
-    pub(crate) const ALL: [Self; 3] = [Self::Overview, Self::Processes, Self::Questions];
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Overview,
+        Self::Processes,
+        Self::Questions,
+        Self::Messages,
+    ];
 
     pub(crate) const fn id(self) -> &'static str {
         match self {
             Self::Overview => "overview",
             Self::Processes => "processes",
             Self::Questions => "questions",
+            Self::Messages => "messages",
         }
     }
 
@@ -62,6 +70,7 @@ impl InspectorSection {
             "overview" => Some(Self::Overview),
             "processes" => Some(Self::Processes),
             "questions" => Some(Self::Questions),
+            "messages" => Some(Self::Messages),
             _ => None,
         }
     }
@@ -71,6 +80,7 @@ impl InspectorSection {
             Self::Overview => "inspector-section-overview",
             Self::Processes => "inspector-section-processes",
             Self::Questions => "inspector-section-questions",
+            Self::Messages => "inspector-section-messages",
         }
     }
 
@@ -79,6 +89,7 @@ impl InspectorSection {
             Self::Overview => "Overview",
             Self::Processes => "Processes",
             Self::Questions => "Questions",
+            Self::Messages => "Messages",
         }
     }
 
@@ -127,15 +138,19 @@ impl InspectorSections {
             if out.iter().any(|e| e.id == section.id()) {
                 continue;
             }
-            let after_prev = InspectorSection::ALL[..idx]
-                .iter()
-                .rev()
-                .find_map(|prev| out.iter().position(|e| e.id == prev.id()))
-                .map(|pos| pos + 1);
-            let before_next = InspectorSection::ALL[idx + 1..]
-                .iter()
-                .find_map(|next| out.iter().position(|e| e.id == next.id()));
-            let insert_at = after_prev.or(before_next).unwrap_or(out.len());
+            let insert_at = if idx + 1 == InspectorSection::ALL.len() {
+                out.len()
+            } else {
+                let after_prev = InspectorSection::ALL[..idx]
+                    .iter()
+                    .rev()
+                    .find_map(|prev| out.iter().position(|e| e.id == prev.id()))
+                    .map(|pos| pos + 1);
+                let before_next = InspectorSection::ALL[idx + 1..]
+                    .iter()
+                    .find_map(|next| out.iter().position(|e| e.id == next.id()));
+                after_prev.or(before_next).unwrap_or(out.len())
+            };
             out.insert(
                 insert_at,
                 SavedInspectorSection {
@@ -208,6 +223,7 @@ pub(crate) struct PinOverride {
     pub overview_open: bool,
     pub processes_open: bool,
     pub questions_open: bool,
+    pub messages_open: bool,
 }
 
 impl PinOverride {
@@ -217,6 +233,7 @@ impl PinOverride {
             overview_open: false,
             processes_open: false,
             questions_open: true,
+            messages_open: false,
         }
     }
 
@@ -225,6 +242,7 @@ impl PinOverride {
             InspectorSection::Overview => self.overview_open,
             InspectorSection::Processes => self.processes_open,
             InspectorSection::Questions => self.questions_open,
+            InspectorSection::Messages => self.messages_open,
         }
     }
 
@@ -233,6 +251,7 @@ impl PinOverride {
             InspectorSection::Overview => self.overview_open = open,
             InspectorSection::Processes => self.processes_open = open,
             InspectorSection::Questions => self.questions_open = open,
+            InspectorSection::Messages => self.messages_open = open,
         }
     }
 }
@@ -528,7 +547,7 @@ impl Rusterm {
             .order()
             .into_iter()
             .filter(|section| match section {
-                InspectorSection::Overview => true,
+                InspectorSection::Overview | InspectorSection::Messages => true,
                 InspectorSection::Processes => show_processes,
                 InspectorSection::Questions => show_questions,
             })
@@ -738,6 +757,39 @@ fn section_summary(
                     "",
                     Style::row().shrink(0.),
                     [text("None", 11., ON_SURFACE_VARIANT)],
+                ))
+            }
+        }
+        InspectorSection::Messages => {
+            let count = app.msg_queue.count_for_tab(&session.tab_id);
+            if count > 0 {
+                let label = format!("{count} waiting");
+                Some(
+                    V::new(
+                        Node::new(Role::Group, label.as_str())
+                            .id("inspector-section-messages-badge")
+                            .styled(
+                                Style::row()
+                                    .height(Length::Px(18.))
+                                    .radius(9.)
+                                    .padding_edges(Edges {
+                                        left: 7.,
+                                        right: 7.,
+                                        top: 0.,
+                                        bottom: 0.,
+                                    })
+                                    .align(Align::Center)
+                                    .background(SECONDARY_CONTAINER)
+                                    .shrink(0.),
+                            ),
+                    )
+                    .children([medium(&label, 11., ON_SECONDARY_CONTAINER)]),
+                )
+            } else {
+                Some(group(
+                    "",
+                    Style::row().shrink(0.),
+                    [text("None waiting", 11., ON_SURFACE_VARIANT)],
                 ))
             }
         }
