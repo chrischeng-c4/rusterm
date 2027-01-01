@@ -3938,4 +3938,67 @@ mod tests {
             assert!(!h.asks.is_stopped(2));
         });
     }
+
+    #[test]
+    fn sent_for_question_moved_behind_another_does_not_clear_lock_freshen_or_move_focus() {
+        // Case 1: written=true for a non-front pending_send question on console 1
+        // must remove only that question, preserve notice_locked and front question
+        // freshness on console 1, record stopped on origin 2, and put outcome on origin 2.
+        let ws = crate::Workspace::new(
+            "proj",
+            vec![
+                live_tab("/tmp/c", Some("console"), 1),
+                live_tab("/tmp/w", Some("worker"), 2),
+            ],
+        );
+        let mut app = Rusterm::new(vec![ws]);
+        let (front, _rx_front) = make_waiting_rx("q-front", 1, 1);
+        let (mut behind, _rx_behind) = make_waiting_rx("q-behind", 2, 1);
+        behind.pending_send = Some(PendingSend {
+            outcome: Outcome::Stopped,
+            origin_input_seq: 7,
+            key: Some(RepeatKey::Enter),
+        });
+        app.asks.waiting.push(front);
+        app.asks.waiting.push(behind);
+        app.asks.notice_locked.insert(1);
+        let (mut harness, state, sessions) = open_ask_harness(app);
+        harness.runtime_mut().queue().focus("ask-notice");
+        let _ = harness.runtime_mut().flush();
+
+        sent(
+            state,
+            &sessions,
+            &json!({ TOKEN: "q-behind", "written": true }),
+        );
+
+        state.0.with(|h| {
+            assert_eq!(h.asks.of(1).map(|w| w.token.as_str()), Some("q-front"));
+            assert!(
+                h.asks.of(1).unwrap().fresh.is_none(),
+                "front question must not be freshened by non-front sent"
+            );
+            assert!(
+                h.asks.notice_locked.contains(&1),
+                "notice_locked on console 1 must stay set"
+            );
+            assert!(
+                h.asks.waiting.iter().all(|w| w.token != "q-behind"),
+                "behind question must be removed"
+            );
+            assert!(
+                h.asks.is_stopped(2),
+                "stopped suppression must still be recorded on origin 2"
+            );
+            assert!(
+                h.asks.outcome.get(&1).is_none(),
+                "console 1 must not show outcome over unrelated front question"
+            );
+            assert_eq!(
+                h.asks.outcome.get(&2).map(|o| o.1),
+                Some(Outcome::Stopped),
+                "origin 2 receives the stopped note"
+            );
+        });
+    }
 }
