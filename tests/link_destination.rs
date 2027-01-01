@@ -90,12 +90,16 @@ fn told(before: usize) -> Vec<String> {
     log.lines().skip(before).map(str::to_owned).collect()
 }
 
-fn wait_told(window: &mut Window, what: &str) {
+fn wait_told_matching(window: &mut Window, what: &str, pred: impl Fn(&String) -> bool) {
     let deadline = Instant::now() + PATIENCE;
-    while !told(0).iter().any(|line| line == what) {
+    while !told(0).iter().any(&pred) {
         assert!(Instant::now() < deadline, "no {what:?} in {:?}", told(0));
         window.settle(Duration::from_millis(20));
     }
+}
+
+fn wait_told(window: &mut Window, what: &str) {
+    wait_told_matching(window, what, |line| line == what);
 }
 
 fn was_told(part: &str) -> bool {
@@ -291,8 +295,9 @@ fn a_file_is_shown_decoded_and_opens_as_a_path_in_the_text_does() {
         if name == "run.command" {
             wait_told(&mut window, &revealed);
         } else {
-            let done = |line: &String| *line == path || *line == revealed;
-            window.wait("the file", |_| told(0).iter().any(done));
+            wait_told_matching(&mut window, "the file", |line| {
+                *line == path || *line == revealed
+            });
         }
     }
 

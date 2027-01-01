@@ -9,7 +9,9 @@ mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rusterm::terminal::SpawnOptions;
 use rusterm::{Launch, Program, Rusterm, Session, Status, Workspace};
+use support::home::Alone;
 use support::{sh, Metrics, Window};
 use surface::{Color, ExtendedPaintOp, NodeId, PaintOp, Rect};
 use surface_app::{EditKey, Event, Key, KeyPress, Modifiers, Runtime};
@@ -505,6 +507,47 @@ fn mouse_then_key(shown: &mut Shown, clock: &mut f64, id: &str) -> Option<String
     (rings_around(shown, &ops, &next, true) == 0).then(|| format!("no ring on {next} after Tab"))
 }
 
+/// Scrolls `profile-content` (if present and `id` lies outside its bounds) so
+/// that `mouse_then_key` tests real mouse reachability on scrollable dialogs.
+fn scroll_into_view(shown: &mut Shown, id: &str) {
+    let Some(content) = shown.dom().by_id("profile-content") else {
+        return;
+    };
+    let Some(target) = shown.dom().by_id(id) else {
+        return;
+    };
+    let mut stack = vec![content];
+    let mut inside = false;
+    while let Some(node) = stack.pop() {
+        if node == target {
+            inside = true;
+            break;
+        }
+        stack.extend(shown.dom().children(node));
+    }
+    if !inside {
+        return;
+    }
+    let cb = bounds(shown, content);
+    let tb = bounds(shown, target);
+    if tb.y >= cb.y && tb.y + tb.height <= cb.y + cb.height {
+        return;
+    }
+    let dy = if tb.y < cb.y {
+        tb.y - cb.y - 8.
+    } else {
+        (tb.y + tb.height) - (cb.y + cb.height) + 8.
+    };
+    shown
+        .dispatch(Event::Scroll {
+            x: cb.x + cb.width / 2.,
+            y: cb.y + cb.height / 2.,
+            delta_x: 0.,
+            delta_y: dy,
+        })
+        .expect("scroll");
+}
+
 /// Moves the focus through all it reaches under `root`, and judges each ring
 /// against the picture that had the focus somewhere else. Then presses the
 /// mouse on each. `own` is a control that only this scene has: without it the
@@ -567,11 +610,13 @@ fn crawl<S: Screen>(make: impl Fn() -> S, root: &str, own: &str) -> Found {
             continue;
         }
         render(screen.shown(), &mut clock);
-        // A menu closes at Tab.
+        // A menu closes at Tab, and earlier tabs may have scrolled a dialog.
         if screen.shown().dom().by_id(root).is_none() || screen.shown().dom().by_id(&id).is_none() {
             screen = make();
             clock = 0.;
         }
+        scroll_into_view(screen.shown(), &id);
+        render(screen.shown(), &mut clock);
         if let Some(why) = mouse_then_key(screen.shown(), &mut clock, &id) {
             found.wrong.entry(id).or_insert(why);
         }
@@ -642,6 +687,27 @@ fn live(open: impl FnOnce(&mut Window)) -> Window {
     let mut window = Window::launching(|| {
         Ok(Launch {
             options: sh("echo ready; exec cat"),
+            fallback: true,
+        })
+    });
+    window.resize(SIZE.0, SIZE.1);
+    window.see("ready");
+    open(&mut window);
+    window.draw();
+    window.draw();
+    window
+}
+
+/// The window with a running program started in `cwd`, after `open`.
+fn live_in(cwd: std::path::PathBuf, open: impl FnOnce(&mut Window)) -> Window {
+    let mut window = Window::launching(move || {
+        let mut options = SpawnOptions::new("/bin/sh", cwd.clone())
+            .args(["-c", "echo ready; exec cat"])
+            .env("PATH", "/usr/bin:/bin")
+            .env("PS1", "$ ");
+        options.alone();
+        Ok(Launch {
+            options,
             fallback: true,
         })
     });
@@ -791,12 +857,22 @@ fn the_rings_of_a_window_with_programs_can_be_seen() {
         ),
     ] {
         let open = || {
-            live(|window| {
-                if let Some(id) = press {
-                    window.press(id);
-                    taken_read(window, id);
-                }
-            })
+            // Start the "new tab" picker's tab in `home` (the workspace root)
+            // so the list has the same single row whether the initial disk read
+            // finished before or after `quick-open-tab` was pressed.
+            if press == Some("quick-open-tab") {
+                live_in(home.clone(), |window| {
+                    window.press("quick-open-tab");
+                    taken_read(window, "quick-open-tab");
+                })
+            } else {
+                live(|window| {
+                    if let Some(id) = press {
+                        window.press(id);
+                        taken_read(window, id);
+                    }
+                })
+            }
         };
         scenes.push((scene, crawl(open, root, own)));
     }

@@ -64,6 +64,38 @@
 - **Rename** 保留 ID。**Remove profile** 需要再次確認。有執行中的終端、暫存程序或未完成的 Pipeline 時先阻擋。移除保留 Claude 檔案和鑰匙圈項目。Default 無法改名或移除。
 - **Workspace settings → Worktree location** 的 Grouped 預設建立 `spec-platform/main-wt/wt-probe`。選 Alongside 則建立 `spec-platform/wt-probe`。既有目錄必須是同一 repo 註冊的 linked worktree，且符合指定分支。Workspace settings 在選項下方顯示 `New worktree: …/<name>`（資料夾不是 repository 時不顯示）。
 
+## 職位預設（Roles）
+
+在 Profile settings 的 Auto-Ask Nudge 下方，依設計順序顯示四個職位：**Console**、**Planner**、**Worker**、**Reviewer**（`AgentRole::ALL` 的順序維持供 CLI 與既有測試使用）。每一列包含 `Agent`、`Model`、`Effort` 三個連動選擇器（欄寬 `62 / 112 / rest / 104 px`，間距 `8 px`），只影響新分頁，不影響執行中的分頁。只有 **Reviewer** 顯示 `can still write files`（對應 #515）。
+
+所有選項與檢查都直接來自 [agent_catalog.rs](../src/agent_catalog.rs)（`visible_models()` 決定清單，`find_model()` 判斷已存名稱是否已知），UI 不維護代理／模型／強度對照表。
+
+| 狀態 | 邊框與文字 | 行為與按鈕 |
+| --- | --- | --- |
+| 一般／檢查中 | 無警示邊框 | 沒有提醒；Codex 選用 `persistent` 且無錯誤時，副標右側顯示 `persistent: messages wait in the queue`（#510）。 |
+| 未登入 | 琥珀色邊框 | `<代理>: not signed in`（`agy`／Codex 加註 `on this Mac`），附 `Sign in` 小按鈕。 |
+| 找不到程式／狀態不明 | 紅／琥珀色邊框 | `<代理>: program not found` 或 `<代理>: sign-in not known`，附 `Check login` 小按鈕。 |
+| 自訂 Profile 使用 API key | 依 key 決定 | Claude Code 職位只看 API key：已驗證或尚未檢查都不提醒；確定缺少或錯誤時顯示警告，按鈕執行與 **Add or replace…** 相同的操作；找不到程式仍照常顯示。 |
+| 清單外模型 | 琥珀色邊框 | `Not in the list of <代理>. Kept as it is, unverified.`；強度選項為該代理清單中所有出現過的強度。 |
+| 不支援的已存強度 | 紅色邊框 | 只在清單為最新時標示：`Kept as it is, but <模型> has only …`；保留原值，不自動覆寫。無強度或未知強度的模型，新選擇時不寫入強度並停用選擇器；若已存值有強度，則保留原值並允許改回 `Default`。 |
+| 清單離線／過期／不存在 | 頂部單行琥珀色提醒與 `Retry` | 離線顯示清單日期（不同日期同時列出），無清單顯示 `No model list of <代理>. Names are unverified.`；過期清單不把組合標示為錯誤；找不到程式的代理不重複顯示清單提醒。 |
+| 單一職位無法讀取／未知代理 | 紅色邊框 | 顯示原始 agent（若有），停用 Model 與 Effort，顯示 `Kept as it is. Choose an agent to replace it.`。 |
+| 整個 `roles` 不是物件 | 頂部單行紅色提醒 | `The saved roles cannot be read. Kept as they are.`，所有選擇器停用，不提供重置按鈕（CLI 可用 `rusterm profile roles reset`）。 |
+
+清單與更新行為：
+
+- 打開設定時在背景對 `agy` 與 Codex 執行 `load(..., false)`；按 **Retry** 或模型選單內的 **Refresh list** 執行 `load(..., true)`；登入檢查回報 `Signed in` 且該代理清單有警告時會自動再載入一次。每個代理同時只跑一個載入，舊的回覆不會覆寫新的狀態。
+- 清單查詢共用登入檢查的搜尋資料夾；沒有任何資料夾時 `PATH` 設為 `None`，避免把空 `PATH` 當成目前資料夾。
+- 載入、重試、檢查與登入／登出都不會自動寫入設定檔；只有使用者選擇時才透過 `RoleDefaults::set` 寫入該職位並保留未知欄位。切換成新代理時寫入第一個可見模型與 `high`（若支援，否則預設強度或無）；切換成新模型時保留強度（但無強度或未知強度的模型寫為無）。
+- 下拉選單直接展開在該職位下方（一次只開一個，離開頁面或按 `Esc` 先收合選單並把焦點還給原選擇器，第二次 `Esc` 才關閉對話框）。對話框開啟時焦點仍在 `Close`。模型選單含搜尋／自訂輸入框（`Use “…”`）、`n of m models` 與 `Refresh list`。
+- 底部沒有其他訊息時顯示 `Defaults for new tabs. Any agent can take any role.`；變更後顯示 `Applies to new tabs only.`。
+- 控制介面透過 `profile.roles` 修改職位時，已開啟的設定視窗會立即反映新值。
+
+限制：
+
+- 對話框寬度在 `420 px` 窄視窗下 `Model` 欄會縮窄（例如 `Opus` 裁切），且 `New tab with…`／`Auto-Ask Nudge` 沿用既有版面寬度。
+- `agent_catalog::load` 未接受取消旗標，關閉對話框後以 generation 丟棄逾時前傳回的舊結果，細節見 [docs/architecture.md](../docs/architecture.md)。
+
 ## 驗收
 
-[介面測試](../tests/profiles.rs) 覆蓋 20、50、100 個 Workspace，視窗高度 420、570、720 px，包含頂底固定、首尾列可達、切換密度和跨 Profile 跳轉。[登入檢查測試](../tests/signin_check.rs) 用隔離目錄與替身腳本驗證三個代理的五種狀態、逾時、隱私、並行不阻塞、舊結果丟棄、取消／結束碼 0 後重查、共用品質、高度與 Auto-Ask Nudge 免捲動。[控制介面測試](../tests/control.rs) 用隔離目錄和測試 CLI 驗證取消、登入、重啟與錯誤處理。真實 OAuth 與鑰匙圈授權提示需要在具備測試帳號的 macOS 互動環境驗收。
+[介面測試](../tests/profiles.rs) 覆蓋 20、50、100 個 Workspace，視窗高度 420、570、720 px，包含頂底固定、首尾列可達、切換密度和跨 Profile 跳轉。[職位介面測試](../tests/profile_roles_view.rs) 覆蓋四個職位變更與未知欄位保留、`profile.roles` 同步、慢速清單不阻塞、鍵盤順序／`Esc`／焦點還原／捲動與各視窗尺寸。[登入檢查測試](../tests/signin_check.rs) 用隔離目錄與替身腳本驗證三個代理的五種狀態、逾時、隱私、並行不阻塞、舊結果丟棄、取消／結束碼 0 後重查、共用品質、高度與 Auto-Ask Nudge 免捲動。[控制介面測試](../tests/control.rs) 用隔離目錄和測試 CLI 驗證取消、登入、重啟與錯誤處理。真實 OAuth 與鑰匙圈授權提示需要在具備測試帳號的 macOS 互動環境驗收。
