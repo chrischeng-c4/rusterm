@@ -96,11 +96,17 @@ pub(crate) fn hold<S>(
     let Ok(out) = stream.try_clone() else {
         return left(id, false);
     };
+    let (sent_tx, sent_rx) = mpsc::sync_channel::<(bool, bool)>(1);
     let writer = std::thread::Builder::new()
         .name("rusterm-ask".into())
         .spawn(move || {
             if let Ok(answer) = answers.recv() {
-                let _ = write(&out, &answer);
+                let notify = answer.result.as_ref().is_some_and(|r| {
+                    r["result"] == "asked_back"
+                        || (r["result"] == "not_answered" && r["reason"] == "stopped")
+                });
+                let written = write(&out, &answer).is_ok();
+                let _ = sent_tx.send((notify, written));
             }
             // Ends the read below. A window that ends drops the question.
             let _ = out.shutdown(Shutdown::Both);
@@ -116,11 +122,126 @@ pub(crate) fn hold<S>(
         let keep = read.min(super::client::BACK.len().saturating_sub(said.len()));
         said.extend_from_slice(&more[..keep]);
     }
-    left(id, said == super::client::BACK);
+    match sent_rx.try_recv() {
+        Ok((true, written)) => {
+            let (reply, _) = mpsc::sync_channel(1);
+            dispatch(ControlEnvelope {
+                request: ControlRequest {
+                    id,
+                    method: super::SENT.into(),
+                    params: json!({ TOKEN: token, "written": written }),
+                },
+                reply,
+                tty_client: None,
+                call: Call::default(),
+            });
+        }
+        Ok((false, _)) | Err(_) => left(id, said == super::client::BACK),
+    }
 }
 
 fn write(mut stream: &UnixStream, response: &ControlResponse) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(response)?;
     line.push(b'\n');
     stream.write_all(&line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufReader;
+
+    #[test]
+    fn held_reports_sent_written_true_on_live_socket_and_never_true_after_disconnect() {
+        // 1. Live socket: writes `asked_back`, reports `ask.sent` with `written: true`.
+        {
+            let (server, client) = UnixStream::pair().expect("pair");
+            let mut reader = BufReader::new(server.try_clone().expect("clone"));
+            let (events_tx, events_rx) = mpsc::channel();
+            let req = ControlRequest {
+                id: json!(1),
+                method: super::super::METHOD.into(),
+                params: json!({}),
+            };
+            let shutdown = AtomicBool::new(false);
+            let dispatch = move |env: ControlEnvelope| {
+                if env.request.method == super::super::METHOD {
+                    let _ = env
+                        .reply
+                        .try_send(ControlResponse::ok(json!(1), json!({ "state": "waiting" })));
+                    let _ = env.reply.try_send(ControlResponse::ok(
+                        json!(1),
+                        super::super::asked_back(None, "why?"),
+                    ));
+                }
+                let _ = events_tx.send((env.request.method, env.request.params));
+            };
+            hold(
+                &server,
+                &mut reader,
+                req,
+                &dispatch,
+                &shutdown,
+                Duration::from_secs(2),
+                (),
+            );
+            let mut got = String::new();
+            let mut cr = BufReader::new(&client);
+            cr.read_line(&mut got).expect("waiting");
+            got.clear();
+            cr.read_line(&mut got).expect("asked_back");
+            let events: Vec<_> = events_rx.try_iter().collect();
+            let last = events.last().expect("sent event");
+            assert_eq!(last.0, super::super::SENT);
+            assert_eq!(last.1["written"], json!(true));
+        }
+
+        // 2. Peer closes right before writer sends `stopped`: never reports `written: true`.
+        {
+            let (server, client) = UnixStream::pair().expect("pair");
+            let mut reader = BufReader::new(server.try_clone().expect("clone"));
+            let (events_tx, events_rx) = mpsc::channel();
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let req = ControlRequest {
+                id: json!(2),
+                method: super::super::METHOD.into(),
+                params: json!({}),
+            };
+            let shutdown = AtomicBool::new(false);
+            let handle = std::thread::spawn(move || {
+                let dispatch = move |env: ControlEnvelope| {
+                    if env.request.method == super::super::METHOD {
+                        let _ = env
+                            .reply
+                            .try_send(ControlResponse::ok(json!(2), json!({ "state": "waiting" })));
+                        let _ = reply_tx.send(env.reply);
+                    }
+                    let _ = events_tx.send((env.request.method, env.request.params));
+                };
+                hold(
+                    &server,
+                    &mut reader,
+                    req,
+                    &dispatch,
+                    &shutdown,
+                    Duration::from_secs(2),
+                    (),
+                );
+            });
+            let mut cr = BufReader::new(&client);
+            let mut line = String::new();
+            cr.read_line(&mut line).expect("waiting");
+            drop(cr);
+            drop(client);
+            let reply = reply_rx.recv().expect("reply");
+            let _ = reply.try_send(ControlResponse::ok(json!(2), super::super::stopped()));
+            handle.join().expect("join");
+            let events: Vec<_> = events_rx.try_iter().collect();
+            let last = events.last().expect("final event");
+            assert!(
+                !(last.0 == super::super::SENT && last.1["written"] == json!(true)),
+                "must never report written=true after disconnect: {events:?}"
+            );
+        }
+    }
 }

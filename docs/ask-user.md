@@ -205,7 +205,7 @@ So:
 
 ## New results from #537 (built)
 
-Measured on 2027-01-01 as part of step 0 of [#537](https://github.com/chrischeng-c4/rusterm/issues/537) and built in step 2 (using `asked_back` and **stopped (text 2)**, replacing `dismissed`). After `stopped`, Rusterm suppresses Auto-Ask for the asking tab until the next user input or message ([auto-nudge.md](auto-nudge.md)).
+Measured on 2027-01-01 as part of step 0 of [#537](https://github.com/chrischeng-c4/rusterm/issues/537) and built in step 2 (using `asked_back` and **stopped (text 2)**, replacing `dismissed`). After `stopped`, Rusterm suppresses Auto-Ask for the asking tab until the next user input or message ([auto-nudge.md](auto-nudge.md)). Rusterm shows the sent note and records `stopped` for Auto-Ask only after the control socket write succeeds; a written socket proves only that the operating system accepted the bytes on that connection, not that the caller read or parsed them or that the agent followed the instruction.
 
 The test task asked each agent to create one uniquely named file in the format chosen by the user (`"Compact JSON"` or `"Pretty JSON"`), asking first and not creating the file before an answer. Strict grading rules:
 

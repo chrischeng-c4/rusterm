@@ -114,8 +114,18 @@ pub(crate) struct Waiting {
     pending_pointer: RefCell<Option<(String, (f32, f32))>>,
     /// Per-step leased press handles for controls that share IDs across steps.
     presses: RefCell<StepPresses>,
+    /// Set while `asked_back` or `stopped` waits for `ask.sent` from `held.rs` (#537).
+    pub pending_send: Option<PendingSend>,
     reply: SyncSender<ControlResponse>,
     request: Value,
+}
+
+/// Metadata for an `asked_back` or `stopped` result awaiting socket write confirmation (#537).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingSend {
+    pub outcome: Outcome,
+    pub origin_input_seq: u64,
+    pub key: Option<RepeatKey>,
 }
 
 /// Backup of a question's draft while editing it from the review list.
@@ -158,6 +168,8 @@ pub(crate) struct Draft {
     pub confirming_stop: bool,
     /// Monotonic guard token for each stop confirmation open/close (#537).
     pub confirm_stop_seq: u64,
+    /// Whether `ask_back_open` was active when ✕ opened stop confirmation (#537).
+    pub stop_return_ask_back: bool,
     pub folded: bool,
 }
 
@@ -381,6 +393,7 @@ impl Asks {
             program: Program::Claude,
             pending_pointer: RefCell::new(None),
             presses: RefCell::new(StepPresses::default()),
+            pending_send: None,
             reply,
             request: Value::Null,
         });
@@ -466,6 +479,7 @@ impl Asks {
                 one.draft.confirm_forward_seq = one.draft.confirm_forward_seq.saturating_add(1);
                 one.draft.confirming_stop = false;
                 one.draft.confirm_stop_seq = one.draft.confirm_stop_seq.saturating_add(1);
+                one.draft.stop_return_ask_back = false;
                 one.draft.ask_back_seq = one.draft.ask_back_seq.saturating_add(1);
                 moved_origins.push(one.origin);
                 moved.push(one);
@@ -530,6 +544,7 @@ impl Asks {
                 one.draft.confirm_forward_seq = one.draft.confirm_forward_seq.saturating_add(1);
                 one.draft.confirming_stop = false;
                 one.draft.confirm_stop_seq = one.draft.confirm_stop_seq.saturating_add(1);
+                one.draft.stop_return_ask_back = false;
                 one.draft.ask_back_seq = one.draft.ask_back_seq.saturating_add(1);
                 returned_origins.push(origin);
                 fresh_targets.push(origin);
@@ -954,6 +969,7 @@ pub(crate) fn take(shared: Shared, envelope: ControlEnvelope) {
                     program,
                     pending_pointer: RefCell::new(None),
                     presses: RefCell::new(StepPresses::default()),
+                    pending_send: None,
                     reply,
                     request: id,
                 });
@@ -1164,6 +1180,74 @@ pub(crate) fn left(shared: Shared, sessions: &Rc<Sessions>, params: &Value) {
     }
 }
 
+/// The control server finished writing an `asked_back` or `stopped` result
+/// to the caller's socket (#537). Shows the sent note and records `stopped` for
+/// Auto-Ask only when `written` is true; otherwise shows the left notice.
+pub(crate) fn sent(shared: Shared, sessions: &Rc<Sessions>, params: &Value) {
+    let token = params[TOKEN].as_str().unwrap_or_default().to_owned();
+    let written = params["written"] == true;
+    let mut done = None;
+    let mut next = None;
+    shared.1.update(|h| {
+        let Some(at) = h
+            .asks
+            .waiting
+            .iter()
+            .position(|one| one.token == token && one.pending_send.is_some())
+        else {
+            return;
+        };
+        let mut one = h.asks.waiting.remove(at);
+        let pending = one.pending_send.take().expect("pending_send");
+        let id = one.answering;
+        let origin = one.origin;
+        let mut outcome_seq = None;
+        if written {
+            if pending.outcome == Outcome::Stopped {
+                h.asks.stopped.insert(origin, pending.origin_input_seq);
+            }
+            h.asks.count += 1;
+            let out_seq = h.asks.count;
+            h.asks.answered.remove(&id);
+            h.asks.outcome.insert(id, (out_seq, pending.outcome));
+            h.asks.notice_locked.remove(&id);
+            outcome_seq = Some(out_seq);
+        } else {
+            h.asks.keep(&one, false);
+            if h.asks.of(id).is_some() || origin != id {
+                h.asks.notice_locked.insert(id);
+            }
+        }
+        mark(h, id);
+        if origin != id {
+            mark(h, origin);
+        }
+        next = h.asks.freshen(id);
+        done = Some((id, pending.key, outcome_seq, written));
+    });
+    let Some((id, key, outcome_seq, written)) = done else {
+        return;
+    };
+    for woken in take_news(shared) {
+        sessions.wake(woken);
+    }
+    if written {
+        if let Some(key) = key {
+            sessions.focus_after_key(id, key);
+        } else {
+            sessions.focus(Some(id));
+        }
+    } else {
+        sessions.focus_node("ask-notice");
+    }
+    if let Some(seq) = outcome_seq {
+        sessions.after(id, seq, ANSWERED);
+    }
+    if let Some(line) = next {
+        sessions.after(id, line, FRESH);
+    }
+}
+
 /// What the user does with the question of a terminal.
 #[derive(Clone)]
 pub(crate) enum Act {
@@ -1335,7 +1419,6 @@ pub(crate) fn act(
     }
     let mut applied = false;
     let mut sent = None;
-    let mut sent_outcome = None;
     let mut keep_focus_notice = false;
     let mut submitted_key = None;
     let mut next = None;
@@ -1365,6 +1448,9 @@ pub(crate) fn act(
         }) else {
             return;
         };
+        if one.pending_send.is_some() {
+            return;
+        }
         let count = one.questions.len();
         let at = one.draft.at;
         let stop_open = one.draft.confirming_stop;
@@ -1654,6 +1740,7 @@ pub(crate) fn act(
                             one.draft.confirming_stop = false;
                             one.draft.confirm_stop_seq =
                                 one.draft.confirm_stop_seq.saturating_add(1);
+                            one.draft.stop_return_ask_back = false;
                             one.draft.ask_back_open = false;
                             one.draft.ask_back_seq = one.draft.ask_back_seq.saturating_add(1);
                             one.draft.notice = None;
@@ -1705,6 +1792,7 @@ pub(crate) fn act(
                         moved.draft.confirm_forward_seq.saturating_add(1);
                     moved.draft.confirming_stop = false;
                     moved.draft.confirm_stop_seq = moved.draft.confirm_stop_seq.saturating_add(1);
+                    moved.draft.stop_return_ask_back = false;
                     moved.draft.ask_back_seq = moved.draft.ask_back_seq.saturating_add(1);
                     moved.clear_pending_pointer();
                     moved.presses.borrow_mut().handles.clear();
@@ -1738,6 +1826,7 @@ pub(crate) fn act(
                     one.draft.ask_back_seq = one.draft.ask_back_seq.saturating_add(1);
                     one.draft.confirming_stop = false;
                     one.draft.confirm_stop_seq = one.draft.confirm_stop_seq.saturating_add(1);
+                    one.draft.stop_return_ask_back = false;
                     one.draft.confirming_forward = false;
                     one.draft.confirm_forward_seq = one.draft.confirm_forward_seq.saturating_add(1);
                     one.draft.notice = None;
@@ -1758,12 +1847,20 @@ pub(crate) fn act(
                     if one.draft.ask_back_text.len() < count {
                         one.draft.ask_back_text.resize(count, String::new());
                     }
-                    one.draft.ask_back_text[at] = super::clean_user_text(&text);
+                    let cleaned = super::clean_user_text(&text);
+                    if cleaned != one.draft.ask_back_text[at] && !cleaned.trim().is_empty() {
+                        // Deliberately typing clears any prior Cmd+J Enter guard.
+                        one.draft.enter_guard_until = None;
+                    }
+                    one.draft.ask_back_text[at] = cleaned;
                     applied = true;
                 }
             }
             Act::SendAskBack { seq, key } => {
                 if !one.can_send_ask_back(seq) {
+                    return;
+                }
+                if key.is_some() && one.enter_guarded(now) {
                     return;
                 }
                 let at_pos = h
@@ -1772,36 +1869,40 @@ pub(crate) fn act(
                     .iter()
                     .position(|w| w.answering == id && w.token == token);
                 if let Some(at_pos) = at_pos {
-                    let one = h.asks.waiting.remove(at_pos);
-                    let origin = one.origin;
+                    let one = &h.asks.waiting[at_pos];
                     let name = (one.questions.len() > 1).then_some(one.questions[at].name.as_str());
                     let msg = one.ask_back_text_at(at).trim();
-                    let delivered = one.send_result(super::asked_back(name, msg));
-                    if delivered {
-                        h.asks.count += 1;
-                        let out_seq = h.asks.count;
-                        h.asks.answered.remove(&id);
-                        h.asks.outcome.insert(id, (out_seq, Outcome::AskedBack));
-                        sent_outcome = Some(out_seq);
-                        submitted_key = key;
+                    let queued = one.send_result(super::asked_back(name, msg));
+                    if queued {
+                        let one = &mut h.asks.waiting[at_pos];
+                        one.pending_send = Some(PendingSend {
+                            outcome: Outcome::AskedBack,
+                            origin_input_seq: 0,
+                            key,
+                        });
+                        one.clear_pending_pointer();
+                        applied = true;
                     } else {
+                        let one = h.asks.waiting.remove(at_pos);
+                        let origin = one.origin;
                         h.asks.keep(&one, false);
                         if h.asks.of(id).is_some() || origin != id {
                             h.asks.notice_locked.insert(id);
                         }
                         keep_focus_notice = true;
+                        sent = Some(None);
+                        mark(h, id);
+                        if origin != id {
+                            mark(h, origin);
+                        }
+                        applied = true;
                     }
-                    sent = Some(None);
-                    mark(h, id);
-                    if origin != id {
-                        mark(h, origin);
-                    }
-                    applied = true;
                 }
             }
             Act::StartStopConfirm => {
                 one.clear_pending_pointer();
                 if !one.draft.confirming_stop {
+                    one.draft.stop_return_ask_back = one.draft.ask_back_open;
                     one.draft.confirming_stop = true;
                     one.draft.confirm_stop_seq = one.draft.confirm_stop_seq.saturating_add(1);
                     one.draft.ask_back_open = false;
@@ -1815,6 +1916,10 @@ pub(crate) fn act(
                 one.clear_pending_pointer();
                 one.draft.confirming_stop = false;
                 one.draft.confirm_stop_seq = one.draft.confirm_stop_seq.saturating_add(1);
+                if std::mem::take(&mut one.draft.stop_return_ask_back) {
+                    one.draft.ask_back_open = true;
+                    one.draft.ask_back_seq = one.draft.ask_back_seq.saturating_add(1);
+                }
                 applied = true;
             }
             Act::ConfirmStop { seq, key } => {
@@ -1827,30 +1932,31 @@ pub(crate) fn act(
                     .iter()
                     .position(|w| w.answering == id && w.token == token);
                 if let Some(at_pos) = at_pos {
-                    let one = h.asks.waiting.remove(at_pos);
-                    let origin = one.origin;
-                    let delivered = one.send_result(super::stopped());
-                    if delivered {
-                        h.asks.stopped.insert(origin, origin_input_seq);
-                        h.asks.count += 1;
-                        let out_seq = h.asks.count;
-                        h.asks.answered.remove(&id);
-                        h.asks.outcome.insert(id, (out_seq, Outcome::Stopped));
-                        sent_outcome = Some(out_seq);
-                        submitted_key = key;
+                    let queued = h.asks.waiting[at_pos].send_result(super::stopped());
+                    if queued {
+                        let one = &mut h.asks.waiting[at_pos];
+                        one.pending_send = Some(PendingSend {
+                            outcome: Outcome::Stopped,
+                            origin_input_seq,
+                            key,
+                        });
+                        one.clear_pending_pointer();
+                        applied = true;
                     } else {
+                        let one = h.asks.waiting.remove(at_pos);
+                        let origin = one.origin;
                         h.asks.keep(&one, false);
                         if h.asks.of(id).is_some() || origin != id {
                             h.asks.notice_locked.insert(id);
                         }
                         keep_focus_notice = true;
+                        sent = Some(None);
+                        mark(h, id);
+                        if origin != id {
+                            mark(h, origin);
+                        }
+                        applied = true;
                     }
-                    sent = Some(None);
-                    mark(h, id);
-                    if origin != id {
-                        mark(h, origin);
-                    }
-                    applied = true;
                 }
             }
         }
@@ -1893,7 +1999,7 @@ pub(crate) fn act(
     } else {
         sessions.focus(Some(id));
     }
-    if let Some(seq) = answered.or(sent_outcome) {
+    if let Some(seq) = answered {
         sessions.after(id, seq, ANSWERED);
     }
     if let Some(line) = next {
@@ -1999,6 +2105,7 @@ mod tests {
             program: Program::Claude,
             pending_pointer: RefCell::new(None),
             presses: RefCell::new(StepPresses::default()),
+            pending_send: None,
             reply: reply.clone(),
             request: Value::Null,
         };
@@ -2038,6 +2145,7 @@ mod tests {
                 program: Program::Claude,
                 pending_pointer: RefCell::new(None),
                 presses: RefCell::new(StepPresses::default()),
+                pending_send: None,
                 reply,
                 request: Value::Null,
             }],
@@ -2098,6 +2206,7 @@ mod tests {
             program: Program::Agy,
             pending_pointer: RefCell::new(None),
             presses: RefCell::new(StepPresses::default()),
+            pending_send: None,
             reply,
             request: Value::Null,
         }
@@ -2463,6 +2572,7 @@ mod tests {
             program: Program::Agy,
             pending_pointer: RefCell::new(None),
             presses: RefCell::new(StepPresses::default()),
+            pending_send: None,
             reply,
             request: Value::Null,
         };
@@ -3539,6 +3649,11 @@ mod tests {
                 "next": super::super::ASKED_BACK_NEXT,
             })
         );
+        // Outcome appears only after `ask.sent` confirms socket write succeeded.
+        state.0.with(|h| {
+            assert!(h.asks.outcome.is_empty());
+        });
+        sent(state, &sessions, &json!({ TOKEN: "q-ab", "written": true }));
         state.0.with(|h| {
             assert!(h.asks.answered.is_empty());
             assert_eq!(
@@ -3644,6 +3759,20 @@ mod tests {
         ));
         let resp = rx.try_recv().expect("stopped reply");
         assert_eq!(resp.result.as_ref().unwrap(), &super::super::stopped());
+        // Not recorded in `asks.stopped` until `ask.sent` confirms socket write.
+        state.0.with(|h| {
+            assert!(!h.asks.is_stopped(2));
+            assert!(h.asks.outcome.is_empty());
+            assert!(
+                live_panels(h).contains(&2),
+                "still in panels while pending send"
+            );
+        });
+        sent(
+            state,
+            &sessions,
+            &json!({ TOKEN: "q-stop-fwd", "written": true }),
+        );
         state.0.with(|h| {
             assert!(h.asks.is_stopped(2));
             assert!(!h.asks.is_stopped(1), "only origin worker is stopped");
@@ -3705,6 +3834,108 @@ mod tests {
                 h.asks.of(2).is_some(),
                 "must remain pending until socket write event arrives"
             );
+        });
+        // Second click/send while write is pending does nothing.
+        assert!(!act(
+            state,
+            &sessions,
+            ActTarget {
+                id: 2,
+                token: "q-pending-ab",
+                generation: Some(1),
+            },
+            Some(StepContext {
+                at: 0,
+                editing: false
+            }),
+            None,
+            Act::SendAskBack { seq: 1, key: None },
+        ));
+        assert!(rx.try_recv().is_err(), "no second send while pending");
+
+        // Write failure shows notice and no outcome.
+        sent(
+            state,
+            &sessions,
+            &json!({ TOKEN: "q-pending-ab", "written": false }),
+        );
+        state.0.with(|h| {
+            assert!(h.asks.notices.contains_key(&2));
+            assert!(h.asks.outcome.is_empty());
+            assert!(h.asks.of(2).is_none());
+        });
+
+        // Case 2: stopped write failure shows notice and never marks `asks.stopped`.
+        let ws2 = crate::Workspace::new("proj", vec![live_tab("/tmp/w", Some("worker"), 2)]);
+        let mut app2 = Rusterm::new(vec![ws2]);
+        let (mut w2, rx2) = make_waiting_rx("q-pending-stop", 2, 2);
+        w2.draft.confirming_stop = true;
+        w2.draft.confirm_stop_seq = 1;
+        app2.asks.waiting.push(w2);
+        let (_harness2, state2, sessions2) = open_ask_harness(app2);
+
+        assert!(act(
+            state2,
+            &sessions2,
+            ActTarget {
+                id: 2,
+                token: "q-pending-stop",
+                generation: Some(1),
+            },
+            None,
+            None,
+            Act::ConfirmStop { seq: 1, key: None },
+        ));
+        assert!(rx2.try_recv().is_ok());
+        state2.0.with(|h| {
+            assert!(!h.asks.is_stopped(2));
+            assert!(h.asks.outcome.is_empty());
+        });
+        sent(
+            state2,
+            &sessions2,
+            &json!({ TOKEN: "q-pending-stop", "written": false }),
+        );
+        state2.0.with(|h| {
+            assert!(h.asks.notices.contains_key(&2));
+            assert!(h.asks.outcome.is_empty());
+            assert!(!h.asks.is_stopped(2));
+        });
+
+        // Case 3: caller disconnect (`left`) while pending send beats `sent`.
+        let ws3 = crate::Workspace::new("proj", vec![live_tab("/tmp/w", Some("worker"), 2)]);
+        let mut app3 = Rusterm::new(vec![ws3]);
+        let (mut w3, _rx3) = make_waiting_rx("q-left-race", 2, 2);
+        w3.draft.confirming_stop = true;
+        w3.draft.confirm_stop_seq = 1;
+        app3.asks.waiting.push(w3);
+        let (_harness3, state3, sessions3) = open_ask_harness(app3);
+        assert!(act(
+            state3,
+            &sessions3,
+            ActTarget {
+                id: 2,
+                token: "q-left-race",
+                generation: Some(1),
+            },
+            None,
+            None,
+            Act::ConfirmStop { seq: 1, key: None },
+        ));
+        left(
+            state3,
+            &sessions3,
+            &json!({ TOKEN: "q-left-race", "back": false }),
+        );
+        sent(
+            state3,
+            &sessions3,
+            &json!({ TOKEN: "q-left-race", "written": true }),
+        );
+        state3.0.with(|h| {
+            assert!(h.asks.notices.contains_key(&2));
+            assert!(h.asks.outcome.is_empty());
+            assert!(!h.asks.is_stopped(2));
         });
     }
 }

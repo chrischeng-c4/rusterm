@@ -7034,6 +7034,10 @@ fn handle_control_request(
         ask::window::left(shared, sessions, &envelope.request.params);
         return;
     }
+    if envelope.request.method == ask::SENT {
+        ask::window::sent(shared, sessions, &envelope.request.params);
+        return;
+    }
     let call = &envelope.call;
     // A text begins when it is typed, which can be later.
     let goes_on = match &*envelope.request.method {

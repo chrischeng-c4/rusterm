@@ -24,6 +24,8 @@ use crate::names::{APP, CLI};
 pub(crate) const METHOD: &str = "ask.user";
 /// What the window sends to itself when the caller of a question left.
 pub(crate) const LEFT: &str = "ask.left";
+/// What the server tells the window after writing `asked_back` or `stopped` to the socket (#537).
+pub(crate) const SENT: &str = "ask.sent";
 /// The MCP tool.
 pub(crate) const TOOL: &str = "rusterm_ask_user";
 

@@ -41,7 +41,7 @@ enum FocusAfter {
     ForwardConfirm,
     StopConfirm,
     AskBack,
-    CloseButton,
+    AfterStopCancel,
     AskFirstButton,
 }
 
@@ -171,7 +171,15 @@ impl Of {
                     FocusAfter::ForwardConfirm => Some("ask-forward-cancel".to_owned()),
                     FocusAfter::StopConfirm => Some("ask-stop-keep".to_owned()),
                     FocusAfter::AskBack => Some("ask-back-input".to_owned()),
-                    FocusAfter::CloseButton => Some("ask-close".to_owned()),
+                    FocusAfter::AfterStopCancel => {
+                        let asking_back =
+                            h.asks.of(of.id).is_some_and(|one| one.draft.ask_back_open);
+                        Some(if asking_back {
+                            "ask-back-input".to_owned()
+                        } else {
+                            "ask-close".to_owned()
+                        })
+                    }
                     FocusAfter::AskFirstButton => Some("ask-first".to_owned()),
                 }
             });
@@ -355,12 +363,17 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
                 true => HOLD,
                 false => &terminal,
             };
-            shown.push(match one.fresh.is_some() || locked {
+            shown.push(if one.pending_send.is_some() {
+                // Keep focus off the terminal until `ask.sent` resolves;
+                // `act()` rejects every action while the socket write is in flight.
+                panel.without_interaction(None)
+            } else if one.fresh.is_some() || locked {
                 // It has just taken the place of another one, or the safe
                 // cancellation notice holds focus. A click or key meant for the
                 // previous question reaches neither this one nor the terminal.
-                true => panel.without_interaction(Some(held)),
-                false => panel,
+                panel.without_interaction(Some(held))
+            } else {
+                panel
             });
         }
         None => {
@@ -1329,7 +1342,7 @@ fn stop_confirm_bar(one: &Waiting, of: &Of) -> V {
     let keep_btn = word(
         "ask-stop-keep",
         "Keep the question",
-        of.act_and_focus(Act::CancelStopConfirm, FocusAfter::CloseButton, None),
+        of.act_and_focus(Act::CancelStopConfirm, FocusAfter::AfterStopCancel, None),
     )
     .on_key(move |press| {
         if let Some(action) = swallow(&keep_keys, press) {
@@ -1339,12 +1352,16 @@ fn stop_confirm_bar(one: &Waiting, of: &Of) -> V {
             return None;
         }
         match press.key {
-            Key::Escape => {
-                Some(keep_keys.act_and_focus(Act::CancelStopConfirm, FocusAfter::CloseButton, None))
-            }
-            Key::Enter if !press.repeat => {
-                Some(keep_keys.act_and_focus(Act::CancelStopConfirm, FocusAfter::CloseButton, None))
-            }
+            Key::Escape => Some(keep_keys.act_and_focus(
+                Act::CancelStopConfirm,
+                FocusAfter::AfterStopCancel,
+                None,
+            )),
+            Key::Enter if !press.repeat => Some(keep_keys.act_and_focus(
+                Act::CancelStopConfirm,
+                FocusAfter::AfterStopCancel,
+                None,
+            )),
             _ => None,
         }
     });
@@ -1364,7 +1381,7 @@ fn stop_confirm_bar(one: &Waiting, of: &Of) -> V {
         match press.key {
             Key::Escape => Some(confirm_keys.act_and_focus(
                 Act::CancelStopConfirm,
-                FocusAfter::CloseButton,
+                FocusAfter::AfterStopCancel,
                 None,
             )),
             Key::Enter if !press.repeat => Some(confirm_keys.does(Act::ConfirmStop {

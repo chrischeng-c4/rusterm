@@ -607,6 +607,7 @@ fn a_tab_with_a_question_waits_for_the_user() {
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
     assert_eq!(window.status(&caller), before);
 }
 
@@ -744,6 +745,7 @@ fn the_panel_changes_the_size_of_the_terminal_once() {
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
     wait(&mut window, &caller, 1);
 }
 
@@ -884,6 +886,7 @@ fn a_line_break_in_a_question_or_an_explanation_becomes_a_blank() {
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 }
 
 /// A window that reads one request and says `reply`, then closes.
@@ -1507,6 +1510,7 @@ fn the_measures_of_a_layout_grow_in_a_straight_line_with_the_texts() {
         window.press("ask-close");
         window.press("ask-stop-confirm");
         window.answer_of(asked);
+        window.gone("ask-panel");
         count
     };
     let (two, three, four) = (with(2), with(3), with(4));
@@ -1608,6 +1612,7 @@ fn long_texts_wrap_and_every_control_stays_in_the_window() {
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 
     // Long-text multi-choice question where Next (ask-send) is shown: verify
     // the full 4-direction bounds check for every control including ask-send.
@@ -1650,6 +1655,7 @@ fn long_texts_wrap_and_every_control_stays_in_the_window() {
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked_multi);
+    window.gone("ask-panel");
 }
 
 /// The id of what scrolls in the panel.
@@ -1706,6 +1712,7 @@ fn the_choice_with_the_keyboard_is_scrolled_into_view() {
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 }
 
 #[test]
@@ -1775,6 +1782,7 @@ fn a_small_window_gives_the_panel_more_and_keeps_six_rows_of_the_terminal() {
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(second);
+    window.gone("ask-panel");
 }
 
 #[derive(Default)]
@@ -1884,6 +1892,7 @@ fn a_long_name_of_a_question_is_one_line() {
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 }
 
 #[test]
@@ -1964,6 +1973,7 @@ fn the_scroll_bar_lies_over_no_text_of_a_question() {
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 }
 
 #[test]
@@ -2348,6 +2358,7 @@ fn rustermd_hears_which_tabs_have_a_panel() {
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
     let_pass(&mut window, Duration::from_millis(200));
     assert!(asking.try_iter().all(|heard| heard == [caller.session]));
 
@@ -2808,6 +2819,7 @@ fn arrow_up_down_moves_within_question_and_left_right_switches_questions_with_im
         window.answer_of(asked),
         json!({"result": "not_answered", "reason": "stopped", "next": STOPPED_NEXT})
     );
+    window.gone("ask-panel");
 
     // Fresh call: test ArrowRight + immediate Enter (0ms wait) on Q2, ArrowDown + immediate Enter on Q3,
     // and missing-answer jump-back to unanswered Q1!
@@ -3058,6 +3070,7 @@ fn same_spot_rapid_double_click_is_blocked_while_different_spot_works_immediatel
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 }
 
 #[test]
@@ -3149,6 +3162,7 @@ fn same_spot_double_click_guards_back_cancel_review_tabs_next_and_ignores_stale_
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 
     // 5. Rapid double-click on Next (ask-send) from Q2 -> Review must NOT submit Review.
     let mut multi_q2 = question(
@@ -3187,6 +3201,7 @@ fn same_spot_double_click_guards_back_cancel_review_tabs_next_and_ignores_stale_
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 
     // 6. Stale coordinates: non-transitioning click or cancelled drag followed by
     // keyboard transition must NOT block an immediate pointer click at the same spot.
@@ -3216,6 +3231,7 @@ fn same_spot_double_click_guards_back_cancel_review_tabs_next_and_ignores_stale_
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 
     // Cancelled drag (down on Q1 opt0, up outside) + keyboard ArrowRight -> immediate click on Q2 opt0 works.
     let asked = caller.ask(&[], &three_questions());
@@ -3244,6 +3260,7 @@ fn same_spot_double_click_guards_back_cancel_review_tabs_next_and_ignores_stale_
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 }
 
 #[test]
@@ -3283,6 +3300,7 @@ fn held_pointer_or_space_across_question_switch_does_not_activate_new_question()
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 
     // 2. Space cross-question release on single-choice Q1 -> advances to Q2 -> release does NOT pick Q2.
     let asked = caller.ask(&[], &two_single);
@@ -3308,6 +3326,7 @@ fn held_pointer_or_space_across_question_switch_does_not_activate_new_question()
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 
     // 3. Space on multi-choice Q1 -> ArrowRight to Q2 -> release does NOT toggle Q2.
     let mut m1 = question("M1", "Multi one?", &["A", "B"]);
@@ -3342,6 +3361,7 @@ fn held_pointer_or_space_across_question_switch_does_not_activate_new_question()
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 
     // 4. Native Space-on-release button (ask-tab-0 on Q1 -> ArrowRight to Q2 -> release)
     // must NOT activate Q2's ask-tab-0 and jump back to Q1.
@@ -3373,6 +3393,7 @@ fn held_pointer_or_space_across_question_switch_does_not_activate_new_question()
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 }
 
 #[test]
@@ -3494,6 +3515,7 @@ fn options_stack_vertically_on_wide_windows_with_compact_rows_and_shortcut_hints
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 
     // Verify long descriptions genuinely wrap on both narrow and wide widths.
     let long_desc = "It keeps the accounts that exist and needs a second screen for people who \
@@ -3533,6 +3555,7 @@ fn options_stack_vertically_on_wide_windows_with_compact_rows_and_shortcut_hints
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked_long);
+    window.gone("ask-panel");
 }
 
 #[test]
@@ -3585,6 +3608,7 @@ fn modified_enter_and_space_do_not_bypass_guards_or_submit() {
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 
     // 2. Single-question Answer (ask-send): modified Enter/Space must not submit inside or after guard.
     let asked = caller.ask(&[], &login());
@@ -3919,6 +3943,7 @@ fn tab_entry_from_outside_options_remembers_focused_option() {
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 
     // Narrow (900x600): tabs sit in second row before ask-option-0.
     window.harness.resize(900., 600.);
@@ -3943,6 +3968,7 @@ fn tab_entry_from_outside_options_remembers_focused_option() {
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 }
 
 fn stroke_key(
@@ -4413,6 +4439,7 @@ fn non_input_controls_support_arrows_and_digits_while_own_field_keeps_arrows_and
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 
     // Single-choice question with option already picked + empty own-answer field:
     // Enter in empty ask-own must NOT send or advance with the old option!
@@ -4469,6 +4496,7 @@ fn non_input_controls_support_arrows_and_digits_while_own_field_keeps_arrows_and
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 
     // Multi-question single-choice with option picked + empty own field -> Enter must not advance!
     let asked = caller.ask(&[], &three_questions());
@@ -4496,6 +4524,7 @@ fn non_input_controls_support_arrows_and_digits_while_own_field_keeps_arrows_and
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 }
 
 #[test]
@@ -4577,6 +4606,7 @@ fn tab_option_focus_is_remembered_across_question_switches() {
     window.press("ask-close");
     window.press("ask-stop-confirm");
     window.answer_of(asked);
+    window.gone("ask-panel");
 }
 
 const ASKED_BACK_NEXT: &str =
@@ -4677,7 +4707,8 @@ fn ask_the_agent_first_sends_exact_result_once_and_keeps_drafts_apart() {
             "next": ASKED_BACK_NEXT
         })
     );
-    // #539 Rule 5: unfold Questions to inspect the brief outcome note.
+    // Wait for `ask.sent` to remove the pending panel, then unfold Questions (#539 Rule 5).
+    window.gone("ask-panel");
     window.open_questions();
     window.until("outcome", |w| {
         w.texts()
@@ -4807,7 +4838,8 @@ fn close_confirms_first_blocks_keys_behind_and_sends_stopped_once() {
             "next": STOPPED_NEXT
         })
     );
-    // #539 Rule 5: unfold Questions to inspect the brief outcome note.
+    // Wait for `ask.sent` to remove the pending panel, then unfold Questions (#539 Rule 5).
+    window.gone("ask-panel");
     window.open_questions();
     window.until("stopped outcome", |w| {
         w.texts()
