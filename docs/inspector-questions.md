@@ -1,48 +1,54 @@
 # Agent questions in the Tab Inspector
 
-Issue #501, part of #466. Follows #498 (keyboard and vertical layout) and workspace console routing in #499/#500.
+Issue #501, part of #466. Follows #498 (keyboard and vertical layout) and workspace console routing in #499/#500. Updated for foldable sections by #539 (part 1).
 
-> **Approved by owner on 2026-12-29.** Canonical interactive design in **Folio** project `Rusterm Design`: asset `design-rusterm-ask-inspector-501` (`v1`, approved HTML SHA-256 prefix `6d3cdc48`). Related designs in `Rusterm Design`: `design-rusterm-ask-flow-466` (`v1`, #466) and `design-rusterm-ask-forward-499` (`v1`, #499). This updates the earlier bottom-of-terminal placement in #466/#498 (`docs/ask-user.md`).
+> **Approved by owner on 2026-12-29; section layout approved by owner on 2027-01-01 (#539).** Canonical interactive design for the `#501` question flow in **Folio** project `Rusterm Design`: asset `design-rusterm-ask-inspector-501` (`v1`, approved HTML SHA-256 prefix `6d3cdc48`). Related designs in `Rusterm Design`: `design-rusterm-ask-flow-466` (`v1`, #466) and `design-rusterm-ask-forward-499` (`v1`, #499). On **2027-01-01**, the owner replaced the page bar decided on 2026-12-29 with one scrolling column of foldable sections (`design/next-0.10.0/inspector-539.html` v2, commit `c99305f`, SHA-256 `bb4a55351ba6…`). This updates the earlier bottom-of-terminal placement in #466/#498 (`docs/ask-user.md`).
 
 ## 1. Placement and core invariants
 
-Agent questions move into the **320 px right-hand Tab Inspector** (`Questions` page) so the terminal keeps its full row height while a question waits.
+Agent questions live inside the **320 px right-hand Tab Inspector** (`Questions` section) so the terminal keeps its full row height while a question waits.
 
-- **Single answering surface**: each request renders inside the `answering` tab's Inspector `Questions` page only. Never render a duplicate panel below the terminal.
+- **Single answering surface**: each request renders inside the `answering` tab's Inspector `Questions` section only. Never render a duplicate panel below the terminal.
 - **Origin tab**: when `origin != answering`, the origin tab's Inspector shows a read-only waiting card (console name, queue position, and **Go to console**) with zero answering controls.
-- **Terminal row invariance**: with the Inspector already open (wide docked mode), arriving, stepping, switching pages, answering, dismissing, or cancelling a question changes zero terminal rows and columns.
+- **Terminal row invariance**: with the Inspector already open (wide docked mode), arriving, stepping, folding/unfolding sections, pinning, answering, dismissing, or cancelling a question changes zero terminal rows and columns.
 - **Preserved contracts**: keeps #499/#500 routing, FIFO queue, limits (4 per origin, 64 window-wide), atomic close/switch/unset returns, and exact `answered` / `not_answered` reply format; keeps #498 keyboard, pointer, wrap, repeat, IME, and generation guards; keeps Material Dark theme tokens (`src/look.rs`).
 - **Security and privacy**: human GUI answers only; never collects agent permission or folder trust prompts; never writes question or answer text to logs, history, files, or notifications; never types into any PTY.
 
-## 2. Right-hand Inspector page bar
+## 2. Right-hand Inspector sections
 
-Order (decided 2026-12-29): **`Overview` · `Processes` · `Questions` · `Loops`** (`概覽` · `程序` · `問答` · `排程`). `InspectorPage` in `src/process_page.rs` currently contains `Overview`, `Processes`, and `Questions`; `Loops` (#400) is not added yet.
+On 2027-01-01 (#539), the owner replaced the page bar (`Overview` · `Processes` · `Questions` · `Loops`, decided 2026-12-29) with one column of foldable section cards. In pull request 1 of #539, the sections are **`Overview`**, **`Processes`** and **`Questions`**. `Messages` (PR 2 of #539), reordering (PR 3 of #539) and `Loops` (#400) are not added yet.
 
-| Order | Page ID | Tab visibility | Behavior & resource gating |
+| Default order | Header ID | Tab visibility | Behavior & resource gating |
 |---|---|---|---|
-| 1 | `inspector-tab-overview` | Agent tabs (and shell tabs when asking) | Existing Overview; shows quiet link when a question waits on this tab. |
-| 2 | `inspector-tab-processes` | Agent tabs only | Existing Processes page; command/port reads run **only** while active. |
-| 3 | `inspector-tab-questions` | Agent tabs: **always visible, muted when empty**. Shell tabs: **visible only while a question, notice, or confirmation exists**. | Answering surface, read-only origin card, cancellation notice, or empty state. Shows amber waiting dot/count when waiting. Switching away preserves drafts, custom text, step, review backup, and focus. |
-| 4 | `inspector-tab-loops` (#400) | Reserved slot | **#400 is still in design and implemented separately by the loop worker (not yet built).** #501 reserves only the entry slot and draft-preservation coexistence. |
+| 1 | `inspector-section-overview` | Always visible (agent and shell tabs) | Unfolded by default. Summary shows in-memory branch and last known changed file count (never starts a read). `ChangesWorker` git counts, `PullWorker` PR lookups, and waiting-message wait-time ticks run **only** while `Overview` is unfolded. |
+| 2 | `inspector-section-processes` | Agent tabs only | Folded by default. Summary shows in-memory process count when known and non-zero (never starts a detailed read). `Processes` command/port reads run **only** while `Processes` is unfolded. |
+| 3 | `inspector-section-questions` | Agent tabs: **always visible**. Shell tabs: **visible only while a question, notice, or forwarded card exists**. | Folded by default. Summary shows `1 waits` (amber pill) when waiting, or `None`. Answering surface, read-only origin card, cancellation notice, or empty state. Folding preserves drafts, custom text, step, and review backup. |
 
-While `Questions` is active (including on a shell tab with `session.asking == true`), `ChangesWorker` git counts, `PullWorker` PR lookups, and `Processes` command/port reads are all paused; returning to `Overview` resumes the normal rules for that tab. The selected page is not persisted across restarts.
+- **Saved state**: folding is one window-wide setting shared across all tabs and profiles, stored in `Saved.inspector_sections` as an ordered list of `{ "id": "...", "open": true|false }` (see [inspector.md](inspector.md#52-other-saved-fields)). First start and older files without the field unfold `Overview` and fold `Processes` and `Questions`. Unknown ids are kept and not shown; missing built-in sections are inserted at their usual place; duplicate ids keep the first entry; an unreadable value falls back to the first-start state without losing the rest of the file.
+- **Pinned waiting question**: when `has_waiting_indicator` is true, `Questions` moves to the top, unfolds, and shows an amber border, while the other sections sit folded below it. This pin changes nothing that is saved. While that question waits, the user can fold `Questions` or unfold other sections transiently (not saved); the agent keeps waiting and the draft stays. A subsequent question unfolds `Questions` again, and once no question waits, the saved order and folding return.
+- **More than one section can read at once**: because multiple sections can be unfolded together, each reader (`counted_folder`, `pull_key`, `process_detail`, waiting-message tick) checks only its own section and whether the Inspector is shown. A closed Inspector reads nothing.
+- **Header keyboard and accessibility**: each header is a 38 px `Role::Button` with `disclosure_expanded(open)`. Tab reaches it, Enter and Space toggle it, and folding a section moves focus to its header. Keys for a folded or hidden question reach nobody.
 
 ## 3. 320 px layout
 
-Top edge aligns with the context row (`WIDTH = 320.`, `CONTENT = 288.`). Three stacked zones:
+Top edge aligns with the context row (`WIDTH = 320.`). The Inspector header (plus `Return` button in narrow overlay) and status line stay fixed at the top and do not scroll. Below them sits the column of section cards (`padding: 0 8px 8px`, `gap: 6px`).
 
-1. **Fixed header**: Inspector tab header (plus `Return` button in narrow overlay), page bar (`Overview` · `Processes` · `Questions` · `Loops`), and question meta header separating **request queue position** (`第 1 / N 件請求`, source badge, next-source preview, `Close`, optional `Forward to console` on local worker; never `Re-forward` in console) from **question step** (`題序 M / K` + step pills).
+When `Questions` is pinned and unfolded, the other sections are folded, and the window is tall enough, the `Questions` card fills the space above the folded headers and contains three stacked zones:
+
+1. **Fixed header**: section header (`Questions`, `1 waits` amber pill) and question meta header separating **request queue position** (`Pending 1 / N`, source badge, next-source preview, `Close`, optional `Forward to console` on local worker; never `Re-forward` in console) from **question step** (`Q M / K` + step pills).
 2. **Scrollable body** (`flex: 1`, `overflow-y: auto`): notices, wrapped prompt (up to 600 chars), hint, vertical single-column option cards (label up to 60 chars, description up to 300 chars, `overflow-wrap: anywhere`), or review summary rows. Focused option scrolls into view without moving header or footer.
 3. **Fixed footer**: custom answer field (up to 2000 chars, IME-safe), `Back`/`Cancel`, primary button (`Answer`/`Next`/`Send answers`), and adaptive shortcut line stay pinned even in short windows.
+
+If another section is unfolded while `Questions` is pinned, or the window is too short to fit the pinned question alongside the folded headers, the outer column (`inspector-scroll`) scrolls so nothing is cut off and out of reach.
 
 ## 4. Non-intrusive arrival and hidden-key isolation
 
 When a question arrives or is routed:
 
-- Never steal keyboard focus, switch tabs, auto-open a collapsed Inspector, switch Inspector pages, or resize the terminal.
-- Show passive indicators only: tab strip badge, single-counted top waiting chip, amber waiting dot/badge on the Inspector toggle button (`inspector-waiting-dot`) when `Questions` is not visible, and waiting dot/count on the `Questions` tab.
-- Explicit entry (`⌘J`, waiting badge, or **Go to console**) opens the Inspector (docked if wide, overlay if narrow), activates `Questions`, unlocks any safe cancellation notice, and focuses the remembered option with a 220 ms confirmation guard.
-- When the Inspector is collapsed, on another page, on a read-only origin card, or focus is in the terminal or another control, the question handler consumes zero keys.
+- Never steal keyboard focus, switch tabs, auto-open a collapsed Inspector, or resize the terminal.
+- Show passive indicators only: tab strip badge, single-counted top waiting chip, amber waiting dot on the Inspector toggle button (`inspector-waiting-dot`) when a question waits and cannot be seen (Inspector closed, or `Questions` folded), and amber `1 waits` pill and border on the `Questions` section.
+- Explicit entry (`⌘J`, waiting badge, or **Go to console**) opens the Inspector (docked if wide, overlay if narrow), unfolds `Questions`, scrolls `inspector-scroll` to `inspector-section-questions`, unlocks any safe cancellation notice, and focuses the remembered option with a 220 ms confirmation guard.
+- When the Inspector is collapsed, `Questions` is folded, on a read-only origin card, or focus is in the terminal or another control, the question handler consumes zero keys.
 
 ## 5. Narrow windows (< 60 terminal columns)
 
@@ -51,8 +57,8 @@ Updates #63's narrow rule (`inspector::fits`, < 60 columns; 1116 px at default 1
 - Closed by default in narrow windows so the terminal keeps full width.
 - **`⌘I` stays enabled**: explicit open shows a temporary right-side overlay (`min(320 px, viewport - 24 px)`) aligned with the context row, with explicit **Return** (`inspector-return-btn`) and **Close** (`inspector-close-btn`) controls.
 - Opening or closing the overlay **never** compresses or resizes the terminal PTY.
-- Shrinking wide to narrow auto-collapses the docked panel while preserving drafts, custom text, step, and selected page for on-demand overlay open.
-- **`Esc` priority inside the narrow overlay** (any page, never leaking `Esc` to the PTY):
+- Shrinking wide to narrow auto-collapses the docked panel while preserving drafts, custom text, step, and section folding state for on-demand overlay open.
+- **`Esc` priority inside the narrow overlay** (any section state, never leaking `Esc` to the PTY):
   1. **IME composition** cancels composition (overlay stays open).
   2. **In-panel confirmation dialog** closes the confirmation (overlay and draft stay open).
   3. **Active text editing** blurs the input back to the panel (overlay and draft stay open).
@@ -63,16 +69,10 @@ Updates #63's narrow rule (`inspector::fits`, < 60 columns; 1116 px at default 1
 When a caller cancels, only that request is removed and the next queued request is paused/dimmed behind the safe cancellation notice (`來源「<source>」已不再等待回答，未送出任何內容。`):
 
 - **Path A — focus was already inside the cancelled question**: lock focus onto the notice and swallow `Tab`, `Shift+Tab`, single/repeated `Enter`, `Space`, digits `1–4`, and arrows until `⌘J` (unlocks and jumps to next waiting question with a 220 ms `Enter` guard) or `Esc` / **Dismiss notice** (returns focus to terminal, closing narrow overlay if open).
-- **Path B — focus was in the terminal or any other control**: never steal focus, switch tabs, open a collapsed Inspector, or switch pages (same rule for forwarding, queueing, and console-close return). The notice remains visible on `Questions` with passive indicator and the next request stays paused; switching back to `Questions` safely focuses the notice and blocks stray/repeated keys until `⌘J`, `Esc`, or **Dismiss notice**.
+- **Path B — focus was in the terminal or any other control**: never steal focus, switch tabs, or open a collapsed Inspector (same rule for forwarding, queueing, and console-close return). The notice remains visible in `Questions` with passive indicator and the next request stays paused; unfolding `Questions` safely focuses the notice and blocks stray/repeated keys until `⌘J`, `Esc`, or **Dismiss notice**.
 
 ## 7. Implementation status (TDD)
 
-- **Stage 1 (landed):**
-  - `src/process_page.rs`: `InspectorPage::Questions` in order `Overview` · `Processes` · `Questions`, muted empty agent tab styling, waiting dot, shell tab visibility only while `session.asking`, automatic resource gating on `Questions`.
-  - `src/inspector.rs`: `panel_width` clamping (`min(320, window - 24)` when narrow), narrow overlay header `Return` button (`inspector-return-btn`), `questions_page` view shell, and `inspector-waiting-dot` on `toggle_button` when `asking` and `Questions` is not visible.
-  - Headless tests in `src/inspector_tests.rs` and `tests/inspector_questions_entry.rs`.
-- **Stage 2 (landed; `#400` pending):**
-  - Live answering panel, origin waiting card, and two-path cancellation notice from `src/ask/` are mounted inside `InspectorPage::Questions` (`src/inspector.rs`, `src/ask/panel.rs`).
-  - Narrow overlay is mounted in `src/view.rs`, with `⌘I`, 4-level `Esc` priority, and `⌘J` entry in `src/lib.rs` and `src/ask/window.rs`.
-  - `Rusterm::counted_folder()` in `src/lib.rs` pauses `ChangesWorker` git counts on `Questions`.
-  - `#400` `Loops` is not built yet and is not in `InspectorPage` (`src/process_page.rs`).
+- **Stage 1 (#501, superseded by #539):** originally implemented as `InspectorPage` page bar (`Overview` · `Processes` · `Questions`).
+- **Stage 2 (#501, landed):** live answering panel, origin waiting card, and two-path cancellation notice from `src/ask/` mounted in `src/inspector.rs` and `src/ask/panel.rs`; narrow overlay in `src/view.rs`; `⌘I`, 4-level `Esc`, and `⌘J` in `src/lib.rs` and `src/ask/window.rs`.
+- **Stage 3 (#539 PR 1, this change):** replaces `InspectorPage` and the page bar with foldable sections (`Overview`, `Processes`, `Questions`) in `src/process_page.rs`, persisted via `Saved.inspector_sections` in `src/store.rs`, with transient per-question pinning, section-level reader gating, disclosure header buttons, amber border/dot indicators, and scroll-to-section on `⌘J` / **Go to console**.

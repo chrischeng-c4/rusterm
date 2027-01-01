@@ -10,7 +10,7 @@ Profiles and the sign-in method are left out of this original spec; profiles shi
 
 > **Approved.** The owner approved the six new artboards listed in section 10 on 2026-12-19. Condition: the top edge of the panel is at the level of the context row, as in the approved `Main-inspector`, and not lower as in the new artboards. The window code follows that rule.
 >
-> **Update (#501, approved 2026-12-29).** Canonical design in Folio `Rusterm Design`: `design-rusterm-ask-inspector-501` (`v1`, approved HTML SHA-256 prefix `6d3cdc48`); related designs `design-rusterm-ask-flow-466` (`v1`) and `design-rusterm-ask-forward-499` (`v1`). Agent questions move into the Tab Inspector (`Questions` page) so the terminal keeps its full row height; see [inspector-questions.md](inspector-questions.md). Agent tab page order becomes `Overview`, `Processes`, `Questions` (muted when empty on agent tabs; shown on shell tabs while asking, waiting in console, or showing a notice/return/confirmation), plus a reserved `Loops` slot for `#400` (still in design). `ChangesWorker`, `PullWorker`, and `Processes` detail stop while `Questions` is active (including shell tabs on `Questions` via `Rusterm::counted_folder()` in `src/lib.rs`). Below 60 columns, `#501` replaces the disabled narrow button with an on-demand right-side overlay (`⌘I` enabled, no PTY resize, `Return` + `Close` header buttons), wired in `src/view.rs`, `src/inspector.rs`, and `src/lib.rs`.
+> **Update (#501, approved 2026-12-29; #539, approved 2027-01-01).** Canonical design in Folio `Rusterm Design`: `design-rusterm-ask-inspector-501` (`v1`, approved HTML SHA-256 prefix `6d3cdc48`); related designs `design-rusterm-ask-flow-466` (`v1`) and `design-rusterm-ask-forward-499` (`v1`). On **2027-01-01**, the owner replaced the page bar with one column of foldable sections (`Overview`, `Processes`, `Questions`, and later `Messages` and `Loops`); see [inspector-questions.md](inspector-questions.md). Each section gates its own reader (`ChangesWorker`, `PullWorker`, and waiting-message tick follow `Overview`; `Processes` detail follows `Processes`), so multiple unfolded sections can read at once while folded sections read nothing. Below 60 columns, `#501` replaces the disabled narrow button with an on-demand right-side overlay (`⌘I` enabled, no PTY resize, `Return` + `Close` header buttons), wired in `src/view.rs`, `src/inspector.rs`, and `src/lib.rs`.
 
 ### State of #63
 
@@ -229,18 +229,18 @@ A row for a rush command has origin `RushRun`. A rush command that left the tree
 
 **Arguments on macOS.** The arguments start at `4 + round_up(exec_end - 4, 8)`, where `exec_end` is the offset after the exec path's NUL. Only NUL bytes may lie between the exec path and the arguments; otherwise the buffer is refused (`None`). This was measured for four exec path lengths and for an empty argv[0] (test `real_child_with_empty_argv0_never_shows_environment`). The environment is never returned.
 
-**3.1.6 The page.** (`src/process_page.rs`)
-- An agent tab (Claude Code, Codex, agy) has a page row, Overview and Processes (ids `inspector-tab-overview`, `inspector-tab-processes`), below the status line. A shell tab has none. The open page is one choice for the window. It is not saved, and a shell tab does not change it.
-- The Processes page shows a summary of the listed rows (count, CPU, memory), the group "In this tab", the group "Left this tab (still running)" for detached processes, and a note that command text and ports are read while the page is open. A group without rows has no heading.
+**3.1.6 The section.** (`src/process_page.rs`)
+- An agent tab (Claude Code, Codex, agy) shows foldable sections `Overview`, `Processes`, and `Questions` (header ids `inspector-section-overview`, `inspector-section-processes`, `inspector-section-questions`) below the fixed status line. A shell tab has no `Processes` section, and has `Questions` only while there is a question, notice, or forwarded card. Folding is one window-wide setting saved in `Saved.inspector_sections`; a shell tab does not change the saved entry for `Processes`.
+- The `Processes` section shows a summary of the listed rows (count, CPU, memory), the group "In this tab", the group "Left this tab (still running)" for detached processes, and a note that command text and ports are read while the section is open. A group without rows has no heading.
 - Every process of the tab is a row, the shell and the agent included: the data does not say which one is the agent.
 - The program (`argv[0]`, and the script of `rush <script>`) is shown by its file name, so that the arguments can be seen. A login shell (`-zsh`), a title that a process wrote over its name, and a whole shell line stay as they are.
-- A row shows the command (one line, cut by width), a tag (listening ports, "run by rush", "detached"), and running time, CPU and memory. The running time is `mm:ss` below one hour, then `h min`, then `d h`. It is computed when the window draws, and each sampler tick draws it while the page is open; there is no timer of its own.
+- A row shows the command (one line, cut by width), a tag (listening ports, "run by rush", "detached"), and running time, CPU and memory. The running time is `mm:ss` below one hour, then `h min`, then `d h`. It is computed when the window draws, and each sampler tick draws it while the section is open; there is no timer of its own.
 - Order: oldest process first, then pid. A new process is added at the end of its group, so a row moves only when a row above it ends or leaves the tab.
-- Until the first read after the page opens, the rows that are known are shown with "Reading…" as their command. A process whose arguments cannot be read says "Command not available".
-- The list is part of the scrolling parts of the panel, so the header stays. All rows are built; there is no virtual list.
-- The window asks for command text and ports (`Sessions::set_process_detail`) only while this page of the selected agent tab is shown: Inspector open, window wide enough, page selected, and the window not closing. In every other case it asks for nothing.
+- Until the first read after the section opens, the rows that are known are shown with "Reading…" as their command. A process whose arguments cannot be read says "Command not available".
+- The section is part of the scrolling column of the panel, so the header and status line stay fixed. All rows are built; there is no virtual list.
+- The window asks for command text and ports (`Sessions::set_process_detail`) only while the `Processes` section of the selected agent tab is unfolded: Inspector open, window wide enough (or overlay open), `Processes` unfolded, and the window not closing. In every other case it asks for nothing.
 - No action on a process: there is no button to stop one.
-- Cost with 200 rows (release build, 2026-12-19): the words of the rows take 0.3 ms, the view 0.6 ms, and rebuilding and laying out the window when the page opens 3.6 ms. The rows are built again at each draw while the page is shown.
+- Cost with 200 rows (release build, 2026-12-19): the words of the rows take 0.3 ms, the view 0.6 ms, and rebuilding and laying out the window when the section opens 3.6 ms. The rows are built again at each draw while the section is shown.
 
 **Cost.** A release build, one tick with the detail on for a tab with 30 processes (31 rows with the shell), took 2.19 ms on average and 2.40 ms at worst over 50 ticks (test `measure_detail_tick_with_30_processes`, ignored, run with `--release -- --ignored`). This includes the host metrics of the same tick.
 
@@ -292,7 +292,7 @@ pub enum Status { Ready(Lookup), Pending }
 - A change of folder or branch of the selected tab asks for the new key (criterion 2). The answer is kept with its folder and branch, and shown only for that key (`line_for`), so an answer that arrives after another tab was selected does not appear there.
 - Selecting a tab asks the lookup, which answers from its cache (criterion 5). Many quick selections start one request, for the last tab (the other tabs share the minimum interval).
 - A refresh of the same folder and branch keeps the shown line while it is pending, and replaces it when the new answer arrives (`replace_line`). So the section does not flicker every 60 seconds. A change of folder or branch shows nothing until its own answer is in.
-- Lookups run only while the Inspector is open, the tab is selected and its Overview page is open. When the Inspector closes or the Processes page is chosen, no new requests start, and the section is not shown.
+- Lookups run only while the Inspector is open, the tab is selected, and its `Overview` section is unfolded. When the Inspector closes or `Overview` is folded, no new requests start.
 
 **Auth.** Rusterm stores no token. It calls the user's own `gh` or `glab`, which use their own sign-in. Rusterm asks `glab` whether it knows a host, and does not read the `glab` config file. The field `Settings.glab_config` goes away in that branch (#65).
 
@@ -395,7 +395,7 @@ The file is `~/Library/Application Support/rusterm/workspaces.json` (README). `s
 
 - **Inspector open or closed** (#63, criterion 5). **Implemented** in `Saved.inspector_open` (`src/store.rs`, `src/lib.rs`) with `#[serde(default, skip_serializing_if = ...)]`. This follows the pattern of `workspace_sort`. Because the field is optional, the file version does not need to change.
 - **Session name** is already saved (`SavedTab.session_name`). The name typed in the field before the start is not saved (decided).
-- **Overview or Processes page** is not saved.
+- **Section folding and order** (#539, decided 2027-01-01). **Implemented** in `Saved.inspector_sections` as an optional ordered list of `{ "id": "<id>", "open": <bool> }` with no change to the file version. Default (first start or missing field): `Overview` unfolded, `Processes` and `Questions` folded. Unknown ids are preserved and not shown; missing built-in sections are added at their usual place; duplicate ids keep the first entry; an unreadable value falls back to the first-start state without losing the rest of the file. Pinning a waiting question and folding while a question waits are transient and are never saved.
 
 ### 5.3 The two start paths and the shared functions that apply saved values (#74)
 
@@ -418,7 +418,8 @@ The reason for this structure is a bug in the re-attach path, which did not appl
 |---|---|
 | `⌘I` | Opens or closes the Inspector (#63) |
 | Context row button | Same as `⌘I`. Design id `inspector-toggle-btn`, label "Toggle Inspector" |
-| Tab | Moves focus through the panel's controls in order: tabs, page content, buttons |
+| Tab | Moves focus through the panel's controls in order: section headers, unfolded section content, buttons |
+| Enter / Space on a section header | Folds or unfolds that section (disclosure state reported via `disclosure_expanded`) |
 | Enter on "Start Claude" | Starts Claude (section 4) |
 | Close button | Closes the panel. Design id `inspector-close-btn`, label "Close Inspector" |
 
@@ -436,8 +437,9 @@ Design ids from the canvas, and the ids used in code today:
 | Element | Design id (canvas) | Code today | Planned |
 |---|---|---|---|
 | Panel | `inspector-pane` | none | `inspector-pane` |
-| Overview tab | `tab-overview` | `inspector-tab-overview` | keep |
-| Processes tab | none | `inspector-tab-processes` | keep |
+| Overview header | `tab-overview` | `inspector-section-overview` | keep |
+| Processes header | none | `inspector-section-processes` | keep |
+| Questions header | none | `inspector-section-questions` | keep |
 | Start button | `inspector-start-claude` | `inspector-start-claude` | keep |
 | Resume button | none | `inspector-resume-0` to `-2` | keep |
 | Session name field | `inspector-session-name` | `inspector-session-name` | keep |
