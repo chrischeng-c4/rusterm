@@ -459,3 +459,335 @@ fn tab_settings_of_a_tab_that_is_gone_does_not_count_as_open() {
     app.end_lost_name_edit();
     assert!(!app.has_dialog_open());
 }
+
+fn info_json(id: &str, name: Option<&str>, extra: serde_json::Value) -> ClaudeSessionInfo {
+    let mut obj = json!({"id": id, "name": name});
+    if let Some(extra) = extra.as_object() {
+        for (k, v) in extra {
+            obj[k] = v.clone();
+        }
+    }
+    serde_json::from_value(obj).unwrap()
+}
+
+fn auto_info(id: &str, name: &str) -> ClaudeSessionInfo {
+    info_json(id, Some(name), json!({"auto": true}))
+}
+
+fn derived_info(id: &str, name: &str) -> ClaudeSessionInfo {
+    info_json(id, Some(name), json!({"derived": true}))
+}
+
+fn given_info(id: &str, name: &str) -> ClaudeSessionInfo {
+    info_json(id, Some(name), json!({}))
+}
+
+fn inner_info(id: &str, name: Option<&str>, extra: serde_json::Value) -> ClaudeSessionInfo {
+    let mut obj = json!({"inner": true});
+    if let Some(extra) = extra.as_object() {
+        for (k, v) in extra {
+            obj[k] = v.clone();
+        }
+    }
+    info_json(id, name, obj)
+}
+
+#[test]
+fn an_auto_title_does_not_take_away_a_name_set_in_rusterm() {
+    // 1. In the window: named in Rusterm, conversation without name, then auto title.
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    shown.name_pane(1, "rusterm:worker").unwrap();
+    seen(&mut shown, "one", None);
+    let auto = auto_info("one", "Auto title");
+    shown.session_changed(1, None, None, Some(&auto), false);
+    assert_eq!(name(&shown), Some("rusterm:worker"));
+    let remembered = shown.workspaces[0].sessions[0]
+        .claude_name
+        .as_ref()
+        .expect("claude_name remembered");
+    assert_eq!(remembered.name, None, "skipped auto title is not remembered");
+
+    // A later real `/rename` to the SAME words as the skipped auto title counts.
+    let rename = given_info("one", "Auto title");
+    shown.session_changed(1, None, None, Some(&rename), false);
+    assert_eq!(name(&shown), Some("Auto title"));
+
+    // 2. For a saved tab (apply_saved).
+    let mut tab = json!({
+        "session_name": "rusterm:worker",
+        "named_here": true,
+        "claude_name": {"conversation": "one"}
+    });
+    apply_saved(&mut tab, &auto);
+    assert_eq!(tab["session_name"], "rusterm:worker");
+    assert!(tab["claude_name"]["name"].is_null());
+    apply_saved(&mut tab, &rename);
+    assert_eq!(tab["session_name"], "Auto title");
+
+    // 3. After a restart of the window.
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    shown.name_pane(1, "rusterm:worker").unwrap();
+    seen(&mut shown, "one", None);
+    let saved = serde_json::from_value(serde_json::to_value(shown.saved()).unwrap()).unwrap();
+    let mut again = Rusterm::restored(&saved, |path| path.display().to_string());
+    again.workspaces[0].sessions[0].live = Some(1);
+    again.session_changed(1, None, None, Some(&auto), false);
+    assert_eq!(name(&again), Some("rusterm:worker"));
+}
+
+#[test]
+fn every_source_cell_of_rule_2() {
+    // Helper to run one cell in the window starting from a known state.
+    let window_case = |setup: &dyn Fn(&mut Rusterm), incoming: ClaudeSessionInfo| {
+        let mut shown = window(vec![pane(1, "/x/a")]);
+        setup(&mut shown);
+        shown.session_changed(1, None, None, Some(&incoming), false);
+        shown.workspaces[0].sessions[0].session_name.clone()
+    };
+
+    // Row 1: Set in Rusterm, first look at a conversation.
+    let here_first = |s: &mut Rusterm| s.name_pane(1, "mine").unwrap();
+    assert_eq!(window_case(&here_first, derived_info("one", "d")).as_deref(), Some("mine"));
+    assert_eq!(window_case(&here_first, auto_info("one", "a")).as_deref(), Some("mine"));
+    assert_eq!(window_case(&here_first, given_info("one", "g")).as_deref(), Some("mine"));
+
+    // Row 1 (clear_name): taken away with clear_name, first look at a conversation.
+    let cleared_first = |s: &mut Rusterm| {
+        let id = s.workspaces[0].sessions[0].tab_id().to_owned();
+        s.clear_name(&id);
+    };
+    assert_eq!(window_case(&cleared_first, derived_info("one", "d")), None);
+    assert_eq!(window_case(&cleared_first, auto_info("one", "a")), None);
+    assert_eq!(window_case(&cleared_first, given_info("one", "g")), None);
+
+    // Row 2: Set in Rusterm, same conversation shows another name.
+    let here_same = |s: &mut Rusterm| {
+        s.name_pane(1, "mine").unwrap();
+        seen(s, "one", Some("old"));
+    };
+    assert_eq!(window_case(&here_same, derived_info("one", "d")).as_deref(), Some("mine"));
+    assert_eq!(window_case(&here_same, auto_info("one", "a")).as_deref(), Some("mine"));
+    assert_eq!(window_case(&here_same, given_info("one", "g")).as_deref(), Some("g"));
+
+    // Row 2 (clear_name): taken away with clear_name, same conversation shows another name.
+    let cleared_same = |s: &mut Rusterm| {
+        seen(s, "one", Some("old"));
+        let id = s.workspaces[0].sessions[0].tab_id().to_owned();
+        s.clear_name(&id);
+    };
+    assert_eq!(window_case(&cleared_same, derived_info("one", "d")), None);
+    assert_eq!(window_case(&cleared_same, auto_info("one", "a")), None);
+    assert_eq!(window_case(&cleared_same, given_info("one", "g")).as_deref(), Some("g"));
+
+    // Row 3: None, never named in Rusterm.
+    let empty = |_: &mut Rusterm| {};
+    assert_eq!(window_case(&empty, derived_info("one", "d")).as_deref(), Some("d"));
+    assert_eq!(window_case(&empty, auto_info("one", "a")).as_deref(), Some("a"));
+    assert_eq!(window_case(&empty, given_info("one", "g")).as_deref(), Some("g"));
+
+    // Row 4: From the same conversation, made up.
+    let from_derived = |s: &mut Rusterm| {
+        let d = derived_info("one", "d1");
+        s.session_changed(1, None, None, Some(&d), false);
+    };
+    assert_eq!(window_case(&from_derived, derived_info("one", "d2")).as_deref(), Some("d1"));
+    assert_eq!(window_case(&from_derived, auto_info("one", "a")).as_deref(), Some("a"));
+    assert_eq!(window_case(&from_derived, given_info("one", "g")).as_deref(), Some("g"));
+
+    // Row 5: From the same conversation, automatic.
+    let from_auto = |s: &mut Rusterm| {
+        let a = auto_info("one", "a1");
+        s.session_changed(1, None, None, Some(&a), false);
+    };
+    assert_eq!(window_case(&from_auto, derived_info("one", "d")).as_deref(), Some("a1"));
+    assert_eq!(window_case(&from_auto, auto_info("one", "a2")).as_deref(), Some("a2"));
+    assert_eq!(window_case(&from_auto, given_info("one", "g")).as_deref(), Some("g"));
+
+    // Row 6: From the same conversation, given.
+    let from_given = |s: &mut Rusterm| {
+        let g = given_info("one", "g1");
+        s.session_changed(1, None, None, Some(&g), false);
+    };
+    assert_eq!(window_case(&from_given, derived_info("one", "d")).as_deref(), Some("g1"));
+    assert_eq!(window_case(&from_given, auto_info("one", "a")).as_deref(), Some("g1"));
+    assert_eq!(window_case(&from_given, given_info("one", "g2")).as_deref(), Some("g2"));
+
+    // Row 7: From another conversation, never named in Rusterm.
+    assert_eq!(window_case(&from_given, derived_info("two", "d")).as_deref(), Some("d"));
+    assert_eq!(window_case(&from_given, auto_info("two", "a")).as_deref(), Some("a"));
+    assert_eq!(window_case(&from_given, given_info("two", "g")).as_deref(), Some("g"));
+
+    // Saved tab cells for names set in Rusterm (rows 1 & 2, and clear_name).
+    let saved_case = |tab: serde_json::Value, incoming: ClaudeSessionInfo| {
+        let mut tab = tab;
+        apply_saved(&mut tab, &incoming);
+        tab["session_name"].as_str().map(str::to_owned)
+    };
+    let here_new = || json!({"session_name": "mine", "named_here": true});
+    assert_eq!(saved_case(here_new(), derived_info("one", "d")).as_deref(), Some("mine"));
+    assert_eq!(saved_case(here_new(), auto_info("one", "a")).as_deref(), Some("mine"));
+    assert_eq!(saved_case(here_new(), given_info("one", "g")).as_deref(), Some("mine"));
+
+    let here_old = || {
+        json!({
+            "session_name": "mine",
+            "named_here": true,
+            "claude_name": {"conversation": "one", "name": "old"}
+        })
+    };
+    assert_eq!(saved_case(here_old(), derived_info("one", "d")).as_deref(), Some("mine"));
+    assert_eq!(saved_case(here_old(), auto_info("one", "a")).as_deref(), Some("mine"));
+    assert_eq!(saved_case(here_old(), given_info("one", "g")).as_deref(), Some("g"));
+
+    let cleared_old = || {
+        json!({
+            "named_here": true,
+            "claude_name": {"conversation": "one", "name": "old"}
+        })
+    };
+    assert_eq!(saved_case(cleared_old(), derived_info("one", "d")), None);
+    assert_eq!(saved_case(cleared_old(), auto_info("one", "a")), None);
+    assert_eq!(saved_case(cleared_old(), given_info("one", "g")).as_deref(), Some("g"));
+}
+
+#[test]
+fn an_auto_title_skipped_is_not_remembered_as_a_rename() {
+    // Same words as Rusterm name: auto is skipped, later given `/rename` IS remembered.
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    shown.name_pane(1, "Auto title").unwrap();
+    seen(&mut shown, "one", None);
+    let auto = auto_info("one", "Auto title");
+    shown.session_changed(1, None, None, Some(&auto), false);
+    assert_eq!(
+        shown.workspaces[0].sessions[0].claude_name.as_ref().unwrap().name,
+        None
+    );
+    let given = given_info("one", "Auto title");
+    assert!(shown.is_outdated(1, None, None, Some(&given)));
+    shown.session_changed(1, None, None, Some(&given), false);
+    assert_eq!(
+        shown.workspaces[0].sessions[0]
+            .claude_name
+            .as_ref()
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("Auto title")
+    );
+
+    // Without Rusterm name: auto title, then user `/rename` to the SAME words,
+    // then another auto title must NOT overwrite the user's `/rename`.
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    let auto1 = auto_info("one", "Same words");
+    shown.session_changed(1, None, None, Some(&auto1), false);
+    assert_eq!(name(&shown), Some("Same words"));
+    let rename = given_info("one", "Same words");
+    assert!(shown.is_outdated(1, None, None, Some(&rename)));
+    shown.session_changed(1, None, None, Some(&rename), false);
+    let auto2 = auto_info("one", "Later auto title");
+    shown.session_changed(1, None, None, Some(&auto2), false);
+    assert_eq!(name(&shown), Some("Same words"));
+}
+
+#[test]
+fn an_inner_claude_changes_no_name_in_window_or_saved_tab() {
+    // Tab named in Rusterm (e.g. agy or Codex tab).
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    shown.name_pane(1, "rusterm:worker").unwrap();
+    for info in [
+        inner_info("inner-1", Some("Auto"), json!({"auto": true})),
+        inner_info("inner-1", Some("Named"), json!({})),
+        inner_info("inner-1", Some("Renamed"), json!({})),
+        inner_info("inner-1", Some("Derived"), json!({"derived": true})),
+    ] {
+        shown.session_changed(1, None, None, Some(&info), false);
+        assert_eq!(name(&shown), Some("rusterm:worker"));
+        // Rule 6: conversation id still becomes what detect_if picks.
+        assert_eq!(
+            shown.workspaces[0].sessions[0].claude_session_id.as_deref(),
+            Some("inner-1")
+        );
+    }
+    // Inner ends.
+    shown.session_changed(1, None, None, None, false);
+    assert_eq!(name(&shown), Some("rusterm:worker"));
+
+    // Tab WITHOUT Rusterm name whose own Claude Code has a name from /rename:
+    // stays the same during and after the inner one, while conversation id still updates.
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    let own = given_info("own", "mine-by-rename");
+    shown.session_changed(1, None, None, Some(&own), false);
+    assert_eq!(name(&shown), Some("mine-by-rename"));
+    let remembered_before = shown.workspaces[0].sessions[0].claude_name.clone();
+
+    let inner_auto = inner_info("inner-1", Some("Inner title"), json!({"auto": true}));
+    assert_eq!(
+        shown.workspaces[0].sessions[0].session_name.as_deref(),
+        Some("mine-by-rename")
+    );
+    shown.session_changed(1, None, None, Some(&inner_auto), false);
+    assert_eq!(name(&shown), Some("mine-by-rename"));
+    assert_eq!(
+        shown.workspaces[0].sessions[0].claude_name,
+        remembered_before
+    );
+    assert_eq!(
+        shown.workspaces[0].sessions[0].claude_session_id.as_deref(),
+        Some("inner-1")
+    );
+
+    let inner_rename = inner_info("inner-1", Some("Inner rename"), json!({}));
+    shown.session_changed(1, None, None, Some(&inner_rename), false);
+    assert_eq!(name(&shown), Some("mine-by-rename"));
+
+    // Inner ends: own Claude returns (also with a /rename done while inner ran).
+    let own_renamed = given_info("own", "after-inner");
+    shown.session_changed(1, None, None, Some(&own_renamed), false);
+    assert_eq!(name(&shown), Some("after-inner"));
+
+    // Tab WITHOUT Rusterm name and NO own name (e.g. unnamed agy tab).
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    shown.session_changed(1, None, None, Some(&inner_rename), false);
+    assert_eq!(name(&shown), None);
+
+    // Saved tab (apply_saved) with inner: true leaves session_name and claude_name alone.
+    let mut tab = json!({
+        "session_name": "rusterm:worker",
+        "named_here": true,
+        "claude_name": {"conversation": "own", "name": "old"}
+    });
+    let before = tab.clone();
+    apply_saved(&mut tab, &inner_rename);
+    assert_eq!(tab, before);
+}
+
+#[test]
+fn old_and_new_saved_claude_name_files() {
+    // Old file without `source` counts as given: auto title stays over it.
+    let old_json = json!({"conversation": "one", "name": "old"});
+    let old: super::ClaudeName = serde_json::from_value(old_json).unwrap();
+    let mut tab = pane(1, "/x/a");
+    tab.claude_session_id = Some("one".to_owned());
+    tab.session_name = Some("old".to_owned());
+    tab.claude_name = Some(old);
+    let mut shown = window(vec![tab]);
+    let auto = auto_info("one", "Auto title");
+    shown.session_changed(1, None, None, Some(&auto), false);
+    assert_eq!(name(&shown), Some("old"));
+
+    // New JSON with `source` round-trips, and an older struct without `source`
+    // can still read `conversation` and `name`.
+    #[derive(serde::Deserialize)]
+    struct OldClaudeName {
+        conversation: String,
+        name: Option<String>,
+    }
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    let auto = auto_info("one", "Auto title");
+    shown.session_changed(1, None, None, Some(&auto), false);
+    let saved_val = serde_json::to_value(&shown.workspaces[0].sessions[0].claude_name).unwrap();
+    let old_reader: OldClaudeName = serde_json::from_value(saved_val.clone()).unwrap();
+    assert_eq!(old_reader.conversation, "one");
+    assert_eq!(old_reader.name.as_deref(), Some("Auto title"));
+    assert_eq!(saved_val["source"], "auto");
+}

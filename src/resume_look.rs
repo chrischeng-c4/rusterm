@@ -1260,4 +1260,38 @@ mod name_source_tests {
         let last = changes.list.back().map(|last| &last.event);
         assert_eq!(last, Some(&Event::Seen(sight("typed", false))));
     }
+
+    #[test]
+    fn auto_title_and_inner_survive_adds_a_name_and_is_new() {
+        let make = |val: serde_json::Value| Sight {
+            claude: Some(serde_json::from_value(val).unwrap()),
+            ended: false,
+            reports: None,
+            keep: false,
+            signed_in: true,
+        };
+        let auto = make(serde_json::json!({"id": "one", "name": "Same", "auto": true}));
+        let given_same = make(serde_json::json!({"id": "one", "name": "Same"}));
+        let inner = make(serde_json::json!({"id": "one", "name": "Inner", "inner": true}));
+        let other_auto = make(serde_json::json!({"id": "one", "name": "Other", "auto": true}));
+
+        // `auto` followed by `given` with the SAME words is new and replaces it.
+        let mut changes = Changes::default();
+        changes.see(auto.clone());
+        assert!(changes.is_new(&given_same));
+        changes.see(given_same.clone());
+        assert_eq!(changes.list.len(), 1);
+        assert_eq!(changes.list.back().map(|c| &c.event), Some(&Event::Seen(given_same.clone())));
+
+        // `given` followed by `auto` does not lose `given`.
+        changes.see(other_auto);
+        assert_eq!(changes.list.back().map(|c| &c.event), Some(&Event::Seen(given_same.clone())));
+
+        // `inner: false` and `inner: true` must not merge via `adds_a_name`.
+        assert!(!inner.adds_a_name(&given_same));
+        assert!(changes.is_new(&inner));
+        changes.see(inner.clone());
+        assert_eq!(changes.list.len(), 2);
+        assert_eq!(changes.list.back().map(|c| &c.event), Some(&Event::Seen(inner)));
+    }
 }

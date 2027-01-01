@@ -1,0 +1,494 @@
+//! Tests for `"nameSource": "auto"`, inner `claude` detection (rules 5–9),
+//! and ancestry query costs.
+
+use super::*;
+use std::sync::Mutex;
+
+fn scratch(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "rusterm-claude-inner-{label}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn claude_folder(label: &str, files: &[(u32, &str)]) -> PathBuf {
+    let root = scratch(label);
+    let dir = root.join("sessions");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(root.join("projects/-p")).unwrap();
+    for (pid, body) in files {
+        fs::write(dir.join(format!("{pid}.json")), body).unwrap();
+    }
+    dir
+}
+
+fn detect_one(
+    dir: &Path,
+    shell: u32,
+    edges: Vec<(u32, u32)>,
+    names: &[(u32, &str)],
+    args: &[(u32, &[&str])],
+) -> Detection {
+    let folder = Folder::load(dir);
+    detect_one_in(&folder, shell, edges, names, args)
+}
+
+fn detect_one_in(
+    folder: &Folder,
+    shell: u32,
+    edges: Vec<(u32, u32)>,
+    names: &[(u32, &str)],
+    args: &[(u32, &[&str])],
+) -> Detection {
+    let name_of = |pid: u32| {
+        names
+            .iter()
+            .find(|(p, _)| *p == pid)
+            .map(|(_, n)| n.as_bytes().to_vec())
+    };
+    let args_of = |pid: u32| {
+        args.iter()
+            .find(|(p, _)| *p == pid)
+            .map(|(_, a)| a.iter().map(|s| (*s).to_owned()).collect())
+            .unwrap_or_default()
+    };
+    detect_trees_with_names(
+        &[shell],
+        folder,
+        || edges,
+        args_of,
+        name_of,
+        &mut Transcripts::default(),
+    )
+    .and_then(|mut found| found.pop())
+    .unwrap()
+}
+
+fn is_inner_flag(found: &Detection) -> bool {
+    let Detection::Found(info) = found else {
+        panic!("expected Found, got {found:?}");
+    };
+    let val = serde_json::to_value(info).unwrap();
+    val["inner"] == true
+}
+
+fn found_id(found: &Detection) -> &str {
+    let Detection::Found(info) = found else {
+        panic!("expected Found, got {found:?}");
+    };
+    &info.id
+}
+
+#[test]
+fn a_name_with_auto_source_is_marked_as_auto() {
+    let dir = scratch("auto-source");
+    for (source, derived, auto) in [
+        (r#","nameSource":"derived""#, true, false),
+        (r#","nameSource":"auto""#, false, true),
+        (r#","nameSource":"user""#, false, false),
+        (r#","nameSource":"later""#, false, false),
+        (r#","nameSource":7"#, false, false),
+        ("", false, false),
+    ] {
+        let file = format!(r#"{{"sessionId":"one","name":"Title"{source}}}"#);
+        fs::write(dir.join("101.json"), file).unwrap();
+        let read = read_session_in(&dir, &[101]).expect(source);
+        let said = serde_json::to_value(read).unwrap();
+        assert_eq!(said["derived"] == true, derived, "derived for {source}");
+        assert_eq!(said["auto"] == true, auto, "auto for {source}");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn inner_claude_under_claude_code_agy_and_codex() {
+    // 1. Interactive Claude Code -> inner interactive Claude Code.
+    let dir = claude_folder(
+        "inner-claude",
+        &[
+            (101, r#"{"sessionId":"outer","name":"main-tab","startedAt":100}"#),
+            (102, r#"{"sessionId":"inner","name":"inner-tab","startedAt":200}"#),
+        ],
+    );
+    let found = detect_one(&dir, 100, vec![(100, 1), (101, 100), (102, 101)], &[], &[]);
+    // Rule 6: conversation id stays what detect_if picks today ("inner").
+    assert_eq!(found_id(&found), "inner");
+    assert!(is_inner_flag(&found), "interactive claude parent");
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+
+    // 2. `claude -p` (headless) -> bash -> interactive Claude Code.
+    let dir = claude_folder(
+        "inner-headless",
+        &[
+            (101, r#"{"sessionId":"helper","entrypoint":"sdk-cli","startedAt":100}"#),
+            (103, r#"{"sessionId":"inner","name":"inner-tab","startedAt":200}"#),
+        ],
+    );
+    let found = detect_one(
+        &dir,
+        100,
+        vec![(100, 1), (101, 100), (102, 101), (103, 102)],
+        &[(102, "bash")],
+        &[],
+    );
+    assert_eq!(found_id(&found), "inner");
+    assert!(is_inner_flag(&found), "claude -p parent");
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+
+    // 3. Background job (`kind: "bg"`) -> interactive Claude Code.
+    let dir = claude_folder(
+        "inner-bg-job",
+        &[
+            (101, r#"{"sessionId":"bg","kind":"bg","jobId":"j1","startedAt":100}"#),
+            (102, r#"{"sessionId":"inner","name":"inner-tab","startedAt":200}"#),
+        ],
+    );
+    let found = detect_one(&dir, 100, vec![(100, 1), (101, 100), (102, 101)], &[], &[]);
+    assert_eq!(found_id(&found), "inner");
+    assert!(is_inner_flag(&found), "bg job parent");
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+
+    // 4. agy (direct and via bash) and antigravity.
+    let dir = claude_folder(
+        "inner-agy",
+        &[(103, r#"{"sessionId":"inner","name":"Auto title","startedAt":200}"#)],
+    );
+    for agent_name in ["agy", "antigravity"] {
+        let found = detect_one(
+            &dir,
+            100,
+            vec![(100, 1), (101, 100), (102, 101), (103, 102)],
+            &[(101, agent_name), (102, "zsh")],
+            &[],
+        );
+        assert_eq!(found_id(&found), "inner");
+        assert!(is_inner_flag(&found), "{agent_name} via zsh");
+    }
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+
+    // 5. Codex (direct and below `node`).
+    let dir = claude_folder(
+        "inner-codex",
+        &[(104, r#"{"sessionId":"inner","name":"inner-tab","startedAt":200}"#)],
+    );
+    let direct = detect_one(
+        &dir,
+        100,
+        vec![(100, 1), (101, 100), (104, 101)],
+        &[(101, "codex")],
+        &[],
+    );
+    assert_eq!(found_id(&direct), "inner");
+    assert!(is_inner_flag(&direct), "direct codex parent");
+
+    let below_node = detect_one(
+        &dir,
+        100,
+        vec![(100, 1), (101, 100), (102, 101), (103, 102), (104, 103)],
+        &[(101, "node"), (102, "codex"), (103, "sh")],
+        &[],
+    );
+    assert_eq!(found_id(&below_node), "inner");
+    assert!(is_inner_flag(&below_node), "codex below node");
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn not_inner_cases_of_rule_7() {
+    let dir = claude_folder(
+        "not-inner",
+        &[
+            (101, r#"{"sessionId":"first","startedAt":100}"#),
+            (102, r#"{"sessionId":"second","startedAt":200}"#),
+        ],
+    );
+    // Direct child of shell.
+    let found = detect_one(&dir, 100, vec![(100, 1), (101, 100)], &[], &[]);
+    assert!(!is_inner_flag(&found), "direct in shell");
+
+    // Started by a script (`bash`) or `make`.
+    for wrapper in ["bash", "make", "node"] {
+        let found = detect_one(
+            &dir,
+            100,
+            vec![(100, 1), (200, 100), (101, 200)],
+            &[(200, wrapper)],
+            &[],
+        );
+        assert!(!is_inner_flag(&found), "behind {wrapper}");
+    }
+
+    // Second claude after the first has ended (only second in table).
+    let found = detect_one(&dir, 100, vec![(100, 1), (102, 100)], &[], &[]);
+    assert_eq!(found_id(&found), "second");
+    assert!(!is_inner_flag(&found), "after first ended");
+
+    // Second claude after the first was stopped with Ctrl+Z (both children of shell).
+    let found = detect_one(&dir, 100, vec![(100, 1), (101, 100), (102, 100)], &[], &[]);
+    assert_eq!(found_id(&found), "second");
+    assert!(!is_inner_flag(&found), "after first stopped with Ctrl+Z");
+
+    // Started in a tab after its agy has ended (agy not in tree).
+    let found = detect_one(&dir, 100, vec![(100, 1), (102, 100)], &[], &[]);
+    assert!(!is_inner_flag(&found), "after agy ended");
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+
+    // `claude attach`: never inner.
+    let root = scratch("not-inner-attach");
+    let dir = root.join("sessions");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(root.join("projects/-p")).unwrap();
+    fs::write(
+        dir.join("111.json"),
+        r#"{"sessionId":"bg-a","kind":"bg","jobId":"aaaa","startedAt":9}"#,
+    )
+    .unwrap();
+    fs::write(root.join("projects/-p/bg-a.jsonl"), "{}").unwrap();
+    let found = detect_one(
+        &dir,
+        300,
+        vec![(300, 1), (301, 300), (111, 1)],
+        &[(301, "claude")],
+        &[(301, &["/x/bin/claude", "attach", "aaaa"])],
+    );
+    assert_eq!(found_id(&found), "bg-a");
+    assert!(!is_inner_flag(&found), "claude attach");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn unreadable_way_up_keeps_name_unchanged_rule_8() {
+    let dir = claude_folder(
+        "rule-8",
+        &[
+            (102, r#"{"sessionId":"inner","name":"ShouldStay","startedAt":200}"#),
+        ],
+    );
+
+    // Ancestor name cannot be read (process just ended).
+    let found = detect_one(
+        &dir,
+        100,
+        vec![(100, 1), (101, 100), (102, 101)],
+        &[], // 101 returns None
+        &[],
+    );
+    assert_eq!(found_id(&found), "inner");
+    assert!(is_inner_flag(&found), "unreadable ancestor name");
+
+    // Parent link missing (cycle or broken path to shell).
+    let found = detect_one(
+        &dir,
+        100,
+        vec![(100, 1), (102, 101), (101, 102)], // cycle 101 <-> 102
+        &[(101, "bash")],
+        &[],
+    );
+    assert!(is_inner_flag(&found), "cycle before shell");
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+
+    // Unreadable session file on an ancestor.
+    let dir = claude_folder(
+        "rule-8-bad-file",
+        &[
+            (101, "{not json"),
+            (102, r#"{"sessionId":"own","name":"x","startedAt":200}"#),
+        ],
+    );
+    let found = detect_one(
+        &dir,
+        100,
+        vec![(100, 1), (101, 100), (102, 101)],
+        &[(101, "bash")],
+        &[],
+    );
+    assert!(is_inner_flag(&found), "unreadable ancestor session file");
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+
+    // Ancestor Claude session file whose writer start cannot be asked.
+    let body = r#"{"sessionId":"maybe-old","startedAt":100}"#;
+    let dir = claude_folder(
+        "rule-8-no-start",
+        &[
+            (300_201, body),
+            (300_202, r#"{"sessionId":"own","name":"x","startedAt":200}"#),
+        ],
+    );
+    let mut folder = Folder::load(&dir);
+    folder.starts = Arc::new(|pid| (pid == 300_202).then_some(1_800_000_000));
+    let found = detect_one_in(
+        &folder,
+        300_200,
+        vec![(300_200, 1), (300_201, 300_200), (300_202, 300_201)],
+        &[(300_201, "bash")],
+        &[],
+    );
+    assert!(is_inner_flag(&found), "unknown start on ancestor");
+
+    // Stale Claude session file on an ancestor (another process reused the pid,
+    // and that process is `bash`): NOT inner!
+    let stale_body = format!(
+        r#"{{"sessionId":"old","startedAt":100,"procStart":"{}"}}"#,
+        crate::old_install::ps_time(1_700_000_000 * 1_000_000)
+    );
+    fs::write(dir.join("300201.json"), stale_body).unwrap();
+    let mut folder = Folder::load(&dir);
+    folder.starts = Arc::new(|_| Some(1_800_000_000));
+    let found = detect_one_in(
+        &folder,
+        300_200,
+        vec![(300_200, 1), (300_201, 300_200), (300_202, 300_201)],
+        &[(300_201, "bash")],
+        &[],
+    );
+    assert!(!is_inner_flag(&found), "stale file on bash ancestor");
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn ancestors_are_only_asked_when_an_interactive_claude_is_found_rule_9() {
+    let asked = Mutex::new(Vec::new());
+    let run = |shells: &[u32],
+               folder: &Folder,
+               edges: Vec<(u32, u32)>,
+               names: &[(u32, &str)],
+               args: &[(u32, &[&str])]| {
+        asked.lock().unwrap().clear();
+        let name_of = |pid: u32| {
+            asked.lock().unwrap().push(pid);
+            names
+                .iter()
+                .find(|(p, _)| *p == pid)
+                .map(|(_, n)| n.as_bytes().to_vec())
+        };
+        let args_of = |pid: u32| {
+            args.iter()
+                .find(|(p, _)| *p == pid)
+                .map(|(_, a)| a.iter().map(|s| (*s).to_owned()).collect())
+                .unwrap_or_default()
+        };
+        let _ = detect_trees_with_names(
+            shells,
+            folder,
+            || edges,
+            args_of,
+            name_of,
+            &mut Transcripts::default(),
+        );
+        asked.lock().unwrap().clone()
+    };
+
+    // No session files -> 0 queries.
+    let dir = claude_folder("cost-empty", &[]);
+    let folder = Folder::load(&dir);
+    assert_eq!(
+        run(&[100], &folder, vec![(100, 1), (101, 100)], &[], &[]),
+        Vec::<u32>::new(),
+        "empty folder"
+    );
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+
+    // Only headless / bg job / unrelated tab -> 0 queries.
+    let dir = claude_folder(
+        "cost-no-interactive",
+        &[
+            (101, r#"{"sessionId":"p","entrypoint":"sdk-cli"}"#),
+            (102, r#"{"sessionId":"bg","kind":"bg","jobId":"j1"}"#),
+        ],
+    );
+    let folder = Folder::load(&dir);
+    assert_eq!(
+        run(
+            &[100, 200],
+            &folder,
+            vec![
+                (100, 1),
+                (101, 100),
+                (102, 100),
+                (200, 1),
+                (201, 200),
+                (202, 201),
+            ],
+            &[(201, "agy")],
+            &[],
+        ),
+        Vec::<u32>::new(),
+        "no interactive claude"
+    );
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+
+    // Interactive claude directly under shell -> 0 queries.
+    let dir = claude_folder(
+        "cost-direct",
+        &[(101, r#"{"sessionId":"own","startedAt":100}"#)],
+    );
+    let folder = Folder::load(&dir);
+    assert_eq!(
+        run(&[100], &folder, vec![(100, 1), (101, 100)], &[], &[]),
+        Vec::<u32>::new(),
+        "direct child of shell"
+    );
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+
+    // Interactive claude directly under interactive claude -> 0 name queries (seen in folder.files).
+    let dir = claude_folder(
+        "cost-claude-parent",
+        &[
+            (101, r#"{"sessionId":"outer","startedAt":100}"#),
+            (102, r#"{"sessionId":"inner","startedAt":200}"#),
+        ],
+    );
+    let folder = Folder::load(&dir);
+    assert_eq!(
+        run(
+            &[100],
+            &folder,
+            vec![(100, 1), (101, 100), (102, 101)],
+            &[],
+            &[],
+        ),
+        Vec::<u32>::new(),
+        "direct claude parent"
+    );
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+
+    // Interactive claude under wrapper -> agy -> bash -> sh -> claude:
+    // asks ONLY sh, bash, agy (stops at agy, never asks wrapper, shell, sibling, or claude).
+    let dir = claude_folder(
+        "cost-walk-up",
+        &[(105, r#"{"sessionId":"inner","startedAt":200}"#)],
+    );
+    let folder = Folder::load(&dir);
+    assert_eq!(
+        run(
+            &[100, 200],
+            &folder,
+            vec![
+                (100, 1),
+                (101, 100), // wrapper above agy: must NOT be asked
+                (102, 101), // agy: stop here
+                (103, 102), // bash
+                (104, 103), // sh
+                (105, 104), // inner claude
+                (106, 103), // sibling: must NOT be asked
+                (200, 1),   // another tab without claude
+                (201, 200),
+            ],
+            &[
+                (101, "node"),
+                (102, "agy"),
+                (103, "bash"),
+                (104, "sh"),
+                (106, "sleep"),
+                (201, "codex"),
+            ],
+            &[],
+        ),
+        vec![104, 103, 102],
+        "only way up, stopping at agent"
+    );
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}

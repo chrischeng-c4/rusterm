@@ -2130,5 +2130,69 @@ mod tests {
             );
             fs::remove_dir_all(&dir).unwrap();
         }
+
+        #[test]
+        fn save_ids_at_keeps_name_for_auto_title_and_inner_claude() {
+            // 1. Auto title on a new conversation keeps the Rusterm name.
+            let dir = scratch("save-auto");
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"sess-b","name":"Auto title","nameSource":"auto","startedAt":200}"#,
+            )
+            .unwrap();
+            let file = write(
+                &dir,
+                json!([{
+                    "folder": "/p",
+                    "claude_session_id": "sess-a",
+                    "session_name": "rusterm:worker",
+                    "named_here": true
+                }]),
+            );
+            let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            assert_eq!(
+                save_ids(&daemon_status, &file, &dir, three_trees()),
+                Ok(Vec::new())
+            );
+            let tab = &tabs(&file)[0];
+            assert_eq!(tab["claude_session_id"], "sess-b");
+            assert_eq!(tab["session_name"], "rusterm:worker");
+            fs::remove_dir_all(&dir).unwrap();
+
+            // 2. Inner claude under another claude keeps both session_name and claude_name,
+            //    while still updating claude_session_id (rule 6).
+            let dir = scratch("save-inner");
+            fs::write(
+                dir.join("101.json"),
+                r#"{"sessionId":"sess-outer","name":"outer","startedAt":100}"#,
+            )
+            .unwrap();
+            fs::write(
+                dir.join("102.json"),
+                r#"{"sessionId":"sess-inner","name":"Inner rename","startedAt":200}"#,
+            )
+            .unwrap();
+            let file = write(
+                &dir,
+                json!([{
+                    "folder": "/p",
+                    "claude_session_id": "sess-outer",
+                    "session_name": "rusterm:worker",
+                    "named_here": true,
+                    "claude_name": {"conversation": "sess-outer", "name": "outer"}
+                }]),
+            );
+            let table: Table = Arc::new(|| vec![(100, 1), (101, 100), (102, 101)]);
+            let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
+            assert_eq!(save_ids(&daemon_status, &file, &dir, table), Ok(Vec::new()));
+            let tab = &tabs(&file)[0];
+            assert_eq!(tab["claude_session_id"], "sess-inner");
+            assert_eq!(tab["session_name"], "rusterm:worker");
+            assert_eq!(
+                tab["claude_name"],
+                json!({"conversation": "sess-outer", "name": "outer"})
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

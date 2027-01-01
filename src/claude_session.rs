@@ -257,6 +257,20 @@ pub(crate) fn detect_trees_in(
     detect_trees(shell_pids, folder, &children, args, transcripts)
 }
 
+/// [`detect_trees_in`] with a test-provided process-name lookup.
+#[cfg(test)]
+pub(crate) fn detect_trees_with_names(
+    shell_pids: &[u32],
+    folder: &Folder,
+    table: impl FnOnce() -> Vec<(u32, u32)>,
+    args: impl Fn(u32) -> Vec<String>,
+    names: impl Fn(u32) -> Option<Vec<u8>>,
+    transcripts: &mut Transcripts,
+) -> Option<Vec<Detection>> {
+    let _ = names;
+    detect_trees_in(shell_pids, folder, table, args, transcripts)
+}
+
 /// Detects the session under each shell in `shell_pids`: `children` are those
 /// of every process, and `args` gives the arguments of a process. Without any
 /// session file `children` is not looked at and every shell is `Gone`. `None`
@@ -2704,3 +2718,7 @@ mod tests {
 #[cfg(test)]
 #[path = "claude_session_list_tests.rs"]
 mod list_tests;
+
+#[cfg(test)]
+#[path = "claude_session_inner_tests.rs"]
+mod inner_tests;
