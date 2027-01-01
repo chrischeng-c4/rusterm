@@ -553,6 +553,113 @@ fn slow_catalog_does_not_block_clicks_and_control_updates_screen() {
 }
 
 #[test]
+fn reopening_settings_during_slow_catalog_loads_fresh_list() {
+    let bins = TempDir::new("reopen-cat-bins");
+    let data = TempDir::new("reopen-cat-data");
+    install_standins(bins.path(), data.path());
+    fs::write(data.path().join("agy.models.wait"), "1").unwrap();
+
+    let mut win = LiveWin::open(
+        "reopen-cat",
+        (900., 720.),
+        vec![bins.path().to_path_buf()],
+        Duration::from_secs(12),
+        None,
+    );
+    click(&mut win.harness, "profile-menu-button");
+    click(&mut win.harness, "profile-manage");
+    win.wait_for("first agy models waiting", Duration::from_secs(15), |_| {
+        data.path().join("agy.models.started").is_file()
+    });
+
+    // Close and reopen while the first agy load is still running.
+    click(&mut win.harness, "profile-close");
+    click(&mut win.harness, "profile-menu-button");
+    click(&mut win.harness, "profile-manage");
+
+    // Change the stand-in output for the follow-up load, then release the first load.
+    fs::write(
+        data.path().join("agy.models"),
+        "gemini-helium-high\tFresh After Reopen (High)\n",
+    )
+    .unwrap();
+    fs::remove_file(data.path().join("agy.models.wait")).unwrap();
+
+    // The first load's reply is discarded; a single queued follow-up loads the fresh list.
+    win.wait_for(
+        "follow-up agy catalog visible after reopen",
+        Duration::from_secs(15),
+        |h| said(h, "Fresh After Reopen"),
+    );
+    assert_eq!(
+        fs::read_to_string(data.path().join("agy.models.count"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn empty_saved_role_object_keeps_file_unchanged_when_picking_same_agent() {
+    let bins = TempDir::new("empty-role-bins");
+    let data = TempDir::new("empty-role-data");
+    install_standins(bins.path(), data.path());
+    // Put a different model first in agy's list so mistakenly treating `{}` as
+    // broken would visibly overwrite model/effort with `aaa-first` / `high`.
+    fs::write(
+        data.path().join("agy.models"),
+        "aaa-first-high\tAAA First (High)\n\
+         gemini-helium-low\tGemini Helium (Low)\n\
+         gemini-helium-high\tGemini Helium (High)\n",
+    )
+    .unwrap();
+    let (_store_dir, file) = sample_with_profile_roles(json!({
+        "worker": {}
+    }));
+
+    let mut win = LiveWin::open(
+        "empty-role",
+        (900., 720.),
+        vec![bins.path().to_path_buf()],
+        Duration::from_secs(12),
+        Some(file.clone()),
+    );
+    win.wait_for("initial startup save settled", Duration::from_secs(10), |_| {
+        fs::read_to_string(&file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .is_some_and(|v| v["workspaces"][0]["tabs"][0].get("tab_id").is_some())
+    });
+    let settled_file = fs::read_to_string(&file).unwrap();
+    let settled_json: Value = serde_json::from_str(&settled_file).unwrap();
+    assert_eq!(settled_json["profile"]["roles"]["worker"], json!({}));
+
+    click(&mut win.harness, "profile-menu-button");
+    click(&mut win.harness, "profile-manage");
+    win.wait_for("catalogs loaded", Duration::from_secs(15), |h| {
+        said(h, "Gemini Helium") && said(h, "GPT-6.3-Astra")
+    });
+
+    // Picking the agent that is already selected (`agy`) on `{}` must be a no-op.
+    click(&mut win.harness, "role-worker-agent");
+    click(&mut win.harness, "role-pick-agent-agy");
+    assert!(!said(&win.harness, "Applies to new tabs only."));
+    assert!(said(&win.harness, "Gemini Helium"));
+
+    let settle_until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < settle_until {
+        win.harness.take_wake(Duration::from_millis(20));
+        win.harness.draw();
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), settled_file);
+    let rpc = win.rpc("profile.roles", json!({}));
+    assert_eq!(rpc["roles"]["worker"]["agent"], "agy");
+    assert_eq!(rpc["roles"]["worker"]["model"], "gemini-helium");
+    assert_eq!(rpc["roles"]["worker"]["effort"], "high");
+}
+
+#[test]
 fn keyboard_order_escape_focus_and_leaving_page() {
     let bins = TempDir::new("kbd-bins");
     let data = TempDir::new("kbd-data");
