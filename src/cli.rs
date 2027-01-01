@@ -4339,7 +4339,10 @@ mod not_started_tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("Delivered to 1 tab."), "{text}");
         assert!(text.contains("Queued for 1 tab."), "{text}");
-        assert!(text.contains("Queued for 'b' (id=8): the input box cannot be read."), "{text}");
+        assert!(
+            text.contains("Queued for 'b' (id=8): the input box cannot be read."),
+            "{text}"
+        );
         assert!(!text.to_lowercase().contains("failed"), "{text}");
     }
 }

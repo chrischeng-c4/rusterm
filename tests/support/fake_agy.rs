@@ -133,7 +133,9 @@ impl FakeAgy {
                 left = after.to_owned();
                 continue;
             }
-            if let Some(rest) = left.strip_prefix("\x1b[A").or_else(|| left.strip_prefix("\x1bOA"))
+            if let Some(rest) = left
+                .strip_prefix("\x1b[A")
+                .or_else(|| left.strip_prefix("\x1bOA"))
             {
                 if self.asks.is_none() && !self.survey && !self.history.is_empty() {
                     let next = self
@@ -145,7 +147,9 @@ impl FakeAgy {
                 left = rest.to_owned();
                 continue;
             }
-            if let Some(rest) = left.strip_prefix("\x1b[B").or_else(|| left.strip_prefix("\x1bOB"))
+            if let Some(rest) = left
+                .strip_prefix("\x1b[B")
+                .or_else(|| left.strip_prefix("\x1bOB"))
             {
                 if self.asks.is_none() && !self.survey {
                     match self.history_pos {

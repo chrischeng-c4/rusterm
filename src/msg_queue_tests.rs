@@ -217,6 +217,9 @@ impl SessionTransport for FakeTransport {
     fn is_current(&self) -> bool {
         true
     }
+    fn last_keys(&self) -> LastKeys {
+        LastKeys::default()
+    }
 }
 
 #[test]
@@ -874,6 +877,7 @@ fn review3_1_retryable_delivery_never_replies_failed_and_keeps_queued() {
                 to_session_id: Some(10),
                 reply_json: delivery_reply_json(draft, &handed),
             },
+            reason: None,
         });
     let (_window, state, sessions) = crate::resume_guard::tests::open(rusterm, None);
     state.1.update(|r| r.move_queued_messages(&sessions));
@@ -2005,6 +2009,9 @@ impl SessionTransport for SplitSnapshotTransport {
     fn is_current(&self) -> bool {
         true
     }
+    fn last_keys(&self) -> LastKeys {
+        LastKeys::default()
+    }
 }
 
 #[test]
@@ -2028,7 +2035,7 @@ fn review5_1_box_check_uses_fresh_snapshot_not_cached_snapshot() {
         fresh_calls: AtomicUsize::new(0),
     };
     assert_eq!(
-        check_box_from_transport(Program::Agy, &cleared),
+        check_box_from_transport(Program::Agy, &cleared).0,
         BoxCheck::Empty
     );
     assert_eq!(cleared.fresh_calls.load(Ordering::Acquire), 1);
@@ -2040,7 +2047,7 @@ fn review5_1_box_check_uses_fresh_snapshot_not_cached_snapshot() {
         fresh_calls: AtomicUsize::new(0),
     };
     assert_eq!(
-        check_box_from_transport(Program::Agy, &dirty),
+        check_box_from_transport(Program::Agy, &dirty).0,
         BoxCheck::HasDraft
     );
     assert_eq!(dirty.fresh_calls.load(Ordering::Acquire), 1);
@@ -2052,7 +2059,7 @@ fn review5_1_box_check_uses_fresh_snapshot_not_cached_snapshot() {
         fresh_calls: AtomicUsize::new(0),
     };
     assert_eq!(
-        check_box_from_transport(Program::Agy, &failed),
+        check_box_from_transport(Program::Agy, &failed).0,
         BoxCheck::Unreadable
     );
     assert_eq!(failed.fresh_calls.load(Ordering::Acquire), 1);
@@ -2220,6 +2227,9 @@ impl SessionTransport for ScrolledTransport {
     fn is_current(&self) -> bool {
         true
     }
+    fn last_keys(&self) -> LastKeys {
+        LastKeys::default()
+    }
 }
 
 #[test]
@@ -2243,7 +2253,7 @@ fn review7_1_box_check_never_scrolls_and_reports_scrolled_up() {
     // Direct checks never scroll the user's view back to the bottom.
     for _ in 0..3 {
         assert_eq!(
-            check_box_from_transport(Program::Agy, &*transport),
+            check_box_from_transport(Program::Agy, &*transport).0,
             BoxCheck::ScrolledUp
         );
         assert_eq!(
@@ -2696,6 +2706,9 @@ impl SessionTransport for GatedDeliveryTransport {
     fn is_current(&self) -> bool {
         true
     }
+    fn last_keys(&self) -> LastKeys {
+        LastKeys::default()
+    }
 }
 
 #[test]
@@ -3118,6 +3131,9 @@ fn agy_queue_delivers_with_tasks_and_tall_message_without_stalling() {
         fn is_current(&self) -> bool {
             true
         }
+        fn last_keys(&self) -> LastKeys {
+            LastKeys::default()
+        }
     }
 
     let idle_agy = TabState {
@@ -3473,6 +3489,7 @@ fn queue_560_retry_backoff_grows_even_when_box_check_says_empty_and_resets() {
         t3,
     );
     q.apply_event("t1", StepEvent::Tick, busy, t3);
+    q.apply_event("t1", StepEvent::Tick, idle_claude(), t3);
     let msg3 = start_next(&mut q, "t1", idle_claude(), t3).unwrap();
     assert_eq!(msg3.id, 3);
     q.apply_event(
@@ -3497,11 +3514,9 @@ fn queue_560_retry_backoff_grows_even_when_box_check_says_empty_and_resets() {
 
 #[test]
 fn queue_560_read_box_state_matches_delivery_table_for_codex_and_agy() {
-    #[path = "../tests/support/fake_codex.rs"]
-    mod fake_codex;
     use crate::deliver::fake_agy::FakeAgy;
+    use crate::deliver::fake_codex::FakeCodex;
     use crate::terminal::snapshot_from_vt;
-    use fake_codex::FakeCodex;
 
     let mut codex_empty = FakeCodex::default();
     let mut codex_draft = FakeCodex::default();
@@ -3549,6 +3564,30 @@ fn queue_560_read_box_state_matches_delivery_table_for_codex_and_agy() {
         let snap = snapshot_from_vt(100, 40, screen.as_bytes());
         assert_eq!(read_box_state(Program::Agy, &snap), expected, "{name}");
     }
+    // Check that queue and delivery agree on the table including `last_keys`
+    // (a key typed right before now -> NotDrawn, after 10 s -> Empty).
+    let now = Instant::now();
+    let mut recent_key = LastKeys::default();
+    recent_key.note(b"0", now);
+    let codex_empty_snap = snapshot_from_vt(100, 40, codex_empty.screen().as_bytes());
+    let agy_empty_snap = snapshot_from_vt(100, 40, agy_empty.screen().as_bytes());
+    for (program, snap) in [
+        (Program::Codex, &codex_empty_snap),
+        (Program::Agy, &agy_empty_snap),
+    ] {
+        let (check, reason) = check_box_state(program, snap, &recent_key, now, now);
+        assert_eq!(check, BoxCheck::HasDraft, "{program:?}");
+        assert_eq!(reason, Some(deliver::Why::NotDrawn.text()), "{program:?}");
+        let (check, reason) = check_box_state(
+            program,
+            snap,
+            &recent_key,
+            now + Duration::from_secs(10),
+            now + Duration::from_secs(10),
+        );
+        assert_eq!(check, BoxCheck::Empty, "{program:?}");
+        assert_eq!(reason, None, "{program:?}");
+    }
     codex_empty.page = false;
     agy_empty.survey = false;
 }
@@ -3595,8 +3634,12 @@ fn queue_560_msg_history_records_and_clears_queued_reason() {
     };
     state.1.update(|r| {
         r.msg_queue.enqueue(msg.clone()).unwrap();
-        let effs = r.msg_queue.apply_event("tab-hist-560", StepEvent::Tick, tab_state, now);
-        assert!(effs.iter().any(|e| matches!(e, StepEffect::SaveForHandover(_))));
+        let effs = r
+            .msg_queue
+            .apply_event("tab-hist-560", StepEvent::Tick, tab_state, now);
+        assert!(effs
+            .iter()
+            .any(|e| matches!(e, StepEffect::SaveForHandover(_))));
         let effs = r.msg_queue.apply_event(
             "tab-hist-560",
             StepEvent::Saved {
@@ -3606,7 +3649,9 @@ fn queue_560_msg_history_records_and_clears_queued_reason() {
             tab_state,
             now,
         );
-        assert!(effs.iter().any(|e| matches!(e, StepEffect::StartDelivery(_))));
+        assert!(effs
+            .iter()
+            .any(|e| matches!(e, StepEffect::StartDelivery(_))));
         let effs = r.msg_queue.apply_event(
             "tab-hist-560",
             StepEvent::Delivered {
@@ -3634,6 +3679,24 @@ fn queue_560_msg_history_records_and_clears_queued_reason() {
             .unwrap()
     };
     assert_eq!(entry(), ("queued".to_owned(), Some(blocked_reason)));
+
+    // When a later BoxChecked finds another obstacle, msg history updates to it.
+    let no_box_reason = deliver::Why::NoBox.text().to_owned();
+    state.1.update(|r| {
+        r.msg_queue
+            .pending_events
+            .lock()
+            .unwrap()
+            .push(PendingEvent {
+                tab_id: "tab-hist-560".to_owned(),
+                event: StepEvent::BoxChecked {
+                    result: BoxCheck::Unreadable,
+                },
+                reason: Some(no_box_reason.clone()),
+            });
+        r.move_queued_messages(&sessions);
+    });
+    assert_eq!(entry(), ("queued".to_owned(), Some(no_box_reason)));
 
     // When the agent starts working, Retry transitions to Ready and clears the obstacle reason.
     state.1.update(|r| {
@@ -3670,7 +3733,11 @@ fn queue_560_two_messages_behind_draft_arrive_in_order_once() {
         fn scroll_to_bottom(&self) {}
         fn snapshot(&self) -> Arc<Snapshot> {
             let agy = self.agy.lock().unwrap();
-            Arc::new(snapshot_from_vt(agy.columns as u16, 30, agy.screen().as_bytes()))
+            Arc::new(snapshot_from_vt(
+                agy.columns as u16,
+                30,
+                agy.screen().as_bytes(),
+            ))
         }
         fn fresh_snapshot(&self) -> std::io::Result<Arc<Snapshot>> {
             Ok(self.snapshot())
@@ -3678,10 +3745,19 @@ fn queue_560_two_messages_behind_draft_arrive_in_order_once() {
         fn tail_lines(&self, _: usize) -> Vec<String> {
             Vec::new()
         }
-        fn text_between(&self, _: crate::terminal::Position, _: crate::terminal::Position) -> String {
+        fn text_between(
+            &self,
+            _: crate::terminal::Position,
+            _: crate::terminal::Position,
+        ) -> String {
             String::new()
         }
-        fn copy_between(&self, _: crate::terminal::Position, _: crate::terminal::Position, done: CopyDone) {
+        fn copy_between(
+            &self,
+            _: crate::terminal::Position,
+            _: crate::terminal::Position,
+            done: CopyDone,
+        ) {
             done(Some(String::new()));
         }
         fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
@@ -3779,6 +3855,9 @@ fn queue_560_two_messages_behind_draft_arrive_in_order_once() {
         fn is_current(&self) -> bool {
             true
         }
+        fn last_keys(&self) -> LastKeys {
+            LastKeys::default()
+        }
     }
 
     let mut agy = FakeAgy::default();
@@ -3865,4 +3944,50 @@ fn queue_560_two_messages_behind_draft_arrive_in_order_once() {
     assert_eq!(sent.len(), 2, "{sent:?}");
     assert!(sent[0].ends_with("one"), "{sent:?}");
     assert!(sent[1].ends_with("two"), "{sent:?}");
+}
+
+#[test]
+fn queue_560_agy_survey_dismissed_by_0_delivers_after_10s_from_retry() {
+    use crate::deliver::fake_agy::FakeAgy;
+    use crate::terminal::snapshot_from_vt;
+
+    let mut agy = FakeAgy::default();
+    agy.survey = true;
+    // While survey is shown, check_box_state returns Unreadable / NoBox.
+    let survey_snap = snapshot_from_vt(100, 40, agy.screen().as_bytes());
+    let now = Instant::now();
+    assert_eq!(
+        check_box_state(Program::Agy, &survey_snap, &LastKeys::default(), now, now),
+        (BoxCheck::Unreadable, Some(deliver::Why::NoBox.text()))
+    );
+
+    // Dismiss with `0` (never enters box).
+    agy.key(b"0");
+    assert!(!agy.survey && agy.text.is_empty());
+    let mut keys = LastKeys::default();
+    keys.note(b"0", now);
+    let empty_snap = snapshot_from_vt(100, 40, agy.screen().as_bytes());
+
+    // First try (t = 1 s) counts from its own `came` -> NotDrawn.
+    assert_eq!(
+        check_box_state(
+            Program::Agy,
+            &empty_snap,
+            &keys,
+            now + Duration::from_secs(1),
+            now + Duration::from_secs(1),
+        ),
+        (BoxCheck::HasDraft, Some(deliver::Why::NotDrawn.text()))
+    );
+    // Later retry (t = 10 s) counts from its own `came` -> Empty (gets through!).
+    assert_eq!(
+        check_box_state(
+            Program::Agy,
+            &empty_snap,
+            &keys,
+            now + Duration::from_secs(10),
+            now + Duration::from_secs(10),
+        ),
+        (BoxCheck::Empty, None)
+    );
 }

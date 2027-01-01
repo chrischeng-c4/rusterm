@@ -1740,6 +1740,8 @@ impl SessionTransport for DaemonSessionTransport {
         let mut tab = Direct {
             to: self,
             half_written: false,
+            last_keys: crate::last_keys::LastKeys::default(),
+            keys_are_drawn: None,
             write: &write,
         };
         try_now(&mut tab, &message)
@@ -1776,6 +1778,10 @@ impl SessionTransport for DaemonSessionTransport {
 
     fn is_current(&self) -> bool {
         true
+    }
+
+    fn last_keys(&self) -> crate::last_keys::LastKeys {
+        crate::last_keys::LastKeys::default()
     }
 }
 

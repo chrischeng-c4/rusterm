@@ -283,7 +283,8 @@ impl Why {
         )
     }
 
-    fn text(self) -> &'static str {
+    /// What the box shows in front of the user, for `deliver_agent.rs`.
+    pub(crate) fn text(self) -> &'static str {
         match self {
             Self::Question => "the program waits for an answer of the user",
             Self::TwoDrafts => "the input box has a draft, and another one is stashed",
@@ -788,13 +789,13 @@ fn attempt(
         return Ok(Err(question(tab, message)));
     }
     if !now.is_claude_code() {
-        if tab.half_written() && !tab.at_prompt() {
-            remember(message, &now);
-            return Ok(Err(Why::HalfWritten));
-        }
         // At a prompt it is a shell, and the report an old one.
         if let Some(agent) = agent::of(tab.agents(), &now).filter(|_| !tab.at_prompt()) {
             return agent::attempt(agent, tab, message, &text, &now, course);
+        }
+        if tab.half_written() && !tab.at_prompt() {
+            remember(message, &now);
+            return Ok(Err(Why::HalfWritten));
         }
         return as_before(tab, message, &now, course);
     }
@@ -1324,6 +1325,8 @@ fn as_before(
 pub(crate) struct Direct<'a> {
     pub(crate) to: &'a dyn SessionTransport,
     pub(crate) half_written: bool,
+    pub(crate) last_keys: LastKeys,
+    pub(crate) keys_are_drawn: Option<&'a dyn Fn()>,
     pub(crate) write: &'a dyn Fn(&[u8]) -> io::Result<()>,
 }
 
@@ -1355,6 +1358,16 @@ impl Tab for Direct<'_> {
 
     fn half_written(&self) -> bool {
         self.half_written
+    }
+
+    fn last_keys(&self) -> LastKeys {
+        self.last_keys.clone()
+    }
+
+    fn keys_are_drawn(&mut self) {
+        if let Some(done) = self.keys_are_drawn {
+            done();
+        }
     }
 
     fn at_prompt(&mut self) -> bool {
@@ -1481,6 +1494,9 @@ pub(crate) mod fake_claude;
 #[cfg(test)]
 #[path = "../tests/support/fake_agy.rs"]
 pub(crate) mod fake_agy;
+#[cfg(test)]
+#[path = "../tests/support/fake_codex.rs"]
+pub(crate) mod fake_codex;
 
 #[cfg(test)]
 mod tests {
@@ -2860,7 +2876,7 @@ mod tests {
             tab
         };
         let half = {
-            let mut tab = screen("\x1b]7501;app=codex:state=idle\x07> ");
+            let mut tab = screen("\x1b]7501;app=other-agent:state=idle\x07> ");
             tab.half = true;
             tab
         };

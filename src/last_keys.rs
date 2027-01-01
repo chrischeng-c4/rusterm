@@ -32,7 +32,7 @@ pub(crate) enum Drawn {
 
 /// It holds what the user typed, so it has no `Debug`.
 #[derive(Clone, Default)]
-pub(crate) struct LastKeys {
+pub struct LastKeys {
     /// The end of all text, with the run at its end.
     typed: String,
     /// How many characters of it are the run: text without another key in it.

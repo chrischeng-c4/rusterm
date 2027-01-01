@@ -6,9 +6,7 @@ use super::*;
 use crate::terminal::{program_status_from_vt, snapshot_from_vt};
 use std::sync::Arc;
 
-#[path = "../tests/support/fake_codex.rs"]
-mod fake_codex;
-use fake_codex::FakeCodex;
+use super::fake_codex::FakeCodex;
 
 struct CodexTab {
     codex: FakeCodex,

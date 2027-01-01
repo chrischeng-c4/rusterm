@@ -126,17 +126,23 @@ impl FakeCodex {
                 left = after.to_owned();
                 continue;
             }
-            if let Some(rest) = left.strip_prefix("\x1b[A").or_else(|| left.strip_prefix("\x1bOA"))
+            if let Some(rest) = left
+                .strip_prefix("\x1b[A")
+                .or_else(|| left.strip_prefix("\x1bOA"))
             {
                 if !self.asks && !self.page && !self.history.is_empty() {
-                    let next = self.history_pos.map_or(0, |i| (i + 1).min(self.history.len() - 1));
+                    let next = self
+                        .history_pos
+                        .map_or(0, |i| (i + 1).min(self.history.len() - 1));
                     self.history_pos = Some(next);
                     self.text = self.history[self.history.len() - 1 - next].clone();
                 }
                 left = rest.to_owned();
                 continue;
             }
-            if let Some(rest) = left.strip_prefix("\x1b[B").or_else(|| left.strip_prefix("\x1bOB"))
+            if let Some(rest) = left
+                .strip_prefix("\x1b[B")
+                .or_else(|| left.strip_prefix("\x1bOB"))
             {
                 if !self.asks && !self.page {
                     match self.history_pos {
