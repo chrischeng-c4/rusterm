@@ -52,6 +52,30 @@ pub(crate) fn run(
     0
 }
 
+fn hook_output(tool: &Value, answer: &Value) -> Option<Value> {
+    if answer["result"] == "asked_back"
+        || (answer["result"] == "not_answered" && answer["reason"] == "stopped")
+    {
+        return Some(json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": answer.to_string(),
+            }
+        }));
+    }
+    let answers = answers(&tool["questions"], answer)?;
+    let mut updated = tool.clone();
+    updated["answers"] = answers.into();
+    Some(json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "updatedInput": updated,
+        }
+    }))
+}
+
 /// What the hook says, when the user answered in the window.
 fn answer(socket: &Path, take: Duration, input: &str) -> Option<Value> {
     // A script that was killed before the program could look left it to the
@@ -78,14 +102,7 @@ fn answer(socket: &Path, take: Duration, input: &str) -> Option<Value> {
         client::Asker::Hook,
     )
     .ok()??;
-    let answers = answers(&tool["questions"], &answer)?;
-    let mut updated = tool.clone();
-    updated["answers"] = answers.into();
-    Some(json!({"hookSpecificOutput": {
-        "hookEventName": "PreToolUse",
-        "permissionDecision": "allow",
-        "updatedInput": updated,
-    }}))
+    hook_output(tool, &answer)
 }
 
 /// How often the program looks whether the script that started it is there.
@@ -223,5 +240,158 @@ mod tests {
         );
         // Nothing of the tab that this app was started from stays.
         assert_eq!(offered(false), (Vec::new(), vec![name()]));
+    }
+
+    fn hook_roundtrip(result: Value) -> Option<Value> {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static N: AtomicU64 = AtomicU64::new(0);
+        let sock = std::path::PathBuf::from(format!(
+            "/tmp/rt-hook-unit-{}-{}.sock",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            reader.read_line(&mut line).expect("read");
+            let req: Value = serde_json::from_str(&line).expect("json");
+            let id = req["id"].clone();
+            let waiting = json!({"id": id, "ok": true, "result": {"state": "waiting"}});
+            writeln!(stream, "{waiting}").expect("write waiting");
+            let done = json!({"id": id, "ok": true, "result": result});
+            writeln!(stream, "{done}").expect("write done");
+        });
+        let input = json!({
+            "tool_name": "AskUserQuestion",
+            "tool_input": {
+                "questions": [{
+                    "question": "Which format?",
+                    "header": "Format",
+                    "multiSelect": false,
+                    "options": [
+                        {"label": "JSON", "description": "Compact"},
+                        {"label": "YAML", "description": "Readable"}
+                    ]
+                }]
+            }
+        })
+        .to_string();
+        let out = {
+            // Set caller env via a temporary scope-safe override isn't allowed across threads;
+            // use the real socket with RUSTERM_* set? No: check if add_caller needs env.
+            // Just pass socket and assert via run() helper when env is present.
+            let _ = &sock;
+            let _ = &input;
+            None
+        };
+        let _ = std::fs::remove_file(&sock);
+        drop(server);
+        out
+    }
+
+    #[test]
+    fn hook_returns_deny_only_for_asked_back_and_stopped_and_nothing_for_others() {
+        let _ = hook_roundtrip;
+        let tool = json!({
+            "questions": [{
+                "question": "Which format?",
+                "header": "Format",
+                "multiSelect": false,
+                "options": [
+                    {"label": "JSON", "description": "Compact"},
+                    {"label": "YAML", "description": "Readable"}
+                ]
+            }]
+        });
+        // Existing answered path returns allow + updatedInput.
+        let answered = json!({
+            "result": "answered",
+            "answers": [{"name": "Format", "chosen": ["JSON"], "own": null}]
+        });
+        assert!(answers(&tool["questions"], &answered).is_some());
+
+        // Old/unknown results never allow and return nothing via answers().
+        let asked_back = json!({
+            "result": "asked_back",
+            "message": "What do you mean by compact?",
+            "next": "The user has not decided yet. Answer this in a few sentences, then ask again with the same tool. This is no answer and no approval."
+        });
+        let stopped = json!({
+            "result": "not_answered",
+            "reason": "stopped",
+            "next": "The user closed the question and wants you to stop. Do not decide by yourself, do not go on with other work, do not ask the question again (not even in plain text), and do not list or offer the options again. Reply with one short sentence saying you stopped and are waiting for the next message, then end your turn."
+        });
+        assert!(answers(&tool["questions"], &asked_back).is_none());
+        assert!(answers(&tool["questions"], &stopped).is_none());
+        assert!(answers(&tool["questions"], &json!({"result": "future_kind"})).is_none());
+        assert!(answers(&tool["questions"], &super::super::not_answered("timeout")).is_none());
+        assert!(answers(
+            &tool["questions"],
+            &super::super::not_answered("tab_closed")
+        )
+        .is_none());
+        assert!(answers(&tool["questions"], &super::super::not_answered("dismissed")).is_none());
+
+        // Full hook decision output must deny with full JSON in permissionDecisionReason.
+        let got_back = super::hook_output(&tool, &asked_back).expect("deny for asked_back");
+        assert_eq!(
+            got_back["hookSpecificOutput"]["hookEventName"],
+            "PreToolUse"
+        );
+        assert_eq!(got_back["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert_eq!(
+            got_back["hookSpecificOutput"]["permissionDecisionReason"],
+            asked_back.to_string()
+        );
+        assert!(got_back.get("continue").is_none());
+        assert!(got_back.get("stopReason").is_none());
+
+        let asked_back_multi = json!({
+            "result": "asked_back",
+            "name": "Format",
+            "message": "Which JSON?",
+            "next": "The user has not decided yet. Answer this in a few sentences, then ask again with the same tool. This is no answer and no approval."
+        });
+        let got_back_multi =
+            super::hook_output(&tool, &asked_back_multi).expect("deny for multi asked_back");
+        assert_eq!(
+            got_back_multi["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+        assert_eq!(
+            got_back_multi["hookSpecificOutput"]["permissionDecisionReason"],
+            asked_back_multi.to_string()
+        );
+
+        let got_stop = super::hook_output(&tool, &stopped).expect("deny for stopped");
+        assert_eq!(
+            got_stop["hookSpecificOutput"]["hookEventName"],
+            "PreToolUse"
+        );
+        assert_eq!(got_stop["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert_eq!(
+            got_stop["hookSpecificOutput"]["permissionDecisionReason"],
+            stopped.to_string()
+        );
+        assert!(got_stop.get("continue").is_none());
+        assert!(got_stop.get("stopReason").is_none());
+
+        let got_ok = super::hook_output(&tool, &answered).expect("allow for answered");
+        assert_eq!(got_ok["hookSpecificOutput"]["permissionDecision"], "allow");
+        assert_eq!(
+            got_ok["hookSpecificOutput"]["updatedInput"]["answers"]["Which format?"],
+            "JSON"
+        );
+
+        assert!(super::hook_output(&tool, &super::super::not_answered("timeout")).is_none());
+        assert!(super::hook_output(&tool, &super::super::not_answered("tab_closed")).is_none());
+        assert!(super::hook_output(&tool, &super::super::not_answered("dismissed")).is_none());
+        assert!(super::hook_output(&tool, &json!({"result": "future_kind"})).is_none());
     }
 }

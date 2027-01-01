@@ -4318,6 +4318,14 @@ fn window(
                 tty::cancel_children((state, set_state), &woken_sessions, id);
             }
             let claude_info = live.claude_session();
+            if state.with(|h| h.asks.is_stopped(id)) {
+                let seq = live.transport().user_input_seq();
+                if state.with(|h| h.asks.stopped_before(id, seq)) {
+                    set_state.update(|h| {
+                        ask::window::check_stopped_input(h, id, seq);
+                    });
+                }
+            }
             let nudge_notice = woken_sessions.take_auto_nudge_notice(id);
             if nudge_notice.is_some()
                 || notify_tracker.borrow().is_due(id, Instant::now())
@@ -7042,6 +7050,10 @@ fn handle_control_request(
         ask::window::left(shared, sessions, &envelope.request.params);
         return;
     }
+    if envelope.request.method == ask::SENT {
+        ask::window::sent(shared, sessions, &envelope.request.params);
+        return;
+    }
     let call = &envelope.call;
     // A text begins when it is typed, which can be later.
     let goes_on = match &*envelope.request.method {
@@ -9048,6 +9060,13 @@ fn rpc_msg_send(
                 (_, Some(live)) => Post::start(&live, &formatted, true, false, call),
                 (_, None) => Err("the tab has no terminal".to_owned()),
             };
+            if post.is_ok() {
+                if let Some(id) = to.id {
+                    set_state.update(|h| {
+                        ask::window::clear_stopped(h, id);
+                    });
+                }
+            }
             (to, post)
         })
         .collect();
@@ -9300,6 +9319,11 @@ fn rpc_msg_next(
         return Ok(serde_json::json!({ "message": serde_json::Value::Null }));
     };
     let to_sid = state.with(|h| h.place_of(&tab_id).and_then(|p| h.tab_at(p).live));
+    if let Some(id) = to_sid {
+        set_state.update(|h| {
+            ask::window::clear_stopped(h, id);
+        });
+    }
     if let Some(reply) = &msg.direct_reply {
         reply.send_once(msg_queue::taken_reply_json(&msg, to_sid));
     }
@@ -9556,6 +9580,9 @@ fn rpc_tab_send(
         .ok_or_else(|| format!("session {session_id} not found"))?;
 
     let post = Post::start(&live, text, enter, paste, call)?;
+    set_state.update(|h| {
+        ask::window::clear_stopped(h, session_id);
+    });
     let text = text.to_owned();
     let call = call.clone();
     Ok(Reply::Later(Box::new(move |_| {

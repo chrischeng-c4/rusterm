@@ -12,7 +12,7 @@ use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action};
 
 use super::once::{once, whole};
-use super::window::{act, Act, ActTarget, NoticeOrigin, StepContext, Waiting};
+use super::window::{act, Act, ActTarget, NoticeOrigin, Outcome, StepContext, Waiting};
 use crate::live::{RepeatKey, SessionId};
 use crate::look::{
     focusable, DIALOG, DONE, ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE,
@@ -39,6 +39,10 @@ enum FocusAfter {
     SendOrFirst(bool),
     Option(usize),
     ForwardConfirm,
+    StopConfirm,
+    AskBack,
+    AfterStopCancel,
+    AskFirstButton,
 }
 
 /// Non-input navigation context for the currently shown step.
@@ -90,7 +94,10 @@ struct Of {
 impl Of {
     fn step_for(&self, what: &Act) -> Option<StepContext> {
         match what {
-            Act::Fold(_) | Act::Dismiss { .. } => None,
+            Act::Fold(_)
+            | Act::StartStopConfirm
+            | Act::CancelStopConfirm
+            | Act::ConfirmStop { .. } => None,
             _ => self.step,
         }
     }
@@ -162,6 +169,18 @@ impl Of {
                     }
                     FocusAfter::Option(option) => Some(format!("ask-option-{option}")),
                     FocusAfter::ForwardConfirm => Some("ask-forward-cancel".to_owned()),
+                    FocusAfter::StopConfirm => Some("ask-stop-keep".to_owned()),
+                    FocusAfter::AskBack => Some("ask-back-input".to_owned()),
+                    FocusAfter::AfterStopCancel => {
+                        let asking_back =
+                            h.asks.of(of.id).is_some_and(|one| one.draft.ask_back_open);
+                        Some(if asking_back {
+                            "ask-back-input".to_owned()
+                        } else {
+                            "ask-close".to_owned()
+                        })
+                    }
+                    FocusAfter::AskFirstButton => Some("ask-first".to_owned()),
                 }
             });
             if let Some(node) = node {
@@ -330,6 +349,9 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
     if let Some(fwd) = app.asks.forwarded_from(id) {
         shown.push(forwarded_strip(app, fwd, &of));
     }
+    if let Some((_, outcome)) = app.asks.outcome.get(&id) {
+        shown.push(outcome_note(*outcome));
+    }
     match waiting {
         Some(one) => {
             let panel = match one.draft.folded {
@@ -341,12 +363,17 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
                 true => HOLD,
                 false => &terminal,
             };
-            shown.push(match one.fresh.is_some() || locked {
+            shown.push(if one.pending_send.is_some() {
+                // Keep focus off the terminal until `ask.sent` resolves;
+                // `act()` rejects every action while the socket write is in flight.
+                panel.without_interaction(None)
+            } else if one.fresh.is_some() || locked {
                 // It has just taken the place of another one, or the safe
                 // cancellation notice holds focus. A click or key meant for the
                 // previous question reaches neither this one nor the terminal.
-                true => panel.without_interaction(Some(held)),
-                false => panel,
+                panel.without_interaction(Some(held))
+            } else {
+                panel
             });
         }
         None => {
@@ -435,6 +462,44 @@ fn word(id: &str, name: &str, press: Action) -> V {
     .on_press(press)
 }
 
+/// A compact text button for tight 320 px Inspector rows.
+fn word_compact(id: &str, name: &str, padding: f32, press: Action) -> V {
+    let style = Style::row()
+        .height(Length::Px(32.))
+        .radius(16.)
+        .align(Align::Center)
+        .state_layer(PRIMARY);
+    control(
+        id,
+        name,
+        style,
+        [pad(padding), medium(name, 13., PRIMARY), pad(padding)],
+    )
+    .suppress_repeated_activation()
+    .on_press(press)
+}
+
+fn word_fill(id: &str, name: &str, press: Action) -> V {
+    let style = Style::row()
+        .height(Length::Px(32.))
+        .radius(16.)
+        .align(Align::Center)
+        .background(SECONDARY_CONTAINER)
+        .state_layer(ON_SECONDARY_CONTAINER);
+    control(
+        id,
+        name,
+        style,
+        [
+            pad(12.),
+            medium(name, 13., ON_SECONDARY_CONTAINER),
+            pad(12.),
+        ],
+    )
+    .suppress_repeated_activation()
+    .on_press(press)
+}
+
 fn plain(content: &str, size: f32, color: Color) -> V {
     wrapped(content, type_style(size, color, UI_FONT_FAMILY))
 }
@@ -487,7 +552,7 @@ fn body(one: &Waiting, parts: Vec<V>) -> V {
 /// The panel inside the Tab Inspector. Header and footer stay fixed while
 /// only `body` scrolls.
 fn panel(name: String, parts: Vec<V>) -> V {
-    let style = frame_style(14.).grow(1.);
+    let style = frame_style(12.).gap(6.).grow(1.);
     let node = Node::new(Role::Group, name)
         .id("ask-panel")
         .styled(style)
@@ -575,11 +640,16 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
     }
     let about = column(2., about_lines);
     let console_live = app.workspace_console_for_session(of.id).live();
-    let show_forward = !is_forwarded && console_live.is_some_and(|dest| dest != of.id);
+    let show_forward = !is_forwarded
+        && !one.draft.confirming_stop
+        && !one.draft.ask_back_open
+        && console_live.is_some_and(|dest| dest != of.id);
     let fold_keys = of.clone();
     let close_keys = of.clone();
-    let close_tab_to_first =
-        nav.at_question.is_some() && (count == 1 || one.draft.editing.is_some());
+    let close_tab_to_first = nav.at_question.is_some()
+        && !one.draft.confirming_stop
+        && !one.draft.ask_back_open
+        && (count == 1 || one.draft.editing.is_some());
     let mut head = vec![symbol("ask-symbol", MaterialSymbol::Help, WAITING), about];
     head.push(
         icon_button(
@@ -599,24 +669,31 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
         }),
     );
     head.push(
-        icon_button("ask-close", "Do not answer", 32., MaterialSymbol::Close)
-            .suppress_repeated_activation()
-            .on_press(of.does(Act::Dismiss { from_enter: false }))
-            .on_key(move |press| {
-                if let Some(action) = nav_key_action(&close_keys, nav, press) {
-                    return Some(action);
-                }
-                if !unmodified(press) {
-                    return None;
-                }
-                match press.key {
-                    Key::Enter if !press.repeat => {
-                        Some(close_keys.does(Act::Dismiss { from_enter: true }))
-                    }
-                    Key::Tab if close_tab_to_first => Some(close_keys.focus_option(0)),
-                    _ => None,
-                }
-            }),
+        icon_button(
+            "ask-close",
+            "Tell the agent to stop",
+            32.,
+            MaterialSymbol::Close,
+        )
+        .suppress_repeated_activation()
+        .on_press(of.act_and_focus(Act::StartStopConfirm, FocusAfter::StopConfirm, None))
+        .on_key(move |press| {
+            if let Some(action) = nav_key_action(&close_keys, nav, press) {
+                return Some(action);
+            }
+            if !unmodified(press) {
+                return None;
+            }
+            match press.key {
+                Key::Enter if !press.repeat => Some(close_keys.act_and_focus(
+                    Act::StartStopConfirm,
+                    FocusAfter::StopConfirm,
+                    None,
+                )),
+                Key::Tab if close_tab_to_first => Some(close_keys.focus_option(0)),
+                _ => None,
+            }
+        }),
     );
     let mut all = vec![group(
         "",
@@ -649,7 +726,7 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
             ],
         ));
     }
-    if one.draft.confirming_forward {
+    if one.draft.confirming_forward && !one.draft.confirming_stop && !one.draft.ask_back_open {
         let console_name = console_live
             .and_then(|cid| app.session_display_name(cid))
             .unwrap_or_else(|| "console".to_owned());
@@ -727,11 +804,23 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
         let style = Style::row().height(Length::Px(32.)).gap(4.).shrink(0.);
         all.push(group("", style, names));
     }
-    let (parts, buttons, shortcuts) = match at == count {
-        true => list(one, of),
-        false => question(one, of),
-    };
-    all.extend([body(one, parts), buttons, shortcuts]);
+    if one.draft.confirming_stop {
+        all.push(stop_confirm_bar(one, of));
+        let (parts, _, _) = match at == count {
+            true => list(one, of),
+            false => question(one, of),
+        };
+        all.push(body(one, parts).without_interaction(Some("ask-stop-keep")));
+    } else if one.draft.ask_back_open && at < count {
+        let (parts, footer, shortcuts) = ask_back_view(one, of);
+        all.extend([body(one, parts), footer, shortcuts]);
+    } else {
+        let (parts, buttons, shortcuts) = match at == count {
+            true => list(one, of),
+            false => question(one, of),
+        };
+        all.extend([body(one, parts), buttons, shortcuts]);
+    }
     let name = format!("Question of the agent in {}", session.display_name());
     panel(name, all)
 }
@@ -746,7 +835,8 @@ fn plain_line(content: &str) -> V {
 fn name_of(one: &Waiting, n: usize, of: &Of, shares: bool) -> V {
     let question = &one.questions[n];
     let chosen = one.draft.at == n;
-    let locked = one.draft.editing.is_some();
+    let locked =
+        one.draft.editing.is_some() || one.draft.confirming_stop || one.draft.ask_back_open;
     let done = one.is_answered(n) && !chosen;
     let color = match (chosen, locked) {
         (true, _) => ON_SECONDARY_CONTAINER,
@@ -1014,6 +1104,33 @@ fn shortcut_line(text: &str) -> V {
     stack(0., [once(node)])
 }
 
+fn guarded_word_compact(
+    id: &str,
+    name: &str,
+    what: Act,
+    one: &Waiting,
+    of: &Of,
+    nav: NavCtx,
+    shift_tab_option: Option<usize>,
+) -> V {
+    let handle = one.press_handle(id, || of.goes_from(id, what));
+    let keys = of.clone();
+    word_compact(id, name, 6., of.does(Act::Noop))
+        .on_pointer_input(of.pointer_guard(id.to_owned()))
+        .on_accessible_press(handle)
+        .on_key(move |press| {
+            if let Some(action) = nav_key_action(&keys, nav, press) {
+                return Some(action);
+            }
+            if let Some(option) = shift_tab_option {
+                if shift_only(press) && press.key == Key::Tab {
+                    return Some(keys.focus_option(option));
+                }
+            }
+            None
+        })
+}
+
 fn guarded_word(
     id: &str,
     name: &str,
@@ -1086,10 +1203,15 @@ fn question(one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
     let show_send = count == 1 || question.multiple || has_own;
     let nav = NavCtx::for_waiting(one);
     let last_option = options.checked_sub(1);
-    let mut bottom = Vec::new();
     let has_left_button = editing || at > 0;
+    let mut own_row = vec![own_field(one, of, last_option)];
+    if question.multiple {
+        let chosen = format!("{} chosen", one.draft.picks[at].len());
+        own_row.push(plain_line(&chosen));
+    }
+    let mut bottom = Vec::new();
     if editing {
-        bottom.push(guarded_word(
+        bottom.push(guarded_word_compact(
             "ask-cancel",
             "Cancel",
             Act::CancelEdit,
@@ -1099,7 +1221,7 @@ fn question(one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
             last_option,
         ));
     } else if at > 0 {
-        bottom.push(guarded_word(
+        bottom.push(guarded_word_compact(
             "ask-back",
             "Back",
             Act::Back,
@@ -1109,15 +1231,28 @@ fn question(one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
             last_option,
         ));
     }
-    bottom.push(own_field(
-        one,
-        of,
-        (!has_left_button).then_some(last_option).flatten(),
-    ));
-    if question.multiple {
-        let chosen = format!("{} chosen", one.draft.picks[at].len());
-        bottom.push(plain_line(&chosen));
-    }
+    let ask_first_keys = of.clone();
+    bottom.push(
+        word_compact(
+            "ask-first",
+            "Ask the agent first",
+            6.,
+            of.act_and_focus(Act::StartAskBack, FocusAfter::AskBack, None),
+        )
+        .on_key(move |press| {
+            if let Some(action) = nav_key_action(&ask_first_keys, nav, press) {
+                return Some(action);
+            }
+            if shift_only(press) && press.key == Key::Tab && !has_left_button {
+                if let Some(opt) = last_option {
+                    return Some(ask_first_keys.focus_option(opt));
+                }
+            }
+            (unmodified(press) && !press.repeat && press.key == Key::Enter)
+                .then(|| ask_first_keys.act_and_focus(Act::StartAskBack, FocusAfter::AskBack, None))
+        }),
+    );
+    bottom.push(group("", Style::default().grow(1.), []));
     if show_send {
         let label = match (count == 1, editing, question.multiple) {
             (true, _, _) => "Answer",
@@ -1126,14 +1261,16 @@ fn question(one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
             (false, true, false) => "Use",
             (false, false, false) => "Use",
         };
-        // On a 320 px Inspector, Back/Cancel + own input + chosen + Enter + Next
-        // would crush `ask-own` to 0 px on one row (dropping it from Tab order).
-        // Omit the redundant "Enter" hint (the shortcut line below already names
-        // it) when all five controls share the footer row.
-        if !(has_left_button && question.multiple) {
-            bottom.push(plain_line("Enter"));
-        }
-        bottom.push(send(one, one.is_answered(at), label, of, false, 0, nav));
+        bottom.push(send_padded(
+            one,
+            one.is_answered(at),
+            label,
+            10.,
+            of,
+            false,
+            0,
+            nav,
+        ));
     }
 
     let shortcuts = match (question.multiple, count == 1, editing, is_last) {
@@ -1166,8 +1303,299 @@ fn question(one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
 
     (
         vec![stack(2., head), choices],
-        buttons(bottom),
+        stack(
+            4.,
+            [
+                buttons(own_row),
+                group(
+                    "",
+                    Style::row().align(Align::Center).gap(4.).shrink(0.),
+                    bottom,
+                ),
+            ],
+        ),
         shortcut_line(&shortcuts),
+    )
+}
+
+/// The **Tell the agent to stop?** confirmation bar (#537).
+fn stop_confirm_bar(one: &Waiting, of: &Of) -> V {
+    let seq = one.draft.confirm_stop_seq;
+    let swallow = |of: &Of, press: &KeyPress| {
+        if matches!(press.key, Key::Enter | Key::Space) && (press.repeat || !unmodified(press)) {
+            return Some(of.does(Act::Noop));
+        }
+        if unmodified(press) {
+            match &press.key {
+                Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight => {
+                    return Some(of.does(Act::Noop));
+                }
+                Key::Character(t) if matches!(t.as_str(), "1" | "2" | "3" | "4") => {
+                    return Some(of.does(Act::Noop));
+                }
+                _ => {}
+            }
+        }
+        None
+    };
+    let keep_keys = of.clone();
+    let keep_btn = word(
+        "ask-stop-keep",
+        "Keep the question",
+        of.act_and_focus(Act::CancelStopConfirm, FocusAfter::AfterStopCancel, None),
+    )
+    .on_key(move |press| {
+        if let Some(action) = swallow(&keep_keys, press) {
+            return Some(action);
+        }
+        if !unmodified(press) {
+            return None;
+        }
+        match press.key {
+            Key::Escape => Some(keep_keys.act_and_focus(
+                Act::CancelStopConfirm,
+                FocusAfter::AfterStopCancel,
+                None,
+            )),
+            Key::Enter if !press.repeat => Some(keep_keys.act_and_focus(
+                Act::CancelStopConfirm,
+                FocusAfter::AfterStopCancel,
+                None,
+            )),
+            _ => None,
+        }
+    });
+    let confirm_keys = of.clone();
+    let confirm_btn = word_fill(
+        "ask-stop-confirm",
+        "Tell it to stop",
+        of.does(Act::ConfirmStop { seq, key: None }),
+    )
+    .on_key(move |press| {
+        if let Some(action) = swallow(&confirm_keys, press) {
+            return Some(action);
+        }
+        if !unmodified(press) {
+            return None;
+        }
+        match press.key {
+            Key::Escape => Some(confirm_keys.act_and_focus(
+                Act::CancelStopConfirm,
+                FocusAfter::AfterStopCancel,
+                None,
+            )),
+            Key::Enter if !press.repeat => Some(confirm_keys.does(Act::ConfirmStop {
+                seq,
+                key: Some(RepeatKey::Enter),
+            })),
+            _ => None,
+        }
+    });
+    let bar_style = Style::column()
+        .background(DIALOG)
+        .border(1., WAITING)
+        .radius(12.)
+        .padding(10.)
+        .gap(8.)
+        .shrink(0.);
+    let actions = row(
+        6.,
+        [
+            group("", Style::default().grow(1.), []),
+            keep_btn,
+            confirm_btn,
+        ],
+    );
+    View::new(
+        Node::new(Role::Group, "Tell the agent to stop?")
+            .id("ask-stop-bar")
+            .styled(bar_style)
+            .shrink_to_fit_width(),
+    )
+    .children([
+        medium("Tell the agent to stop?", 13., ON_SURFACE),
+        plain(
+            "It ends its turn and waits for you. It does not choose by itself.",
+            12.,
+            ON_SURFACE_VARIANT,
+        ),
+        actions,
+    ])
+}
+
+/// The **Ask the agent first** clarification input view (#537).
+fn ask_back_view(one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
+    let at = one.draft.at;
+    let question = &one.questions[at];
+    let seq = one.draft.ask_back_seq;
+    let text = one.ask_back_text_at(at);
+    let ready = !text.trim().is_empty();
+
+    let asks = Node::new(Role::Text, question.text.as_str())
+        .id("ask-question")
+        .text_spans(vec![TextSpan::new(question.text.as_str())])
+        .styled(type_style(15., ON_SURFACE, UI_FONT_FAMILY).font_weight(500))
+        .shrink_to_fit_width();
+    let head = stack(
+        4.,
+        [
+            once(asks),
+            plain(
+                "What do you want to know? The agent explains and asks again.",
+                12.,
+                ON_SURFACE_VARIANT,
+            ),
+        ],
+    );
+
+    let input_style = type_style(13., ON_SURFACE, UI_FONT_FAMILY)
+        .height(Length::Px(24.))
+        .grow(1.)
+        .width(Length::Px(0.));
+    let input_node = focusable(Role::TextInput, "Ask the agent first", input_style)
+        .id("ask-back-input")
+        .text(text);
+    let typed = of.clone();
+    let keys = of.clone();
+    let input = View::new(input_node)
+        .on_input(move |t| typed.does(Act::AskBackText(t.clone())))
+        .on_key(move |press| {
+            keys.clear_pending_pointer();
+            if press.repeat && press.key == Key::Enter {
+                return Some(keys.does(Act::Noop));
+            }
+            if !unmodified(press) {
+                return None;
+            }
+            match press.key {
+                Key::Escape => {
+                    Some(keys.act_and_focus(Act::CancelAskBack, FocusAfter::AskFirstButton, None))
+                }
+                Key::Enter if ready => Some(keys.does(Act::SendAskBack {
+                    seq,
+                    key: Some(RepeatKey::Enter),
+                })),
+                Key::Enter => Some(keys.does(Act::Noop)),
+                _ => None,
+            }
+        })
+        .text_input_placeholder("What do you mean by …?", ON_SURFACE_VARIANT)
+        .center_single_line_text();
+    let field_style = Style::row()
+        .grow(1.)
+        .width(Length::Px(0.))
+        .height(Length::Px(34.))
+        .radius(17.)
+        .border(1., OUTLINE)
+        .align(Align::Center)
+        .background(SURFACE_LOWEST)
+        .clip(true);
+    let field = View::new(
+        Node::new(Role::Group, "")
+            .styled(field_style)
+            .shrink_to_fit_width(),
+    )
+    .children([pad(14.), input, pad(14.)]);
+
+    let back_keys = of.clone();
+    let back_btn = word(
+        "ask-back-cancel",
+        "Back to the choices",
+        of.act_and_focus(Act::CancelAskBack, FocusAfter::AskFirstButton, None),
+    )
+    .on_key(move |press| {
+        if matches!(press.key, Key::Enter | Key::Space) && (press.repeat || !unmodified(press)) {
+            return Some(back_keys.does(Act::Noop));
+        }
+        if !unmodified(press) {
+            return None;
+        }
+        match &press.key {
+            Key::Escape => {
+                Some(back_keys.act_and_focus(Act::CancelAskBack, FocusAfter::AskFirstButton, None))
+            }
+            Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight => {
+                Some(back_keys.does(Act::Noop))
+            }
+            Key::Character(t) if matches!(t.as_str(), "1" | "2" | "3" | "4") => {
+                Some(back_keys.does(Act::Noop))
+            }
+            _ => None,
+        }
+    });
+
+    let (fill, ink) = match ready {
+        true => (PRIMARY, SURFACE_LOWEST),
+        false => (SURFACE_HIGH, ON_SURFACE_VARIANT),
+    };
+    let send_style = Style::row()
+        .height(Length::Px(32.))
+        .radius(16.)
+        .align(Align::Center)
+        .background(fill)
+        .state_layer(ink);
+    let send_node = focusable(Role::Button, "Ask", send_style)
+        .id("ask-back-send")
+        .disabled(!ready);
+    let send_view = View::new(send_node).children([pad(14.), medium("Ask", 13., ink), pad(14.)]);
+    let send_btn = match ready {
+        true => {
+            let send_keys = of.clone();
+            send_view
+                .cursor(CursorStyle::Pointer)
+                .suppress_repeated_activation()
+                .on_press(of.does(Act::SendAskBack { seq, key: None }))
+                .on_key(move |press| {
+                    if matches!(press.key, Key::Enter | Key::Space)
+                        && (press.repeat || !unmodified(press))
+                    {
+                        return Some(send_keys.does(Act::Noop));
+                    }
+                    if !unmodified(press) {
+                        return None;
+                    }
+                    match &press.key {
+                        Key::Escape => Some(send_keys.act_and_focus(
+                            Act::CancelAskBack,
+                            FocusAfter::AskFirstButton,
+                            None,
+                        )),
+                        Key::Enter if !press.repeat => Some(send_keys.does(Act::SendAskBack {
+                            seq,
+                            key: Some(RepeatKey::Enter),
+                        })),
+                        Key::Space if !press.repeat => Some(send_keys.does(Act::SendAskBack {
+                            seq,
+                            key: Some(RepeatKey::Space),
+                        })),
+                        Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight => {
+                            Some(send_keys.does(Act::Noop))
+                        }
+                        Key::Character(t) if matches!(t.as_str(), "1" | "2" | "3" | "4") => {
+                            Some(send_keys.does(Act::Noop))
+                        }
+                        _ => None,
+                    }
+                })
+        }
+        false => send_view,
+    };
+
+    let footer = stack(
+        6.,
+        [
+            buttons(vec![field]),
+            buttons(vec![
+                back_btn,
+                group("", Style::default().grow(1.), []),
+                send_btn,
+            ]),
+        ],
+    );
+    (
+        vec![head],
+        footer,
+        shortcut_line("Enter Ask · Esc Back to the choices"),
     )
 }
 
@@ -1190,6 +1618,20 @@ fn send(
     review_rows: usize,
     nav: NavCtx,
 ) -> V {
+    send_padded(one, ready, label, 14., of, in_review, review_rows, nav)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_padded(
+    one: &Waiting,
+    ready: bool,
+    label: &str,
+    padding: f32,
+    of: &Of,
+    in_review: bool,
+    review_rows: usize,
+    nav: NavCtx,
+) -> V {
     let (fill, ink) = match ready {
         true => (PRIMARY, SURFACE_LOWEST),
         false => (SURFACE_HIGH, ON_SURFACE_VARIANT),
@@ -1203,7 +1645,7 @@ fn send(
     let node = focusable(Role::Button, label, style)
         .id("ask-send")
         .disabled(!ready);
-    let view = View::new(node).children([pad(14.), medium(label, 13., ink), pad(14.)]);
+    let view = View::new(node).children([pad(padding), medium(label, 13., ink), pad(padding)]);
     match ready {
         true => {
             let handle = one.press_handle("ask-send", || {
@@ -1278,8 +1720,8 @@ fn own_field(one: &Waiting, of: &Of, shift_tab_option: Option<usize>) -> V {
     let style = Style::row()
         .grow(1.)
         .width(Length::Px(0.))
-        .height(Length::Px(36.))
-        .radius(18.)
+        .height(Length::Px(34.))
+        .radius(17.)
         .border(1., OUTLINE)
         .align(Align::Center)
         .background(SURFACE_LOWEST)
@@ -1589,6 +2031,29 @@ fn answered(said: &str) -> V {
     );
     let node = Node::new(Role::Status, text);
     frame(node, "ask-answered", 10., vec![line])
+}
+
+/// Brief non-answer note shown after `asked_back` or `stopped` (#537).
+fn outcome_note(outcome: Outcome) -> V {
+    let text = match outcome {
+        Outcome::AskedBack => "Your question went to the agent. It explains and asks again.",
+        Outcome::Stopped => "The agent was told to stop and wait for you.",
+    };
+    let style = Style::column()
+        .background(SECONDARY_CONTAINER)
+        .radius(10.)
+        .padding(10.)
+        .shrink(0.);
+    View::new(
+        Node::new(Role::Status, text)
+            .id("ask-outcome")
+            .styled(style)
+            .shrink_to_fit_width(),
+    )
+    .children([wrapped(
+        text,
+        type_style(12.5, ON_SECONDARY_CONTAINER, UI_FONT_FAMILY),
+    )])
 }
 
 /// Compact read-only waiting strip shown on the origin tab while its question
