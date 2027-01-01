@@ -820,7 +820,7 @@ fn save_ids(
         }
     };
     let at = |desks: &[&Value]| places(status, desks);
-    save_ids_at(
+    save_ids_keeping(
         status,
         file,
         &at,
@@ -828,6 +828,7 @@ fn save_ids(
         table,
         &claude_session::process_args,
         claude_session::starts(),
+        false,
     )
 }
 
@@ -835,6 +836,7 @@ fn save_ids(
 /// (`at`), where its session files are, what the arguments of a process are and
 /// when it started.
 /// A Claude session without a place is among the names that come back.
+#[cfg(test)]
 pub(crate) fn save_ids_at(
     status: &DaemonStatus,
     file: &Path,
@@ -843,6 +845,36 @@ pub(crate) fn save_ids_at(
     table: Table,
     args: &dyn Fn(u32) -> Vec<String>,
     starts: Starts,
+) -> Result<Vec<String>, String> {
+    save_ids_keeping(status, file, at, sessions_dir, table, args, starts, false)
+}
+
+/// As [`save_ids_at`], keeping any existing `session_name` when `follow`
+/// returns `None` (used by `move_in`, which never drops a name from the old
+/// app's file).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_ids_at_keeping_names(
+    status: &DaemonStatus,
+    file: &Path,
+    at: &dyn Fn(&[&Value]) -> HashMap<SessionId, Place>,
+    sessions_dir: &dyn Fn(&crate::profiles::Binding) -> Option<PathBuf>,
+    table: Table,
+    args: &dyn Fn(u32) -> Vec<String>,
+    starts: Starts,
+) -> Result<Vec<String>, String> {
+    save_ids_keeping(status, file, at, sessions_dir, table, args, starts, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_ids_keeping(
+    status: &DaemonStatus,
+    file: &Path,
+    at: &dyn Fn(&[&Value]) -> HashMap<SessionId, Place>,
+    sessions_dir: &dyn Fn(&crate::profiles::Binding) -> Option<PathBuf>,
+    table: Table,
+    args: &dyn Fn(u32) -> Vec<String>,
+    starts: Starts,
+    keep_existing_name: bool,
 ) -> Result<Vec<String>, String> {
     let failed = |e: &dyn std::fmt::Display| format!("cannot use {}: {e}", file.display());
     // Through a link, so that the link stays one.
@@ -979,7 +1011,8 @@ pub(crate) fn save_ids_at(
             tab["claude_session_id"] = claude.id.clone().into();
             changed = true;
         }
-        changed |= crate::pane_name::apply_saved_for(tab, claude, held.as_deref());
+        changed |=
+            crate::pane_name::apply_saved_with(tab, claude, held.as_deref(), keep_existing_name);
     }
     name_the_doubles(&saved, &mut missing);
     if changed {

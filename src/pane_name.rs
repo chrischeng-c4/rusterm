@@ -252,10 +252,23 @@ pub(crate) fn apply_saved(tab: &mut Value, claude: &ClaudeSessionInfo) -> bool {
 
 /// As [`apply_saved`], with `held_id` being the conversation id the tab held
 /// before this look (used by `save_ids_at` after updating the id).
+#[cfg(test)]
 pub(crate) fn apply_saved_for(
     tab: &mut Value,
     claude: &ClaudeSessionInfo,
     held_id: Option<&str>,
+) -> bool {
+    apply_saved_with(tab, claude, held_id, false)
+}
+
+/// As [`apply_saved_for`], optionally keeping an existing `session_name` when
+/// `follow` returns `None` (used by `move_in`, which never drops a name from
+/// the old app's file).
+pub(crate) fn apply_saved_with(
+    tab: &mut Value,
+    claude: &ClaudeSessionInfo,
+    held_id: Option<&str>,
+    keep_existing_name: bool,
 ) -> bool {
     let here = tab["named_here"] == true;
     let seen = serde_json::from_value::<ClaudeName>(tab["claude_name"].clone()).ok();
@@ -287,6 +300,7 @@ pub(crate) fn apply_saved_for(
                 changed = true;
             }
         }
+        None if keep_existing_name => {}
         None => {
             if let Some(obj) = tab.as_object_mut() {
                 changed |= obj.remove("session_name").is_some_and(|v| !v.is_null());

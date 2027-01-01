@@ -2885,7 +2885,7 @@ fn counts(saved: &Saved) -> (usize, usize) {
     (with.len(), without.len())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn save_move_ids(
     status: &DaemonStatus,
     file: &Path,
@@ -2895,7 +2895,15 @@ fn save_move_ids(
     args: &dyn Fn(u32) -> Vec<String>,
     starts: crate::claude_session::Starts,
 ) -> Result<Vec<String>, String> {
-    crate::claude_scan::save_ids_at(status, file, at, sessions_dir, table, args, starts)
+    crate::claude_scan::save_ids_at_keeping_names(
+        status,
+        file,
+        at,
+        sessions_dir,
+        table,
+        args,
+        starts,
+    )
 }
 
 fn folder_name(folder: &Path) -> String {
@@ -3846,8 +3854,7 @@ mod tests {
             Arc::new(|_| Some(0)),
         );
         assert_eq!(res, Ok(Vec::new()));
-        let after: serde_json::Value =
-            serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        let after: serde_json::Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
         let tab = &after["workspaces"][0]["tabs"][0];
         assert_eq!(tab["claude_session_id"], "new-conv");
         assert_eq!(
