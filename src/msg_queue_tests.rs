@@ -3315,3 +3315,554 @@ fn issue_540_not_shown_holds_queue_so_next_message_is_not_sent_behind_it() {
     )
     .is_none());
 }
+
+#[test]
+fn queue_560_retry_backoff_grows_even_when_box_check_says_empty_and_resets() {
+    let now = Instant::now();
+    let mut q = MsgQueue::default();
+    q.enqueue(sample(1, "t1", Some(1), "first")).unwrap();
+    let msg = start_next(&mut q, "t1", idle_claude(), now).unwrap();
+
+    // First refusal -> 2 s.
+    q.apply_event(
+        "t1",
+        StepEvent::Delivered {
+            msg_id: msg.id,
+            delivered: false,
+            retryable: true,
+            unclear: false,
+            reason: Some("blocked".to_owned()),
+            to_session_id: Some(10),
+            reply_json: serde_json::json!({}),
+        },
+        idle_claude(),
+        now,
+    );
+    let mut t = now;
+    let mut observed = Vec::new();
+    for expected in [4u64, 8, 16, 30, 30] {
+        t = q.next_wake_at().unwrap();
+        let effs = q.apply_event("t1", StepEvent::Tick, idle_claude(), t);
+        assert_eq!(effs, vec![StepEffect::CheckBox]);
+        // Box check disagrees and says Empty -> Saving -> HandingOver -> delivery refuses again.
+        q.apply_event(
+            "t1",
+            StepEvent::BoxChecked {
+                result: BoxCheck::Empty,
+            },
+            idle_claude(),
+            t,
+        );
+        q.apply_event(
+            "t1",
+            StepEvent::Saved {
+                msg_id: msg.id,
+                result: Ok(()),
+            },
+            idle_claude(),
+            t,
+        );
+        q.apply_event(
+            "t1",
+            StepEvent::Delivered {
+                msg_id: msg.id,
+                delivered: false,
+                retryable: true,
+                unclear: false,
+                reason: Some("blocked".to_owned()),
+                to_session_id: Some(10),
+                reply_json: serde_json::json!({}),
+            },
+            idle_claude(),
+            t,
+        );
+        let Phase::Retry { delay, .. } = q.phase_of("t1") else {
+            panic!("expected Retry");
+        };
+        observed.push(delay.as_secs());
+        assert_eq!(delay.as_secs(), expected);
+    }
+    assert_eq!(observed, vec![4, 8, 16, 30, 30]);
+
+    // Reset 1: agent works in between -> starts again at 2 s.
+    let busy = TabState {
+        status: Status::Running,
+        ..idle_claude()
+    };
+    q.apply_event("t1", StepEvent::Tick, busy, t + Duration::from_secs(1));
+    assert_eq!(q.phase_of("t1"), Phase::Ready);
+    let msg = start_next(&mut q, "t1", idle_claude(), t + Duration::from_secs(2)).unwrap();
+    q.apply_event(
+        "t1",
+        StepEvent::Delivered {
+            msg_id: msg.id,
+            delivered: false,
+            retryable: true,
+            unclear: false,
+            reason: Some("blocked".to_owned()),
+            to_session_id: Some(10),
+            reply_json: serde_json::json!({}),
+        },
+        idle_claude(),
+        t + Duration::from_secs(2),
+    );
+    let Phase::Retry { delay, .. } = q.phase_of("t1") else {
+        panic!("expected Retry");
+    };
+    assert_eq!(delay, RETRY_DELAY);
+
+    // Grow to 4 s, then Reset 2: another message becomes first in line (withdraw #1).
+    let t2 = q.next_wake_at().unwrap();
+    q.apply_event("t1", StepEvent::Tick, idle_claude(), t2);
+    q.enqueue(sample(2, "t1", Some(1), "second")).unwrap();
+    q.withdraw(1, Some(1)).unwrap();
+    let msg2 = start_next(&mut q, "t1", idle_claude(), t2).unwrap();
+    assert_eq!(msg2.id, 2);
+    q.apply_event(
+        "t1",
+        StepEvent::Delivered {
+            msg_id: msg2.id,
+            delivered: false,
+            retryable: true,
+            unclear: false,
+            reason: Some("blocked".to_owned()),
+            to_session_id: Some(10),
+            reply_json: serde_json::json!({}),
+        },
+        idle_claude(),
+        t2,
+    );
+    let Phase::Retry { delay, .. } = q.phase_of("t1") else {
+        panic!("expected Retry");
+    };
+    assert_eq!(delay, RETRY_DELAY);
+
+    // Grow to 4 s, then Reset 3: message #2 is handed over -> #3 starts at 2 s.
+    let t3 = q.next_wake_at().unwrap();
+    q.apply_event("t1", StepEvent::Tick, idle_claude(), t3);
+    q.enqueue(sample(3, "t1", Some(1), "third")).unwrap();
+    q.apply_event(
+        "t1",
+        StepEvent::BoxChecked {
+            result: BoxCheck::Empty,
+        },
+        idle_claude(),
+        t3,
+    );
+    q.apply_event(
+        "t1",
+        StepEvent::Saved {
+            msg_id: 2,
+            result: Ok(()),
+        },
+        idle_claude(),
+        t3,
+    );
+    q.apply_event(
+        "t1",
+        StepEvent::Delivered {
+            msg_id: 2,
+            delivered: true,
+            retryable: false,
+            unclear: false,
+            reason: None,
+            to_session_id: Some(10),
+            reply_json: serde_json::json!({}),
+        },
+        idle_claude(),
+        t3,
+    );
+    q.apply_event("t1", StepEvent::Tick, busy, t3);
+    let msg3 = start_next(&mut q, "t1", idle_claude(), t3).unwrap();
+    assert_eq!(msg3.id, 3);
+    q.apply_event(
+        "t1",
+        StepEvent::Delivered {
+            msg_id: 3,
+            delivered: false,
+            retryable: true,
+            unclear: false,
+            reason: Some("blocked".to_owned()),
+            to_session_id: Some(10),
+            reply_json: serde_json::json!({}),
+        },
+        idle_claude(),
+        t3,
+    );
+    let Phase::Retry { delay, .. } = q.phase_of("t1") else {
+        panic!("expected Retry");
+    };
+    assert_eq!(delay, RETRY_DELAY);
+}
+
+#[test]
+fn queue_560_read_box_state_matches_delivery_table_for_codex_and_agy() {
+    #[path = "../tests/support/fake_codex.rs"]
+    mod fake_codex;
+    use crate::deliver::fake_agy::FakeAgy;
+    use crate::terminal::snapshot_from_vt;
+    use fake_codex::FakeCodex;
+
+    let mut codex_empty = FakeCodex::default();
+    let mut codex_draft = FakeCodex::default();
+    codex_draft.key(b"mine");
+    let mut codex_shell = FakeCodex::default();
+    codex_shell.key(b"!");
+    let codex_page = FakeCodex {
+        page: true,
+        ..FakeCodex::default()
+    };
+    let codex_menu = FakeCodex {
+        menu_stays: true,
+        ..FakeCodex::default()
+    };
+    let codex_no_paste = format!("{}\x1b[?2004l", codex_empty.screen());
+
+    for (name, screen, expected) in [
+        ("codex empty", codex_empty.screen(), BoxCheck::Empty),
+        ("codex draft", codex_draft.screen(), BoxCheck::HasDraft),
+        ("codex shell", codex_shell.screen(), BoxCheck::HasDraft),
+        ("codex page", codex_page.screen(), BoxCheck::Unreadable),
+        ("codex menu", codex_menu.screen(), BoxCheck::HasDraft),
+        ("codex no paste", codex_no_paste, BoxCheck::Unreadable),
+    ] {
+        let snap = snapshot_from_vt(100, 40, screen.as_bytes());
+        assert_eq!(read_box_state(Program::Codex, &snap), expected, "{name}");
+    }
+
+    let mut agy_empty = FakeAgy::default();
+    let mut agy_draft = FakeAgy::default();
+    agy_draft.key(b"mine");
+    let mut agy_shell = FakeAgy::default();
+    agy_shell.key(b"!");
+    let mut agy_survey = FakeAgy::default();
+    agy_survey.survey = true;
+    let agy_no_paste = format!("{}\x1b[?2004l", agy_empty.screen());
+
+    for (name, screen, expected) in [
+        ("agy empty", agy_empty.screen(), BoxCheck::Empty),
+        ("agy draft", agy_draft.screen(), BoxCheck::HasDraft),
+        ("agy shell", agy_shell.screen(), BoxCheck::HasDraft),
+        ("agy survey", agy_survey.screen(), BoxCheck::Unreadable),
+        ("agy no paste", agy_no_paste, BoxCheck::Unreadable),
+    ] {
+        let snap = snapshot_from_vt(100, 40, screen.as_bytes());
+        assert_eq!(read_box_state(Program::Agy, &snap), expected, "{name}");
+    }
+    codex_empty.page = false;
+    agy_empty.survey = false;
+}
+
+#[test]
+fn queue_560_msg_history_records_and_clears_queued_reason() {
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-hist-560".to_owned();
+    session.live = Some(10);
+    session.program = Program::Agy;
+    session.reported = true;
+    session.status = Status::Idle;
+    let rusterm = crate::resume_guard::tests::rusterm(vec![session]);
+    let (_harness, state, sessions) = crate::resume_guard::tests::open(rusterm, None);
+
+    let msg_id = crate::keep_message(crate::MsgRecord {
+        profile_id: "default".to_owned(),
+        id: 0,
+        from_session_id: Some(1),
+        from_label: "sender".to_owned(),
+        tab_id: "tab-hist-560".to_owned(),
+        to_session_id: Some(10),
+        workspace: "ws".to_owned(),
+        message: "hello".to_owned(),
+        status: "queued".to_owned(),
+        reason: None,
+    });
+    let mut msg = sample(msg_id, "tab-hist-560", Some(1), "hello");
+    msg.expected_program = ProgramKind::Agy;
+    let now = Instant::now();
+    let blocked_reason = deliver::Answer::Not {
+        why: deliver::Why::NotDrawn,
+        stashed: false,
+    }
+    .reason()
+    .unwrap();
+    let tab_state = TabState {
+        exists: true,
+        program: Program::Agy,
+        reported: true,
+        status: Status::Idle,
+        exited: false,
+        live: Some(10),
+    };
+    state.1.update(|r| {
+        r.msg_queue.enqueue(msg.clone()).unwrap();
+        let effs = r.msg_queue.apply_event("tab-hist-560", StepEvent::Tick, tab_state, now);
+        assert!(effs.iter().any(|e| matches!(e, StepEffect::SaveForHandover(_))));
+        let effs = r.msg_queue.apply_event(
+            "tab-hist-560",
+            StepEvent::Saved {
+                msg_id,
+                result: Ok(()),
+            },
+            tab_state,
+            now,
+        );
+        assert!(effs.iter().any(|e| matches!(e, StepEffect::StartDelivery(_))));
+        let effs = r.msg_queue.apply_event(
+            "tab-hist-560",
+            StepEvent::Delivered {
+                msg_id,
+                delivered: false,
+                retryable: true,
+                unclear: false,
+                reason: Some(blocked_reason.clone()),
+                to_session_id: Some(10),
+                reply_json: serde_json::json!({}),
+            },
+            tab_state,
+            now,
+        );
+        r.execute_queue_effects("tab-hist-560", effs, tab_state, &sessions, now);
+    });
+    let entry = || {
+        crate::msg_hub()
+            .lock()
+            .unwrap()
+            .history
+            .iter()
+            .find(|r| r.id == msg_id)
+            .map(|r| (r.status.clone(), r.reason.clone()))
+            .unwrap()
+    };
+    assert_eq!(entry(), ("queued".to_owned(), Some(blocked_reason)));
+
+    // When the agent starts working, Retry transitions to Ready and clears the obstacle reason.
+    state.1.update(|r| {
+        let (_, ws, idx) = r.place_of("tab-hist-560").unwrap();
+        r.workspaces[ws].sessions[idx].status = Status::Running;
+        r.move_queued_messages(&sessions);
+    });
+    assert_eq!(entry(), ("queued".to_owned(), None));
+}
+
+#[test]
+fn queue_560_two_messages_behind_draft_arrive_in_order_once() {
+    use crate::deliver::fake_agy::FakeAgy;
+    use crate::terminal::{program_status_from_vt, snapshot_from_vt};
+
+    struct DraftAgyTransport {
+        agy: Mutex<FakeAgy>,
+        typed: std::sync::atomic::AtomicU64,
+    }
+
+    impl SessionTransport for DraftAgyTransport {
+        fn write_user(&self, bytes: &[u8]) -> std::io::Result<()> {
+            self.typed.fetch_add(1, Ordering::AcqRel);
+            self.agy.lock().unwrap().key(bytes);
+            Ok(())
+        }
+        fn send_control_input(&self, _: &str, _: bool) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn resize(&self, _: u16, _: u16, _: u16, _: u16) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn scroll(&self, _: i32) {}
+        fn scroll_to_bottom(&self) {}
+        fn snapshot(&self) -> Arc<Snapshot> {
+            let agy = self.agy.lock().unwrap();
+            Arc::new(snapshot_from_vt(agy.columns as u16, 30, agy.screen().as_bytes()))
+        }
+        fn fresh_snapshot(&self) -> std::io::Result<Arc<Snapshot>> {
+            Ok(self.snapshot())
+        }
+        fn tail_lines(&self, _: usize) -> Vec<String> {
+            Vec::new()
+        }
+        fn text_between(&self, _: crate::terminal::Position, _: crate::terminal::Position) -> String {
+            String::new()
+        }
+        fn copy_between(&self, _: crate::terminal::Position, _: crate::terminal::Position, done: CopyDone) {
+            done(Some(String::new()));
+        }
+        fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
+            let agy = self.agy.lock().unwrap();
+            (None, program_status_from_vt(agy.screen().as_bytes()))
+        }
+        fn acknowledge_status(&self) {}
+        fn prompt(&self) -> Prompt {
+            Prompt::Busy
+        }
+        fn type_at_prompt(&self, _: &str) -> std::io::Result<Prompt> {
+            Ok(Prompt::Busy)
+        }
+        fn pid(&self) -> Option<u32> {
+            None
+        }
+        fn terminate(&self) {}
+        fn wait(&self) {}
+        fn user_input_seq(&self) -> u64 {
+            self.typed.load(Ordering::Acquire)
+        }
+        fn user_keys(&self) -> u64 {
+            0
+        }
+        fn note_user_key(&self) {}
+        fn search(&self, _: &str, done: SearchDone) {
+            done(Some(Vec::new()));
+        }
+        fn scroll_to_match(&self, _: &str, _: SearchMatch) -> Option<SearchMatch> {
+            None
+        }
+        fn clear_scrollback(&self) -> bool {
+            false
+        }
+        fn follow_match(&self, _: &str, _: SearchMatch, done: FollowDone) {
+            done(None);
+        }
+        fn clear_later(&self, done: ClearDone) {
+            done(false);
+        }
+        fn write_checked(&self, _: usize, _: MakeSteps, done: SentDone) -> std::io::Result<()> {
+            done(false);
+            Ok(())
+        }
+        fn deliver(&self, message: deliver::Message) -> deliver::Answer {
+            struct Handle<'a>(&'a DraftAgyTransport);
+            impl deliver::Tab for Handle<'_> {
+                fn look(&mut self) -> std::io::Result<crate::transport::Now> {
+                    let (exit, status) = self.0.program_status();
+                    Ok(crate::transport::Now {
+                        screen: self.0.snapshot(),
+                        exit,
+                        status,
+                        typed: self.0.user_input_seq(),
+                    })
+                }
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+                    self.0.write_user(bytes)
+                }
+                fn pause(&mut self, d: Duration) -> std::io::Result<()> {
+                    std::thread::sleep(d);
+                    Ok(())
+                }
+                fn now(&self) -> Instant {
+                    Instant::now()
+                }
+                fn half_written(&self) -> bool {
+                    false
+                }
+                fn at_prompt(&mut self) -> bool {
+                    false
+                }
+                fn to_bottom(&mut self) {}
+                fn front_job(&mut self) -> Option<u32> {
+                    Some(0)
+                }
+                fn front(&mut self) -> deliver::agent::Front {
+                    deliver::agent::Front::Other
+                }
+            }
+            deliver::try_now(&mut Handle(self), &message)
+        }
+        fn hold_input(&self, _: Hold) {}
+        fn drop_input(&self) {}
+        fn flush(&self, _: Instant) -> bool {
+            true
+        }
+        fn logical_line(&self, _: usize) -> Option<LogicalLine> {
+            None
+        }
+        fn set_shown(&self, _: bool) {}
+        fn sync_state(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn is_current(&self) -> bool {
+            true
+        }
+    }
+
+    let mut agy = FakeAgy::default();
+    agy.key(b"draft");
+    let transport = Arc::new(DraftAgyTransport {
+        agy: Mutex::new(agy),
+        typed: std::sync::atomic::AtomicU64::new(0),
+    });
+
+    let mut session = crate::resume_guard::tests::tab(None, None);
+    session.tab_id = "tab-two-560".to_owned();
+    session.live = Some(10);
+    session.program = Program::Agy;
+    session.reported = true;
+    session.status = Status::Idle;
+    let rusterm = crate::resume_guard::tests::rusterm(vec![session]);
+    let woke = Arc::new(AtomicUsize::new(0));
+    let woke_tx = Arc::clone(&woke);
+    let (mut harness, state, sessions) =
+        crate::resume_guard::tests::open_with(rusterm, None, move |cx, state| {
+            let (tx, rx) = cx.channel();
+            cx.receive(rx, move |told| {
+                if matches!(told, Told::TextsAreLate) {
+                    woke_tx.fetch_add(1, Ordering::AcqRel);
+                }
+            });
+            state.1.update(|r| r.starts.tx = Some(tx));
+        });
+    sessions.insert_test_transport(
+        10,
+        "tab-two-560",
+        Arc::clone(&transport) as Arc<dyn SessionTransport>,
+    );
+
+    let mut m1 = sample(1, "tab-two-560", Some(1), "one");
+    m1.expected_program = ProgramKind::Agy;
+    let mut m2 = sample(2, "tab-two-560", Some(1), "two");
+    m2.expected_program = ProgramKind::Agy;
+    state.1.update(|r| {
+        r.msg_queue.enqueue(m1).unwrap();
+        r.msg_queue.enqueue(m2).unwrap();
+        r.msg_queue.tabs.get_mut("tab-two-560").unwrap().phase = Phase::Retry {
+            at: Instant::now() - Duration::from_secs(1),
+            reason: RetryReason::Blocked,
+            delay: RETRY_DELAY,
+        };
+        r.move_queued_messages(&sessions);
+    });
+    harness.take_wake(Duration::from_millis(50));
+    state.1.update(|r| r.move_queued_messages(&sessions));
+    assert!(transport.agy.lock().unwrap().sent.is_empty());
+
+    // Delete the draft and let the queue retry.
+    transport.agy.lock().unwrap().key(b"\x7f\x7f\x7f\x7f\x7f");
+    state.1.update(|r| {
+        if let Phase::Retry { at, .. } = &mut r.msg_queue.tabs.get_mut("tab-two-560").unwrap().phase
+        {
+            *at = Instant::now() - Duration::from_secs(1);
+        }
+        r.move_queued_messages(&sessions);
+    });
+
+    let wait_until = Instant::now() + Duration::from_secs(10);
+    while transport.agy.lock().unwrap().sent.is_empty() && Instant::now() < wait_until {
+        harness.take_wake(Duration::from_millis(20));
+        state.1.update(|r| r.move_queued_messages(&sessions));
+    }
+    assert_eq!(transport.agy.lock().unwrap().sent.len(), 1);
+    // Simulate turn completion -> idle for the second message.
+    transport.agy.lock().unwrap().working = false;
+    state.1.update(|r| {
+        let (_, ws, idx) = r.place_of("tab-two-560").unwrap();
+        r.workspaces[ws].sessions[idx].status = Status::Running;
+        r.move_queued_messages(&sessions);
+        r.workspaces[ws].sessions[idx].status = Status::Idle;
+        r.move_queued_messages(&sessions);
+    });
+    let wait_until = Instant::now() + Duration::from_secs(10);
+    while transport.agy.lock().unwrap().sent.len() < 2 && Instant::now() < wait_until {
+        harness.take_wake(Duration::from_millis(20));
+        state.1.update(|r| r.move_queued_messages(&sessions));
+    }
+    let sent = transport.agy.lock().unwrap().sent.clone();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[0].ends_with("one"), "{sent:?}");
+    assert!(sent[1].ends_with("two"), "{sent:?}");
+}

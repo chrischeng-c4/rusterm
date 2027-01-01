@@ -35,8 +35,15 @@ pub struct FakeCodex {
     pub asks_after_paste: bool,
     /// A menu stays open whatever stands in the box.
     pub menu_stays: bool,
+    /// When `menu_stays` is true, pressing `0`, `1` or `2` closes the menu
+    /// without putting the digit into the box.
+    pub menu_takes_digit: bool,
     /// A page is open over the box, and the cursor is hidden.
     pub page: bool,
+    /// Older prompts recalled by Up/Down when no page is open.
+    pub history: Vec<String>,
+    /// Index into `history` from the newest end (`None` = empty/current draft).
+    pub history_pos: Option<usize>,
     /// Seen once in three tries while it worked: Enter does not submit.
     pub ignores_enter: bool,
     /// The mark of a paste names so much more than was pasted.
@@ -63,7 +70,10 @@ impl Default for FakeCodex {
             asks: false,
             asks_after_paste: false,
             menu_stays: false,
+            menu_takes_digit: false,
             page: false,
+            history: Vec::new(),
+            history_pos: None,
             ignores_enter: false,
             miscounts: 0,
             sent: Vec::new(),
@@ -116,7 +126,60 @@ impl FakeCodex {
                 left = after.to_owned();
                 continue;
             }
+            if let Some(rest) = left.strip_prefix("\x1b[A").or_else(|| left.strip_prefix("\x1bOA"))
+            {
+                if !self.asks && !self.page && !self.history.is_empty() {
+                    let next = self.history_pos.map_or(0, |i| (i + 1).min(self.history.len() - 1));
+                    self.history_pos = Some(next);
+                    self.text = self.history[self.history.len() - 1 - next].clone();
+                }
+                left = rest.to_owned();
+                continue;
+            }
+            if let Some(rest) = left.strip_prefix("\x1b[B").or_else(|| left.strip_prefix("\x1bOB"))
+            {
+                if !self.asks && !self.page {
+                    match self.history_pos {
+                        Some(0) => {
+                            self.history_pos = None;
+                            self.text.clear();
+                        }
+                        Some(i) => {
+                            let next = i - 1;
+                            self.history_pos = Some(next);
+                            self.text = self.history[self.history.len() - 1 - next].clone();
+                        }
+                        None => {}
+                    }
+                }
+                left = rest.to_owned();
+                continue;
+            }
             match left.remove(0) {
+                '\x1b' => {
+                    if self.page {
+                        self.page = false;
+                    } else if self.menu_stays {
+                        self.menu_stays = false;
+                    }
+                }
+                '\x7f' if !self.asks && !self.page => {
+                    if self.text.is_empty() {
+                        self.shell = false;
+                    } else {
+                        self.text.pop();
+                        if self.text.is_empty() {
+                            self.mark = None;
+                        }
+                    }
+                }
+                key @ ('0' | '1' | '2') if self.menu_stays && self.menu_takes_digit => {
+                    let _ = key;
+                    self.menu_stays = false;
+                }
+                key if self.page => {
+                    let _ = key;
+                }
                 '\r' if self.asks => {
                     self.allowed += 1;
                     self.asks = false;

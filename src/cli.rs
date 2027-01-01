@@ -4310,6 +4310,38 @@ mod not_started_tests {
         assert!(text.starts_with("Delivered to 1 tab. "), "{text}");
         assert!(text.contains("a question waits"), "{text}");
     }
+
+    #[test]
+    fn queued_message_with_reason_is_never_treated_as_failed() {
+        let mut out = Vec::new();
+        let single = json!({
+            "deliveries": [{
+                "id": 7,
+                "name": "worker",
+                "status": "queued",
+                "reason": "what the user typed last is not to be seen in the input box yet; wait 10 s and send it again",
+            }]
+        });
+        format_human_result("msg.send", &single, &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("Queued (id=7): "), "{text}");
+        assert!(!text.to_lowercase().contains("failed"), "{text}");
+
+        let mut out = Vec::new();
+        let all = json!({
+            "deliveries": [
+                { "status": "delivered", "name": "a" },
+                { "id": 8, "name": "b", "status": "queued", "reason": "the input box cannot be read" },
+            ],
+            "not_started": 0,
+        });
+        format_human_result("msg.send", &all, &mut out);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Delivered to 1 tab."), "{text}");
+        assert!(text.contains("Queued for 1 tab."), "{text}");
+        assert!(text.contains("Queued for 'b' (id=8): the input box cannot be read."), "{text}");
+        assert!(!text.to_lowercase().contains("failed"), "{text}");
+    }
 }
 
 #[cfg(test)]

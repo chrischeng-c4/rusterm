@@ -13,6 +13,7 @@ struct AgyTab {
     agy: FakeAgy,
     typed: u64,
     half: bool,
+    last_keys: LastKeys,
     prompt: bool,
     time: Instant,
     writes: Vec<Vec<u8>>,
@@ -52,6 +53,7 @@ impl AgyTab {
             agy,
             typed: 7,
             half: false,
+            last_keys: LastKeys::default(),
             prompt: false,
             time,
             writes: Vec::new(),
@@ -77,6 +79,19 @@ impl AgyTab {
         let mut agy = FakeAgy::default();
         agy.key(text.as_bytes());
         Self::new(agy)
+    }
+
+    fn user_key(&mut self, bytes: &[u8]) {
+        self.half = half_written_after(self.half, bytes);
+        self.last_keys.note(bytes, self.time);
+        self.typed += 1;
+        self.agy.key(bytes);
+    }
+
+    fn user_key_not_drawn(&mut self, bytes: &[u8]) {
+        self.half = half_written_after(self.half, bytes);
+        self.last_keys.note(bytes, self.time);
+        self.typed += 1;
     }
 
     fn send(&mut self, text: &str) -> Answer {
@@ -125,6 +140,7 @@ impl Tab for AgyTab {
         self.at.push(self.time - self.start);
         self.writes.push(bytes.to_vec());
         self.typed += 1;
+        self.last_keys.note(bytes, self.time);
         self.agy.key(bytes);
         if self.other_after == Some(self.writes.len()) {
             self.typed += 1;
@@ -153,6 +169,14 @@ impl Tab for AgyTab {
 
     fn half_written(&self) -> bool {
         self.half
+    }
+
+    fn last_keys(&self) -> LastKeys {
+        self.last_keys.clone()
+    }
+
+    fn keys_are_drawn(&mut self) {
+        self.last_keys.are_drawn();
     }
 
     fn at_prompt(&mut self) -> bool {
@@ -242,9 +266,15 @@ fn a_text_in_the_box_is_never_joined() {
 
 #[test]
 fn a_line_that_may_be_half_written_in_this_window_stops_it() {
+    // The old half-written mark alone no longer stops `agy` when the box is empty.
     let mut tab = AgyTab::new(FakeAgy::default());
     tab.half = true;
-    held_back(&mut tab, Why::HalfWritten);
+    assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+    assert_eq!(tab.agy.sent, ["hi"]);
+    // Rule 4 still holds: a key typed right before the message that is not drawn yet stops it.
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.user_key_not_drawn(b"x");
+    held_back(&mut tab, Why::NotDrawn);
 }
 
 #[test]
@@ -2048,4 +2078,70 @@ fn issue_540_recheck_accepts_cjk_space_and_tab_wrap_at_76_cols() {
         check(80, 2, &vis, &msg),
         "expected mixed CJK/space/tab 2-line hidden prefix (75 + 76 cols) to be accepted"
     );
+}
+
+#[test]
+fn agy_deleted_text_and_up_down_history_behave_by_the_box() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.user_key(b"draft");
+    for _ in 0..5 {
+        tab.user_key(b"\x7f");
+    }
+    assert!(tab.agy.text.is_empty());
+    assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+    assert_eq!(tab.agy.sent, ["hi"]);
+
+    let mut agy = FakeAgy::default();
+    agy.history = vec!["previous prompt".into()];
+    let mut tab = AgyTab::new(agy);
+    tab.user_key(b"\x1b[A");
+    assert_eq!(tab.agy.text, "previous prompt");
+    held_back(&mut tab, Why::DraftThere);
+    tab.user_key(b"\x1b[B");
+    assert!(tab.agy.text.is_empty());
+    assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+    assert_eq!(tab.agy.sent, ["hi"]);
+}
+
+/// Stand-in survey screen is made up because the real screen is not recorded (#477, #560).
+#[test]
+fn agy_survey_dismissed_by_digit_waits_10s_then_sends_once() {
+    for digit in [b"0".as_slice(), b"1", b"2"] {
+        let mut agy = FakeAgy::default();
+        agy.survey = true;
+        let mut tab = AgyTab::new(agy);
+        // While survey is open: nothing is typed.
+        held_back(&mut tab, Why::NoBox);
+        // Dismiss survey with one key that never enters the box.
+        tab.user_key(digit);
+        assert!(!tab.agy.survey);
+        assert!(tab.agy.text.is_empty());
+        // Within 10 s: refused as NotDrawn, nothing typed.
+        held_back(&mut tab, Why::NotDrawn);
+        tab.time += Duration::from_secs(1);
+        held_back(&mut tab, Why::NotDrawn);
+        // After 10 s: sends once without Enter or Ctrl+C by the user.
+        tab.time += Duration::from_secs(9);
+        assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+        assert_eq!(tab.agy.sent, ["hi"]);
+    }
+}
+
+#[test]
+fn agy_keys_in_time_and_late_letter_between_look_and_paste() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.user_key_not_drawn(b"a");
+    held_back(&mut tab, Why::NotDrawn);
+    tab.time += Duration::from_secs(1);
+    held_back(&mut tab, Why::NotDrawn);
+    tab.time += Duration::from_secs(9);
+    assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+    assert_eq!(tab.agy.sent, ["hi"]);
+
+    // Letter arriving between look and paste triggers TypedBehind and no Enter.
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.other_after = Some(1);
+    assert_eq!(tab.send("hi"), not(Why::TypedBehind));
+    assert_eq!(tab.writes.len(), 1);
+    assert!(tab.agy.sent.is_empty());
 }
