@@ -236,17 +236,26 @@ pub(crate) fn apply_saved_for(tab: &mut Value, claude: &ClaudeSessionInfo, own: 
         claude.name_source(),
     );
     let mut changed = false;
-    if let Some(name) = name {
-        if tab.get("session_name").and_then(Value::as_str) != Some(name.as_str()) {
-            tab["session_name"] = name.into();
-            changed = true;
+    match name {
+        Some(name) => {
+            if tab.get("session_name").and_then(Value::as_str) != Some(name.as_str()) {
+                tab["session_name"] = name.into();
+                changed = true;
+            }
+        }
+        None => {
+            if let Some(obj) = tab.as_object_mut() {
+                changed |= obj.remove("session_name").is_some_and(|v| !v.is_null());
+            }
         }
     }
     if let Some(seen) = seen {
         // Skip storing an empty remembered entry when the tab was never named
-        // here and had nothing remembered yet (keeps existing saved files minimal
-        // and avoids writing on skipped auto titles over older saved files).
-        let empty_new = seen.name.is_none() && tab.get("claude_name").is_none() && !here;
+        // here, had nothing remembered yet, and this look did not change the
+        // name (keeps existing saved files minimal and avoids writing on
+        // skipped auto titles or unnamed same-conversation looks over old files).
+        let empty_new =
+            seen.name.is_none() && tab.get("claude_name").is_none() && !here && !changed;
         if !empty_new {
             if let Ok(seen) = serde_json::to_value(seen) {
                 if tab.get("claude_name") != Some(&seen) {
