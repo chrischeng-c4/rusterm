@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::caller::Outcome;
 use crate::deliver::{self, DeliverOr, For, Message};
 use crate::input_box::{self, Content};
+use crate::last_keys::LastKeys;
 use crate::live::SessionId;
 use crate::names::CLI;
 use crate::sessions::Sessions;
@@ -316,49 +317,98 @@ pub(crate) enum BoxCheck {
 /// Reads the live input box directly from `to.fresh_snapshot()` (never the
 /// cached window mirror) without scrolling the user's view. A scrolled-up view
 /// maps to [`BoxCheck::ScrolledUp`]; transport errors map to
-/// [`BoxCheck::Unreadable`].
+/// [`BoxCheck::Unreadable`]. Uses the same rule as delivery, including
+/// bracketed paste and `last_keys`.
 fn check_box_from_transport(
     program: Program,
     to: &dyn crate::transport::SessionTransport,
-) -> BoxCheck {
+) -> (BoxCheck, Option<&'static str>) {
     let screen = match to.fresh_snapshot() {
         Ok(screen) => screen,
-        Err(_) => return BoxCheck::Unreadable,
+        Err(_) => return (BoxCheck::Unreadable, Some(deliver::Why::NoBox.text())),
     };
     if screen.scroll_offset > 0 {
-        return BoxCheck::ScrolledUp;
+        return (BoxCheck::ScrolledUp, Some("the tab is scrolled up"));
     }
-    read_box_state(program, &screen)
+    let keys = to.last_keys();
+    let now = Instant::now();
+    check_box_state(program, &screen, &keys, now, now)
 }
 
-/// Reads whether the agent's input box is readable and empty.
+/// Reads whether the agent's input box is readable and empty, without
+/// considering recent keys.
+#[cfg(test)]
 pub(crate) fn read_box_state(program: Program, screen: &Snapshot) -> BoxCheck {
+    let now = Instant::now();
+    check_box_state(program, screen, &LastKeys::default(), now, now).0
+}
+
+/// Reads whether the agent's input box is readable and empty using the same
+/// rule as delivery (bracketed paste, open menu, and `last_keys`), returning
+/// the existing obstacle sentence when blocked.
+pub(crate) fn check_box_state(
+    program: Program,
+    screen: &Snapshot,
+    keys: &LastKeys,
+    came: Instant,
+    now: Instant,
+) -> (BoxCheck, Option<&'static str>) {
     match program {
         Program::Claude => {
             if !screen.bracketed_paste {
-                return BoxCheck::Unreadable;
+                return (
+                    BoxCheck::Unreadable,
+                    Some(deliver::Why::NoBox.queued_text()),
+                );
             }
             match input_box::read(screen) {
                 Some(found) if found.content == Content::Empty && !found.stashed && !found.menu => {
-                    BoxCheck::Empty
+                    (BoxCheck::Empty, None)
                 }
-                Some(_) => BoxCheck::HasDraft,
-                None => BoxCheck::Unreadable,
+                Some(found) if found.content == Content::Shell => (
+                    BoxCheck::HasDraft,
+                    Some(deliver::Why::ShellMode.queued_text()),
+                ),
+                Some(found) if found.stashed && matches!(found.content, Content::Draft(_)) => (
+                    BoxCheck::HasDraft,
+                    Some(deliver::Why::TwoDrafts.queued_text()),
+                ),
+                Some(found) if found.menu => {
+                    (BoxCheck::HasDraft, Some(deliver::Why::Menu.queued_text()))
+                }
+                Some(_) => (
+                    BoxCheck::HasDraft,
+                    Some(deliver::Why::HasDraft.queued_text()),
+                ),
+                None => (
+                    BoxCheck::Unreadable,
+                    Some(deliver::Why::NoBox.queued_text()),
+                ),
             }
         }
-        Program::Codex => match input_box::read_codex(screen) {
-            Some(found) if found.content == Content::Empty && !found.shell && !found.menu => {
-                BoxCheck::Empty
+        Program::Codex | Program::Agy => {
+            let Some(agent) = deliver::agent::AGENTS
+                .iter()
+                .find(|agent| agent.program == program)
+            else {
+                return (
+                    BoxCheck::Unreadable,
+                    Some(deliver::Why::NoBox.queued_text()),
+                );
+            };
+            match deliver::agent::check_box(agent, screen, keys, came, now) {
+                Ok(()) => (BoxCheck::Empty, None),
+                Err(deliver::Why::NoBox) => (
+                    BoxCheck::Unreadable,
+                    Some(deliver::Why::NoBox.queued_text()),
+                ),
+                Err(why) => (BoxCheck::HasDraft, Some(why.queued_text())),
             }
-            Some(_) => BoxCheck::HasDraft,
-            None => BoxCheck::Unreadable,
-        },
-        Program::Agy => match input_box::read_agy(screen) {
-            Some(found) if found.content == Content::Empty => BoxCheck::Empty,
-            Some(_) => BoxCheck::HasDraft,
-            None => BoxCheck::Unreadable,
-        },
-        Program::Shell => BoxCheck::Unreadable,
+        }
+        Program::Shell => (
+            BoxCheck::Unreadable,
+            Some(deliver::Why::NoBox.queued_text()),
+        ),
     }
 }
 
@@ -663,6 +713,9 @@ pub(crate) fn step(
             if let Some(fail) = fail_reason(msg, state) {
                 return (Phase::Ready, vec![StepEffect::FailTab { reason: fail }]);
             }
+            if is_busy(state.status) {
+                return (Phase::Ready, Vec::new());
+            }
             if now >= at {
                 if !state.reported || !is_idle(state.status) {
                     return (Phase::Ready, Vec::new());
@@ -811,7 +864,10 @@ pub(crate) fn phase_is_due(
                 || is_idle(state.status)
         }
         Phase::Retry { at, .. } => {
-            front.is_none() || front.is_some_and(|f| fail_reason(f, state).is_some()) || now >= *at
+            front.is_none()
+                || front.is_some_and(|f| fail_reason(f, state).is_some())
+                || is_busy(state.status)
+                || now >= *at
         }
         Phase::Hold { deadline, .. } => {
             front.is_some_and(|f| fail_reason(f, state).is_some())
@@ -845,7 +901,9 @@ enum PersistKey {
     HandingOver(u64, usize),
     AwaitStart(usize),
     Working(usize),
-    Retry(RetryReason, usize),
+    /// `Retry` is not persisted in `PersistedSnapshot`, so changing between
+    /// `Blocked`, `ScrolledUp`, and `SaveFailed` must not trigger a disk write.
+    Retry(usize),
     Hold(HoldReason, usize),
 }
 
@@ -856,7 +914,7 @@ fn phase_persist_key(phase: &Phase, len: usize) -> PersistKey {
         Phase::HandingOver(msg) => PersistKey::HandingOver(msg.id, len),
         Phase::AwaitStart { .. } => PersistKey::AwaitStart(len),
         Phase::Working => PersistKey::Working(len),
-        Phase::Retry { reason, .. } => PersistKey::Retry(*reason, len),
+        Phase::Retry { .. } => PersistKey::Retry(len),
         Phase::Hold { reason, .. } => PersistKey::Hold(*reason, len),
     }
 }
@@ -895,6 +953,10 @@ fn should_persist_step(
 struct TabQueue {
     messages: VecDeque<QueuedMsg>,
     phase: Phase,
+    /// Current retry delay for the head message (`msg_id`, `delay`), kept
+    /// across `Retry -> BoxChecked(Empty) -> Saving -> HandingOver -> Delivered`
+    /// so backoff grows even when the box check disagrees with delivery (#560).
+    retry_backoff: Option<(u64, Duration)>,
 }
 
 impl Default for TabQueue {
@@ -902,6 +964,7 @@ impl Default for TabQueue {
         Self {
             messages: VecDeque::new(),
             phase: Phase::Ready,
+            retry_backoff: None,
         }
     }
 }
@@ -1070,6 +1133,8 @@ pub(crate) fn now_ms() -> u64 {
 struct PendingEvent {
     tab_id: String,
     event: StepEvent,
+    /// Existing obstacle sentence for `msg history` when a box check blocks.
+    reason: Option<String>,
 }
 
 type WriteFn = Arc<dyn Fn(&Path, &PersistedSnapshot, u64) -> Result<(), String> + Send + Sync>;
@@ -1482,8 +1547,14 @@ impl MsgQueue {
     pub(crate) fn take_next_for_tab(&mut self, tab_id: &str) -> Option<QueuedMsg> {
         let q = self.tabs.get_mut(tab_id)?;
         let taken = q.messages.pop_front();
-        if q.messages.is_empty() && matches!(q.phase, Phase::Retry { .. }) {
-            q.phase = Phase::Ready;
+        if let Some(msg) = &taken {
+            if q.retry_backoff.is_some_and(|(id, _)| id == msg.id) {
+                q.retry_backoff = None;
+            }
+            if matches!(q.phase, Phase::Retry { .. }) {
+                q.phase = Phase::Ready;
+                q.retry_backoff = None;
+            }
         }
         if q.is_idle() {
             self.tabs.remove(tab_id);
@@ -1514,8 +1585,12 @@ impl MsgQueue {
             return Err(WithdrawError::NotSender);
         }
         let removed = q.messages.remove(pos).ok_or(WithdrawError::NotFound)?;
-        if q.messages.is_empty() && matches!(q.phase, Phase::Retry { .. }) {
+        if q.retry_backoff.is_some_and(|(bid, _)| bid == removed.id) {
+            q.retry_backoff = None;
+        }
+        if (pos == 0 || q.messages.is_empty()) && matches!(q.phase, Phase::Retry { .. }) {
             q.phase = Phase::Ready;
+            q.retry_backoff = None;
         }
         if q.is_idle() {
             self.tabs.remove(&tab_id);
@@ -1538,7 +1613,45 @@ impl MsgQueue {
         };
         let prev = std::mem::replace(&mut q.phase, Phase::Ready);
         let front = q.messages.front().cloned();
-        let (next, effects) = step(prev, event, front.as_ref(), state, now);
+        let active_msg_id = match &prev {
+            Phase::Saving(msg) | Phase::HandingOver(msg) => Some(msg.id),
+            _ => front.as_ref().map(|m| m.id),
+        };
+        let prev_backoff = q
+            .retry_backoff
+            .filter(|(id, _)| active_msg_id == Some(*id))
+            .map(|(_, delay)| delay);
+        let is_delivered_event = matches!(event, StepEvent::Delivered { .. });
+        let (mut next, effects) = step(prev, event, front.as_ref(), state, now);
+        // Keep retry backoff across Retry -> BoxChecked(Empty) -> Saving ->
+        // HandingOver -> Delivered(retryable) so the delay grows even when the
+        // box check disagrees with delivery (#560).
+        if is_delivered_event {
+            if let Phase::Retry {
+                at,
+                reason: RetryReason::Blocked,
+                delay,
+            } = &mut next
+            {
+                if let Some(prev_delay) = prev_backoff {
+                    *delay = prev_delay;
+                    *at = now + prev_delay;
+                }
+            }
+        }
+        q.retry_backoff = match &next {
+            Phase::Retry { delay, .. } => effects
+                .iter()
+                .find_map(|e| match e {
+                    StepEffect::PushFront(msg) => Some((msg.id, *delay)),
+                    _ => None,
+                })
+                .or_else(|| front.as_ref().map(|m| (m.id, *delay))),
+            Phase::Saving(msg) | Phase::HandingOver(msg) => {
+                q.retry_backoff.filter(|(id, _)| *id == msg.id)
+            }
+            Phase::Ready | Phase::AwaitStart { .. } | Phase::Working | Phase::Hold { .. } => None,
+        };
         q.phase = next;
         let mut out = Vec::with_capacity(effects.len());
         let mut drained = Vec::new();
@@ -2037,6 +2150,15 @@ impl Rusterm {
         // 1. Apply completed background events (Saved / Delivered / BoxChecked).
         for pending in self.msg_queue.drain_events() {
             let state = self.queue_tab_state(&pending.tab_id, sessions);
+            let was_retry = self
+                .msg_queue
+                .tabs
+                .get(&pending.tab_id)
+                .is_some_and(|q| matches!(q.phase, Phase::Retry { .. }));
+            let blocked_box_check = matches!(
+                pending.event,
+                StepEvent::BoxChecked { result } if result != BoxCheck::Empty
+            );
             let prev_tag = self
                 .msg_queue
                 .tabs
@@ -2052,6 +2174,19 @@ impl Rusterm {
                 .map(|q| phase_persist_key(&q.phase, q.messages.len()));
             if should_persist_step(prev_tag, next_tag, &effects) {
                 persist_needed = true;
+            }
+            if was_retry && blocked_box_check {
+                if let Some(reason) = pending.reason.as_deref() {
+                    if let Some(front_id) = self
+                        .msg_queue
+                        .tabs
+                        .get(&pending.tab_id)
+                        .and_then(|q| q.messages.front())
+                        .map(|m| m.id)
+                    {
+                        settle_message_status(front_id, state.live, "queued", Some(reason));
+                    }
+                }
             }
             self.execute_queue_effects(&pending.tab_id, effects, state, sessions, now);
         }
@@ -2069,6 +2204,11 @@ impl Rusterm {
                 if !due {
                     break;
                 }
+                let was_retry = self
+                    .msg_queue
+                    .tabs
+                    .get(&tab_id)
+                    .is_some_and(|q| matches!(q.phase, Phase::Retry { .. }));
                 let prev_tag = self
                     .msg_queue
                     .tabs
@@ -2084,6 +2224,24 @@ impl Rusterm {
                     .map(|q| phase_persist_key(&q.phase, q.messages.len()));
                 if should_persist_step(prev_tag, next_tag, &effects) {
                     persist_needed = true;
+                }
+                if was_retry
+                    && is_busy(state.status)
+                    && self
+                        .msg_queue
+                        .tabs
+                        .get(&tab_id)
+                        .is_some_and(|q| matches!(q.phase, Phase::Ready))
+                {
+                    if let Some(front_id) = self
+                        .msg_queue
+                        .tabs
+                        .get(&tab_id)
+                        .and_then(|q| q.messages.front())
+                        .map(|m| m.id)
+                    {
+                        settle_message_status(front_id, state.live, "queued", None);
+                    }
                 }
                 self.execute_queue_effects(&tab_id, effects, state, sessions, now);
             }
@@ -2154,6 +2312,16 @@ impl Rusterm {
                     }
                 }
                 StepEffect::ReplyQueued { msg, reason } => {
+                    // When `Saving -> Ready` happened because the agent started
+                    // working, reply "busy" to a waiting sender but clear any
+                    // stale obstacle reason from `msg history`.
+                    let still_retrying = self
+                        .msg_queue
+                        .tabs
+                        .get(tab_id)
+                        .is_some_and(|q| !matches!(q.phase, Phase::Ready));
+                    let history_reason = still_retrying.then_some(reason.as_str());
+                    settle_message_status(msg.id, state.live, "queued", history_reason);
                     if let Some(ref reply) = msg.direct_reply {
                         reply.send_once(queued_reply_json(&msg, &reason));
                     }
@@ -2215,6 +2383,7 @@ impl Rusterm {
                     list.push(PendingEvent {
                         tab_id,
                         event: StepEvent::Saved { msg_id, result },
+                        reason: None,
                     });
                 }
                 if let Some(tx) = tx {
@@ -2320,7 +2489,11 @@ impl Rusterm {
                         let delivered = matches!(answer, deliver::Answer::Sent(_));
                         let unclear = !delivered && is_unclear_delivery(answer);
                         let retryable = !delivered && !unclear && is_retryable_delivery(answer);
-                        let reason = answer.reason();
+                        let reason = if retryable {
+                            answer.queued_reason()
+                        } else {
+                            answer.reason()
+                        };
                         let reply_json = delivery_reply_json(answer, &msg_for_reply);
                         (delivered, retryable, unclear, reason, reply_json)
                     }
@@ -2337,6 +2510,7 @@ impl Rusterm {
                             to_session_id: Some(live_id),
                             reply_json,
                         },
+                        reason: None,
                     });
                 }
                 if let Some(tx) = tx {
@@ -2391,11 +2565,12 @@ impl Rusterm {
         let spawned = std::thread::Builder::new()
             .name("msg-queue-box".into())
             .spawn(move || {
-                let result = check_box_from_transport(program, &*to);
+                let (result, reason) = check_box_from_transport(program, &*to);
                 if let Ok(mut list) = pending_events.lock() {
                     list.push(PendingEvent {
                         tab_id: tab_id_owned,
                         event: StepEvent::BoxChecked { result },
+                        reason: reason.map(str::to_owned),
                     });
                 }
                 if let Some(tx) = tx {

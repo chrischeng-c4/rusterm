@@ -6,19 +6,24 @@ use super::*;
 use crate::terminal::{program_status_from_vt, snapshot_from_vt};
 use std::sync::Arc;
 
-#[path = "../tests/support/fake_codex.rs"]
-mod fake_codex;
-use fake_codex::FakeCodex;
+use super::fake_codex::FakeCodex;
 
 struct CodexTab {
     codex: FakeCodex,
     agents: &'static [Agent],
     typed: u64,
     half: bool,
+    last_keys: LastKeys,
     time: Instant,
     writes: Vec<Vec<u8>>,
     /// Instead of the stand-in: a program that draws this.
     screen: Option<String>,
+    /// No bracketed paste mode.
+    no_paste: bool,
+    /// Somebody else types after this many writes.
+    other_after: Option<usize>,
+    /// Delay applying user keys to `codex` (simulates a key not drawn yet).
+    pending_key: Option<Vec<u8>>,
     /// The program in front of the terminal is `codex`.
     in_front: bool,
     /// Its `rustermd` does not say which job sent a report.
@@ -38,15 +43,33 @@ impl CodexTab {
             agents: AGENTS,
             typed: 0,
             half: false,
+            last_keys: LastKeys::default(),
             time: Instant::now(),
             writes: Vec::new(),
             screen: None,
+            no_paste: false,
+            other_after: None,
+            pending_key: None,
             in_front: false,
             old_rustermd: false,
             wrapped: false,
             job: 0,
             front: None,
         }
+    }
+
+    fn user_key(&mut self, bytes: &[u8]) {
+        self.half = half_written_after(self.half, bytes);
+        self.last_keys.note(bytes, self.time);
+        self.typed += 1;
+        self.codex.key(bytes);
+    }
+
+    fn user_key_not_drawn(&mut self, bytes: &[u8]) {
+        self.half = half_written_after(self.half, bytes);
+        self.last_keys.note(bytes, self.time);
+        self.typed += 1;
+        self.pending_key = Some(bytes.to_vec());
     }
 
     fn send(&mut self, text: &str) -> Answer {
@@ -72,7 +95,10 @@ impl Tab for CodexTab {
     }
 
     fn look(&mut self) -> io::Result<Now> {
-        let screen = self.screen.clone().unwrap_or_else(|| self.codex.screen());
+        let mut screen = self.screen.clone().unwrap_or_else(|| self.codex.screen());
+        if self.no_paste {
+            screen.push_str("\x1b[?2004l");
+        }
         let columns = self.codex.columns as u16;
         let mut status = program_status_from_vt(screen.as_bytes());
         if let Some(status) = status.as_mut().filter(|_| self.old_rustermd) {
@@ -89,7 +115,14 @@ impl Tab for CodexTab {
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.writes.push(bytes.to_vec());
         self.typed += 1;
+        self.last_keys.note(bytes, self.time);
         self.codex.key(bytes);
+        if self.other_after == Some(self.writes.len()) {
+            self.typed += 1;
+            if let Some(pending) = self.pending_key.take() {
+                self.codex.key(&pending);
+            }
+        }
         Ok(())
     }
 
@@ -104,6 +137,14 @@ impl Tab for CodexTab {
 
     fn half_written(&self) -> bool {
         self.half
+    }
+
+    fn last_keys(&self) -> LastKeys {
+        self.last_keys.clone()
+    }
+
+    fn keys_are_drawn(&mut self) {
+        self.last_keys.are_drawn();
     }
 
     fn at_prompt(&mut self) -> bool {
@@ -194,9 +235,16 @@ fn a_text_of_the_user_is_never_sent_or_joined() {
     let mut tab = CodexTab::new(FakeCodex::default());
     tab.codex.key(b"mine");
     assert_eq!(tab.send("hi"), not(Why::DraftThere));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+    // The old half-written mark alone no longer stops Codex when the box is empty.
     let mut tab = CodexTab::new(FakeCodex::default());
     tab.half = true;
-    assert_eq!(tab.send("hi"), not(Why::HalfWritten));
+    assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+    assert_eq!(tab.codex.sent, ["hi"]);
+    // Rule 4 still holds for a key typed right before the message that is not drawn yet.
+    let mut tab = CodexTab::new(FakeCodex::default());
+    tab.user_key_not_drawn(b"m");
+    assert_eq!(tab.send("hi"), not(Why::NotDrawn));
     assert!(tab.writes.is_empty(), "{:?}", tab.writes);
 }
 
@@ -585,6 +633,122 @@ fn codex_front_rules_refuse_shell_unknown_and_wrong_agent_but_allow_other() {
     let mut tab = CodexTab::new(FakeCodex::default());
     tab.front = Some(agent::Front::Other);
     tab.screen = Some("\x1b[?2004h\x1b]7501;app=codex:state=idle\x07> ".into());
+    assert_eq!(tab.send("hi"), not(Why::NoBox));
+    assert!(tab.writes.is_empty());
+}
+
+#[test]
+fn codex_fullscreen_view_up_down_esc_then_empty_box_sends_once() {
+    let mut tab = CodexTab::new(FakeCodex {
+        page: true,
+        ..FakeCodex::default()
+    });
+    tab.user_key(b"\x1b[A");
+    tab.user_key(b"\x1b[B");
+    assert_eq!(tab.send("hi"), not(Why::NoBox));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+
+    tab.user_key(b"\x1b");
+    assert!(!tab.codex.page);
+    // Right after Esc (other key), waits up to 1 s inside `rests` and sends once.
+    assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+    assert_eq!(tab.codex.sent, ["hi"]);
+}
+
+#[test]
+fn codex_deleted_text_and_up_down_history_behave_by_the_box() {
+    // Typed and deleted back to empty box.
+    let mut tab = CodexTab::new(FakeCodex::default());
+    tab.user_key(b"draft");
+    for _ in 0..5 {
+        tab.user_key(b"\x7f");
+    }
+    assert!(tab.codex.text.is_empty());
+    assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+    assert_eq!(tab.codex.sent, ["hi"]);
+
+    // Up and Down back to empty box.
+    let mut tab = CodexTab::new(FakeCodex {
+        history: vec!["old prompt".into()],
+        ..FakeCodex::default()
+    });
+    tab.user_key(b"\x1b[A");
+    assert_eq!(tab.codex.text, "old prompt");
+    assert_eq!(tab.send("hi"), not(Why::DraftThere));
+    assert!(tab.writes.is_empty());
+    tab.user_key(b"\x1b[B");
+    assert!(tab.codex.text.is_empty());
+    assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+    assert_eq!(tab.codex.sent, ["hi"]);
+
+    // Command letters in a full-screen view, then Esc.
+    let mut tab = CodexTab::new(FakeCodex {
+        page: true,
+        ..FakeCodex::default()
+    });
+    tab.user_key(b"j");
+    tab.user_key(b"k");
+    assert_eq!(tab.send("hi"), not(Why::NoBox));
+    tab.user_key(b"\x1b");
+    tab.time += Duration::from_secs(1);
+    assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+    assert_eq!(tab.codex.sent, ["hi"]);
+}
+
+#[test]
+fn codex_menu_refuses_before_paste_and_digit_key_waits_10s() {
+    let mut tab = CodexTab::new(FakeCodex {
+        menu_stays: true,
+        menu_takes_digit: true,
+        ..FakeCodex::default()
+    });
+    // While the menu is open, nothing is typed.
+    assert_eq!(tab.send("hi"), not(Why::Menu));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+
+    // Dismiss the menu with `0`, `1` or `2` (never enters the box).
+    tab.user_key(b"1");
+    assert!(!tab.codex.menu_stays);
+    assert!(tab.codex.text.is_empty());
+    // Within 10 s: refused as NotDrawn, nothing typed.
+    assert_eq!(tab.send("hi"), not(Why::NotDrawn));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+    // Still refused at 1 s.
+    tab.time += Duration::from_secs(1);
+    assert_eq!(tab.send("hi"), not(Why::NotDrawn));
+    assert!(tab.writes.is_empty(), "{:?}", tab.writes);
+    // At 10 s: sends once without Enter or Ctrl+C by the user.
+    tab.time += Duration::from_secs(9);
+    assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+    assert_eq!(tab.codex.sent, ["hi"]);
+}
+
+#[test]
+fn codex_keys_in_time_and_late_letter_between_look_and_paste() {
+    let mut tab = CodexTab::new(FakeCodex::default());
+    tab.user_key_not_drawn(b"x");
+    assert_eq!(tab.send("hi"), not(Why::NotDrawn));
+    assert!(tab.writes.is_empty());
+    tab.time += Duration::from_secs(1);
+    assert_eq!(tab.send("hi"), not(Why::NotDrawn));
+    assert!(tab.writes.is_empty());
+    tab.time += Duration::from_secs(9);
+    assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
+    assert_eq!(tab.codex.sent, ["hi"]);
+
+    // Letter arriving between look and paste triggers TypedBehind and no Enter.
+    let mut tab = CodexTab::new(FakeCodex::default());
+    tab.other_after = Some(1);
+    tab.pending_key = Some(b"z".to_vec());
+    assert_eq!(tab.send("hi"), not(Why::TypedBehind));
+    assert_eq!(tab.writes.len(), 1);
+    not_entered(&tab);
+}
+
+#[test]
+fn codex_no_bracketed_paste_refuses_with_no_box() {
+    let mut tab = CodexTab::new(FakeCodex::default());
+    tab.no_paste = true;
     assert_eq!(tab.send("hi"), not(Why::NoBox));
     assert!(tab.writes.is_empty());
 }
