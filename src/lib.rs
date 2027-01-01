@@ -113,6 +113,7 @@ mod other_agent;
 mod pane_name;
 pub mod peer;
 mod picker;
+mod profile_roles_ui;
 mod profile_view;
 pub mod profiles;
 pub(crate) mod quick_tabs;
@@ -3486,6 +3487,21 @@ pub fn sign_in_env_of_the_next_window(search_dirs: Vec<PathBuf>, timeout: std::t
 #[allow(dead_code)]
 fn take_next_window_sign_in_env() -> Option<agent_signin::SignInEnv> {
     NEXT_WINDOW_SIGN_IN_ENV.with(|slot| slot.borrow_mut().take())
+}
+
+/// Seeds sign-in outcomes, API key verification, and loaded catalogs on a
+/// `Rusterm` state directly (for picture tests, so sample windows match design
+/// states without starting external programs).
+#[doc(hidden)]
+pub fn seed_profile_roles_preview(
+    rusterm: &mut Rusterm,
+    claude: Option<agent_signin::CheckOutcome>,
+    agy: Option<agent_signin::CheckOutcome>,
+    codex: Option<agent_signin::CheckOutcome>,
+    key_verified: Option<bool>,
+    catalogs: Vec<agent_catalog::AgentCatalog>,
+) {
+    profile_view::seed_preview(rusterm, claude, agy, codex, key_verified, catalogs);
 }
 
 /// [`live_app_with_daemon`] with the control socket given by the caller, so

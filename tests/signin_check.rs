@@ -48,9 +48,49 @@ impl Drop for TempDir {
 fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     fs::create_dir_all(dir).unwrap();
     let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::write(
+        &path,
+        format!("#!/bin/sh\nif [ -n \"${{RUSTERM_PROBE_ONLY:-}}\" ]; then exit 0; fi\n{body}\n"),
+    )
+    .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    wait_until_runnable(&path);
     path
+}
+
+/// Waits until a freshly written script can be spawned without `ETXTBSY`
+/// (another parallel test's fork can briefly inherit its writable fd).
+/// Sets `RUSTERM_PROBE_ONLY=1` so the script body never executes.
+fn wait_until_runnable(path: &Path) {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        match std::process::Command::new(path)
+            .env("RUSTERM_PROBE_ONLY", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                let status = child.wait().expect("probe script exits");
+                assert!(
+                    status.success(),
+                    "probe script {} exited with {status}",
+                    path.display()
+                );
+                return;
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
+                assert!(
+                    Instant::now() < until,
+                    "text file busy for too long: {}",
+                    path.display()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("{}: {error}", path.display()),
+        }
+    }
 }
 
 struct LiveWin {
@@ -223,7 +263,10 @@ fn slow_check_does_not_block_clicks_or_other_agents_and_leaves_tabs_alone() {
         bins.path(),
         "agy",
         &format!(
-            "while [ ! -f '{}' ]; do /bin/sleep 0.05; done; echo 'Signed in as dev@example.invalid (Google OAuth).'",
+            "case \"$*\" in\n\
+             'login --status') while [ ! -f '{}' ]; do /bin/sleep 0.05; done; echo 'Signed in as dev@example.invalid (Google OAuth).';;\n\
+             *) exit 1;;\n\
+             esac",
             release.display()
         ),
     );
@@ -348,7 +391,7 @@ fn cancelled_and_zero_exit_signin_rely_on_new_check_not_exit_code() {
     let agy_state = bins.path().join("agy-state");
     let codex_state = bins.path().join("codex-state");
     let codex_login_started = bins.path().join("codex-login-started");
-    let codex_exited = bins.path().join("codex-exited");
+    let codex_login_pid = bins.path().join("codex-login.pid");
     let codex_saw_exited = bins.path().join("codex-saw-exited");
     fs::write(&agy_state, "offline").unwrap();
     fs::write(&codex_state, "out").unwrap();
@@ -379,10 +422,11 @@ esac"#,
             state = agy_state.display()
         ),
     );
-    // Codex login traps HUP/TERM briefly before writing codex-exited, so a new
-    // check that does not wait for the login program to exit sees it missing.
-    // Wait for `codex-login-started` (written after the trap) before Cancel so
-    // the stand-in is guaranteed to have installed its handler.
+    // Codex login traps HUP/TERM briefly before exiting. Because `hang_up()`
+    // sends SIGKILL after `HANGUP_GRACE` (500 ms), proving exit via a marker
+    // written after the trap's sleep races on a slow machine. Instead record
+    // the login PID and verify from `login status` that this exact process is
+    // no longer alive (neither running nor replaced as the same codex login).
     write_script(
         bins.path(),
         "codex",
@@ -390,18 +434,32 @@ esac"#,
             r#"case "$*" in
   'login status')
     if [ "$(cat '{state}')" = "in" ]; then
-      if [ -f '{exited}' ]; then echo yes > '{saw}'; else echo no > '{saw}'; fi
+      pid="$(cat '{pid_file}' 2>/dev/null || true)"
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        stat="$(/bin/ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ')"
+        args="$(/bin/ps -o args= -p "$pid" 2>/dev/null || true)"
+        case "$stat" in
+          Z*|"") echo yes > '{saw}' ;;
+          *) case "$args" in
+               *codex*login*) echo no > '{saw}' ;;
+               *) echo yes > '{saw}' ;;
+             esac ;;
+        esac
+      else
+        echo yes > '{saw}'
+      fi
       echo "Logged in using ChatGPT" >&2; exit 0
     else
       echo "Not logged in" >&2; exit 1
     fi;;
   'login')
-    trap '/bin/sleep 0.25; echo done > "{exited}"; exit 143' HUP TERM INT
+    trap '/bin/sleep 0.25; exit 143' HUP TERM INT
+    echo $$ > '{pid_file}'
     echo started > '{started}'
     /bin/sleep 10;;
 esac"#,
             state = codex_state.display(),
-            exited = codex_exited.display(),
+            pid_file = codex_login_pid.display(),
             saw = codex_saw_exited.display(),
             started = codex_login_started.display(),
         ),
@@ -471,7 +529,10 @@ fn settings_recheck_only_on_open_and_explicit_check_not_subpage_return() {
         bins.path(),
         "agy",
         &format!(
-            "echo x >> '{}'; echo 'Signed in as dev@example.invalid (Google OAuth).'",
+            "case \"$*\" in\n\
+             'login --status') echo x >> '{}'; echo 'Signed in as dev@example.invalid (Google OAuth).';;\n\
+             *) exit 1;;\n\
+             esac",
             count_file.display()
         ),
     );
@@ -595,7 +656,8 @@ fn late_old_check_cannot_overwrite_newer_state() {
         bins.path(),
         "agy",
         &format!(
-            "if [ -f '{}' ]; then echo 'Signed in as dev@example.invalid (Google OAuth).'; exit 0; fi\n\
+            "if [ \"$1\" != \"login\" ]; then exit 1; fi\n\
+             if [ -f '{}' ]; then echo 'Signed in as dev@example.invalid (Google OAuth).'; exit 0; fi\n\
              echo $$ > '{}'\n\
              echo started > '{}'\n\
              while [ ! -f '{}' ]; do /bin/sleep 0.05; done\n\
@@ -677,7 +739,8 @@ fn closing_window_cancels_running_check_process() {
         bins.path(),
         "agy",
         &format!(
-            "echo $$ > '{}'; echo started > '{}'; exec /bin/sleep 30",
+            "if [ \"$1\" != \"login\" ]; then exit 1; fi\n\
+             echo $$ > '{}'; echo started > '{}'; exec /bin/sleep 30",
             pid_file.display(),
             started_file.display()
         ),
@@ -808,7 +871,7 @@ fn reopening_settings_after_cancel_waits_for_late_login_exit() {
     let bins = TempDir::new("cancel-reopen");
     let codex_state = bins.path().join("codex-state");
     let login_started = bins.path().join("login-started");
-    let codex_exited = bins.path().join("codex-exited");
+    let codex_login_pid = bins.path().join("codex-login.pid");
     let codex_saw_exited = bins.path().join("codex-saw-exited");
     fs::write(&codex_state, "out").unwrap();
 
@@ -829,18 +892,32 @@ fn reopening_settings_after_cancel_waits_for_late_login_exit() {
             r#"case "$*" in
   'login status')
     if [ "$(cat '{state}')" = "in" ]; then
-      if [ -f '{exited}' ]; then echo yes >> '{saw}'; else echo no >> '{saw}'; fi
+      pid="$(cat '{pid_file}' 2>/dev/null || true)"
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        stat="$(/bin/ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ')"
+        args="$(/bin/ps -o args= -p "$pid" 2>/dev/null || true)"
+        case "$stat" in
+          Z*|"") echo yes >> '{saw}' ;;
+          *) case "$args" in
+               *codex*login*) echo no >> '{saw}' ;;
+               *) echo yes >> '{saw}' ;;
+             esac ;;
+        esac
+      else
+        echo yes >> '{saw}'
+      fi
       echo "Logged in using ChatGPT" >&2; exit 0
     else
       echo "Not logged in" >&2; exit 1
     fi;;
   'login')
-    trap '/bin/sleep 0.35; echo done > "{exited}"; exit 143' HUP TERM INT
+    trap '/bin/sleep 0.35; exit 143' HUP TERM INT
+    echo $$ > '{pid_file}'
     echo started > '{started}'
     /bin/sleep 10;;
 esac"#,
             state = codex_state.display(),
-            exited = codex_exited.display(),
+            pid_file = codex_login_pid.display(),
             saw = codex_saw_exited.display(),
             started = login_started.display(),
         ),
