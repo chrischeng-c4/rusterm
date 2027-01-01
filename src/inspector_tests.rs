@@ -669,3 +669,54 @@ fn shell_tab_asking_pins_questions_and_stops_git_changes_until_overview_unfolded
         Some((folder, Some("main".to_owned())))
     );
 }
+
+#[test]
+fn next_tick_follows_messages_section_and_not_overview() {
+    let mut session = Session::new("~/dev/a", None, Program::Claude, Status::Idle);
+    session.tab_id = "tab-tick-msg".to_owned();
+    session.live = Some(1);
+    session.status_since = None;
+    let mut rusterm = Rusterm::new(vec![Workspace::new("w", vec![session])]);
+    rusterm.window = (1400., 900.);
+    rusterm.inspector_open = true;
+    rusterm
+        .msg_queue
+        .enqueue(crate::msg_queue::QueuedMsg {
+            id: 1,
+            profile_id: rusterm.profile.id.clone(),
+            tab_id: "tab-tick-msg".to_owned(),
+            workspace: "w".to_owned(),
+            from_session_id: Some(2),
+            from_label: "alpha".to_owned(),
+            raw_message: "wait".to_owned(),
+            formatted: "wait".to_owned(),
+            expected_program: crate::msg_queue::ProgramKind::Claude,
+            expected_live: Some(1),
+            queued_at_ms: crate::msg_queue_view::wall_now_ms(),
+            direct_reply: None,
+        })
+        .unwrap();
+
+    // Overview is open, Messages is folded -> no tick from waiting message.
+    assert_eq!(
+        rusterm.next_tick(),
+        None,
+        "folded Messages must not schedule a tick while Overview is open"
+    );
+
+    // Fold Overview, unfold Messages -> tick is scheduled from waiting message.
+    rusterm
+        .inspector_sections
+        .set_open(InspectorSection::Overview, false);
+    rusterm
+        .inspector_sections
+        .set_open(InspectorSection::Messages, true);
+    assert!(
+        rusterm.next_tick().is_some(),
+        "open Messages must schedule a tick for waiting message"
+    );
+
+    // Close Inspector -> no tick.
+    rusterm.inspector_open = false;
+    assert_eq!(rusterm.next_tick(), None);
+}

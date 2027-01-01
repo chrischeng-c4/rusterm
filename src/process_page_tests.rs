@@ -186,12 +186,42 @@ fn inspector_sections_saved_list_handles_missing_unknown_duplicates_and_bad_valu
             InspectorSection::Overview,
             InspectorSection::Processes,
             InspectorSection::Questions,
+            InspectorSection::Messages,
         ]
     );
     assert!(sections.is_open(InspectorSection::Overview));
     assert!(!sections.is_open(InspectorSection::Processes));
     assert!(!sections.is_open(InspectorSection::Questions));
+    assert!(!sections.is_open(InspectorSection::Messages));
     assert!(sections.to_saved().is_empty(), "default omits field");
+
+    // #556 saved list (3 entries, custom order, without `messages`) keeps order and
+    // folding of the existing entries and appends `messages` last, folded.
+    let old_custom = serde_json::json!([
+        { "id": "questions", "open": true },
+        { "id": "overview", "open": false },
+        { "id": "processes", "open": true }
+    ]);
+    let old_saved: Saved = serde_json::from_value(serde_json::json!({
+        "selected": 0,
+        "inspector_sections": old_custom,
+        "workspaces": []
+    }))
+    .unwrap();
+    let migrated = InspectorSections::from_saved(&old_saved.inspector_sections);
+    assert_eq!(
+        migrated.order(),
+        vec![
+            InspectorSection::Questions,
+            InspectorSection::Overview,
+            InspectorSection::Processes,
+            InspectorSection::Messages,
+        ]
+    );
+    assert!(migrated.is_open(InspectorSection::Questions));
+    assert!(!migrated.is_open(InspectorSection::Overview));
+    assert!(migrated.is_open(InspectorSection::Processes));
+    assert!(!migrated.is_open(InspectorSection::Messages));
 
     // Unknown id is kept in place and not shown; missing section added at usual place.
     let raw = vec![
@@ -215,15 +245,17 @@ fn inspector_sections_saved_list_handles_missing_unknown_duplicates_and_bad_valu
             InspectorSection::Overview,
             InspectorSection::Processes,
             InspectorSection::Questions,
+            InspectorSection::Messages,
         ]
     );
     assert!(!with_unknown.is_open(InspectorSection::Overview));
     assert!(!with_unknown.is_open(InspectorSection::Processes));
     assert!(with_unknown.is_open(InspectorSection::Questions));
+    assert!(!with_unknown.is_open(InspectorSection::Messages));
     let kept = with_unknown.to_saved();
     assert_eq!(
         kept.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
-        vec!["overview", "processes", "loops", "questions"]
+        vec!["overview", "processes", "loops", "questions", "messages"]
     );
     assert!(kept[2].open);
 
@@ -249,12 +281,13 @@ fn inspector_sections_saved_list_handles_missing_unknown_duplicates_and_bad_valu
             InspectorSection::Questions,
             InspectorSection::Overview,
             InspectorSection::Processes,
+            InspectorSection::Messages,
         ]
     );
     assert!(deduped.is_open(InspectorSection::Questions));
-    assert_eq!(deduped.entries().len(), 3);
+    assert_eq!(deduped.entries().len(), 4);
 
-    // Missing overview & processes inserts them before questions.
+    // Missing overview & processes inserts them before questions; messages last.
     let only_q = InspectorSections::from_saved(&[SavedInspectorSection {
         id: "questions".to_owned(),
         open: true,
@@ -265,6 +298,7 @@ fn inspector_sections_saved_list_handles_missing_unknown_duplicates_and_bad_valu
             InspectorSection::Overview,
             InspectorSection::Processes,
             InspectorSection::Questions,
+            InspectorSection::Messages,
         ]
     );
 
@@ -318,11 +352,13 @@ fn pinning_reorders_without_saving_supports_transient_fold_and_resets_for_next_q
             InspectorSection::Questions,
             InspectorSection::Overview,
             InspectorSection::Processes,
+            InspectorSection::Messages,
         ]
     );
     assert!(rusterm.section_open(&tab1, InspectorSection::Questions));
     assert!(!rusterm.section_open(&tab1, InspectorSection::Overview));
     assert!(!rusterm.section_open(&tab1, InspectorSection::Processes));
+    assert!(!rusterm.section_open(&tab1, InspectorSection::Messages));
     assert_eq!(rusterm.counted_folder(), None);
     assert_eq!(rusterm.process_detail(), None);
     assert_eq!(
@@ -337,16 +373,19 @@ fn pinning_reorders_without_saving_supports_transient_fold_and_resets_for_next_q
             InspectorSection::Overview,
             InspectorSection::Processes,
             InspectorSection::Questions,
+            InspectorSection::Messages,
         ]
     );
     assert!(rusterm.section_open(&tab2, InspectorSection::Overview));
     assert!(rusterm.section_open(&tab2, InspectorSection::Processes));
 
-    // User folds pinned Questions and unfolds Overview while Q1 waits (still unsaved).
+    // User folds pinned Questions and unfolds Overview and Messages while Q1 waits (still unsaved).
     assert!(!rusterm.toggle_section(&tab1, InspectorSection::Questions));
     assert!(rusterm.toggle_section(&tab1, InspectorSection::Overview));
+    assert!(rusterm.toggle_section(&tab1, InspectorSection::Messages));
     assert!(!rusterm.section_open(&tab1, InspectorSection::Questions));
     assert!(rusterm.section_open(&tab1, InspectorSection::Overview));
+    assert!(rusterm.section_open(&tab1, InspectorSection::Messages));
     assert_eq!(
         rusterm.counted_folder(),
         Some(std::path::PathBuf::from("/made/up"))
@@ -356,11 +395,12 @@ fn pinning_reorders_without_saving_supports_transient_fold_and_resets_for_next_q
         saved_before
     );
 
-    // Second question (tok-2) unfolds Questions again and folds Overview again.
+    // Second question (tok-2) unfolds Questions again and folds Overview/Messages again.
     rusterm.asks.clear_test_waiting();
     rusterm.asks.push_test_waiting("tok-2", 10);
     assert!(rusterm.section_open(&tab1, InspectorSection::Questions));
     assert!(!rusterm.section_open(&tab1, InspectorSection::Overview));
+    assert!(!rusterm.section_open(&tab1, InspectorSection::Messages));
 
     // Question ends: saved order and folding return.
     rusterm.asks.clear_test_waiting();
@@ -373,11 +413,13 @@ fn pinning_reorders_without_saving_supports_transient_fold_and_resets_for_next_q
             InspectorSection::Overview,
             InspectorSection::Processes,
             InspectorSection::Questions,
+            InspectorSection::Messages,
         ]
     );
     assert!(rusterm.section_open(&tab1_after, InspectorSection::Overview));
     assert!(rusterm.section_open(&tab1_after, InspectorSection::Processes));
     assert!(!rusterm.section_open(&tab1_after, InspectorSection::Questions));
+    assert!(!rusterm.section_open(&tab1_after, InspectorSection::Messages));
 }
 
 #[test]
