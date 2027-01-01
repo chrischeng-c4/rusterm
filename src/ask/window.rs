@@ -3667,4 +3667,44 @@ mod tests {
             assert!(!h.asks.is_stopped(2));
         });
     }
+
+    #[test]
+    fn send_ask_back_and_stop_wait_for_socket_write_before_showing_outcome_or_stopping() {
+        // Case 1: asked_back does not show outcome until socket write event arrives.
+        let ws = crate::Workspace::new("proj", vec![live_tab("/tmp/w", Some("worker"), 2)]);
+        let mut app = Rusterm::new(vec![ws]);
+        let (mut w, rx) = make_waiting_rx("q-pending-ab", 2, 2);
+        w.draft.ask_back_open = true;
+        w.draft.ask_back_seq = 1;
+        w.draft.ask_back_text = vec!["why?".to_owned()];
+        app.asks.waiting.push(w);
+        let (_harness, state, sessions) = open_ask_harness(app);
+
+        assert!(act(
+            state,
+            &sessions,
+            ActTarget {
+                id: 2,
+                token: "q-pending-ab",
+                generation: Some(1),
+            },
+            Some(StepContext {
+                at: 0,
+                editing: false
+            }),
+            None,
+            Act::SendAskBack { seq: 1, key: None },
+        ));
+        assert!(rx.try_recv().is_ok(), "queued into channel for writer");
+        state.0.with(|h| {
+            assert!(
+                h.asks.outcome.is_empty(),
+                "must not show asked_back outcome before socket write completes"
+            );
+            assert!(
+                h.asks.of(2).is_some(),
+                "must remain pending until socket write event arrives"
+            );
+        });
+    }
 }

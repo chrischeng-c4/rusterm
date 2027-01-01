@@ -4760,19 +4760,17 @@ fn close_confirms_first_blocks_keys_behind_and_sends_stopped_once() {
     assert!(window.texts().contains("Keep the question"));
     assert!(window.texts().contains("Tell it to stop"));
 
-    // Focus lands on Keep the question; stray Enter keeps it.
+    // Focus lands on Keep the question; stray Enter keeps it and restores ask-back-input + focus.
     assert_eq!(window.focused().as_deref(), Some("ask-stop-keep"));
     stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
     window.gone("ask-stop-bar");
-    assert!(window.has("ask-panel"));
-    assert_eq!(window.focused().as_deref(), Some("ask-close"));
-
-    // Reopen ask-first: text survived ✕ cancellation.
-    window.press("ask-first");
+    window.shows("ask-back-input");
     assert_eq!(value_of(&window, "ask-back-input"), "keep this question");
+    assert_eq!(window.focused().as_deref(), Some("ask-back-input"));
     window.press("ask-back-cancel");
 
-    // Open confirmation again; number keys, arrows, and Esc do not reach choices.
+    // Open confirmation from choices; number keys, arrows, and Esc do not reach choices,
+    // and Esc restores focus to ask-close.
     window.press("ask-close");
     window.shows("ask-stop-bar");
     stroke_key(
@@ -4793,6 +4791,7 @@ fn close_confirms_first_blocks_keys_behind_and_sends_stopped_once() {
     stroke_key(&mut window, Key::Escape, None, Modifiers::default(), false);
     window.gone("ask-stop-bar");
     assert!(window.has("ask-panel"));
+    assert_eq!(window.focused().as_deref(), Some("ask-close"));
 
     // Confirm stop once.
     window.press("ask-close");
@@ -4858,6 +4857,45 @@ fn caller_gone_while_asking_back_or_confirming_stop_shows_left_notice() {
             .contains("The agent was told to stop and wait for you."));
         assert_eq!(window.focused().as_deref(), Some("ask-notice"));
     }
+}
+
+#[test]
+fn cmd_j_back_to_ask_back_input_guards_stray_enter_for_220ms() {
+    let mut window = Window::open();
+    let caller = window.caller();
+    let asked = caller.ask(&[], &login());
+    window.open_questions();
+    window.press("ask-first");
+    set_text(&mut window, "ask-back-input", "unfinished question");
+
+    // Leave panel focus to terminal while keeping ask-back-input open.
+    let term_id = format!("terminal-input-{}", caller.session);
+    focus_id(&mut window, &term_id);
+    assert_eq!(window.focused().as_deref(), Some(term_id.as_str()));
+
+    // Cmd+J returns focus to ask-back-input and arms the 220 ms Enter guard.
+    window.key(Key::Character("j".into()), command_j());
+    assert_eq!(window.focused().as_deref(), Some("ask-back-input"));
+
+    // Immediate stray Enter must NOT send unfinished text.
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    assert!(
+        window.has("ask-back-input"),
+        "stray Enter right after Cmd+J must not send unfinished ask-back text"
+    );
+    assert_eq!(value_of(&window, "ask-back-input"), "unfinished question");
+
+    // After the guard expires, Enter sends the text once.
+    let_pass(&mut window, Duration::from_millis(260));
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    assert_eq!(
+        window.answer_of(asked),
+        json!({
+            "result": "asked_back",
+            "message": "unfinished question",
+            "next": ASKED_BACK_NEXT
+        })
+    );
 }
 
 #[test]
