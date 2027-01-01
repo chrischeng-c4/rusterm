@@ -37,10 +37,8 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(label: &str) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "rusterm-isec-{label}-{}-{n}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("rusterm-isec-{label}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create scratch dir");
         Self(dir)
@@ -294,9 +292,8 @@ impl AskWindow {
     fn ask(&self, session: u64, profile: &str, title: &str, text: &str, options: &[&str]) -> Child {
         let body = json!({
             "questions": [{
-                "header": title,
+                "name": title,
                 "question": text,
-                "multi_select": false,
                 "options": options.iter().map(|l| json!({
                     "label": l,
                     "description": format!("Description for {l}"),
@@ -332,7 +329,12 @@ impl AskWindow {
             self.harness.settle(Duration::from_millis(20), LIMIT);
         }
         let mut out = String::new();
-        child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
         serde_json::from_str(out.trim()).expect("ask json output")
     }
 }
@@ -439,8 +441,11 @@ fn section_folding_is_shared_across_tabs_and_saved_on_cold_restart() {
         let Some(arr) = v["inspector_sections"].as_array() else {
             return false;
         };
-        arr.iter().any(|e| e["id"] == "overview" && e["open"] == false)
-            && arr.iter().any(|e| e["id"] == "processes" && e["open"] == true)
+        arr.iter()
+            .any(|e| e["id"] == "overview" && e["open"] == false)
+            && arr
+                .iter()
+                .any(|e| e["id"] == "processes" && e["open"] == true)
     });
     drop(h);
 
@@ -484,12 +489,8 @@ fn section_folding_is_restored_on_daemon_reattach_path() {
 
     // GUI 1 restores, detaches keeping daemon alive.
     {
-        let (sock1, file1, control1, script1) = (
-            sock.clone(),
-            file.clone(),
-            control.clone(),
-            script.clone(),
-        );
+        let (sock1, file1, control1, script1) =
+            (sock.clone(), file.clone(), control.clone(), script.clone());
         let mut h1 = Harness::open(WIDE.0, WIDE.1, move |wake| {
             rusterm::live_app_with_daemon_and_control(
                 move || wake.wake(),
@@ -515,7 +516,9 @@ fn section_folding_is_restored_on_daemon_reattach_path() {
             .activate("quit-detach")
             .expect("detach button");
         h1.draw();
+        assert!(h1.runtime_mut().take_close());
     }
+    std::thread::sleep(Duration::from_millis(120));
 
     // GUI 2 reattaches to the running daemon with the same saved file.
     let (sock2, file2, control2) = (sock.clone(), file.clone(), control.clone());
@@ -548,10 +551,25 @@ fn section_folding_is_restored_on_daemon_reattach_path() {
         .activate("quit-stop-all")
         .expect("stop-all button");
     h2.draw();
+    if has(&h2, "stop-confirm") {
+        press(&mut h2, "stop-confirm");
+    }
     let deadline = Instant::now() + LIMIT;
-    while !h2.runtime_mut().take_close() {
-        assert!(Instant::now() < deadline, "did not close");
-        h2.take_wake(Duration::from_millis(20));
+    loop {
+        h2.draw();
+        if has(&h2, "stop-confirm") {
+            press(&mut h2, "stop-confirm");
+        }
+        if h2.runtime_mut().take_close() {
+            break;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            let dom = h2.runtime().dom();
+            let texts: Vec<_> = dom.iter().filter_map(|(_, n)| n.text_value()).collect();
+            panic!("did not close: {texts:?}");
+        }
+        let _ = h2.take_wake(left.min(Duration::from_millis(50)));
     }
     drop(h2);
     server.join();
@@ -578,7 +596,11 @@ fn waiting_question_pins_without_taking_focus_or_resizing_and_cmd_j_unfolds_and_
         Some(term.as_str()),
         "question arrival must not steal focus"
     );
-    assert_eq!(w.term_size(), size_before, "pinning must not resize terminal");
+    assert_eq!(
+        w.term_size(),
+        size_before,
+        "pinning must not resize terminal"
+    );
     assert_eq!(
         expanded_of(&w.harness, "inspector-section-questions"),
         Some(true)
@@ -607,7 +629,11 @@ fn waiting_question_pins_without_taking_focus_or_resizing_and_cmd_j_unfolds_and_
         Some("inspector-section-questions")
     );
     assert!(has(&w.harness, "inspector-waiting-dot"));
-    assert_eq!(w.term_size(), size_before, "folding must not resize terminal");
+    assert_eq!(
+        w.term_size(),
+        size_before,
+        "folding must not resize terminal"
+    );
 
     // ⌘J unfolds Questions, clears waiting dot, and moves focus into the question.
     key(&mut w.harness, Key::Character("j".into()), meta());
@@ -649,7 +675,13 @@ fn pinned_question_stays_reachable_at_500x700_and_320x640() {
         let mut w = AskWindow::open(size);
         let (session, profile) = w.first_caller();
         let size_before = w.term_size();
-        let q1 = w.ask(session, &profile, "Size", "Pick one option", &["Alpha", "Beta"]);
+        let q1 = w.ask(
+            session,
+            &profile,
+            "Size",
+            "Pick one option",
+            &["Alpha", "Beta"],
+        );
         w.shows("inspector-waiting-dot");
         press(&mut w.harness, "inspector-toggle-btn");
         w.shows("ask-panel");

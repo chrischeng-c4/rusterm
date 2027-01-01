@@ -107,6 +107,59 @@ impl FeatureOverrides {
     }
 }
 
+/// One entry of the saved Tab Inspector section list (#539).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedInspectorSection {
+    pub id: String,
+    pub open: bool,
+}
+
+/// Default built-in Inspector sections order and folding (#539).
+pub(crate) fn is_default_inspector_sections(entries: &[SavedInspectorSection]) -> bool {
+    const DEFAULT: [(&str, bool); 3] = [
+        ("overview", true),
+        ("processes", false),
+        ("questions", false),
+    ];
+    entries.is_empty()
+        || (entries.len() == DEFAULT.len()
+            && entries
+                .iter()
+                .zip(DEFAULT)
+                .all(|(entry, (id, open))| entry.id == id && entry.open == open))
+}
+
+/// Deserializes `inspector_sections`, falling back to an empty list (first-start
+/// state) when the value cannot be read so the rest of the file still loads.
+fn deserialize_inspector_sections<'de, D>(
+    deserializer: D,
+) -> Result<Vec<SavedInspectorSection>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let Some(items) = value.as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            return Ok(Vec::new());
+        };
+        let (Some(id), Some(open)) = (
+            obj.get("id").and_then(serde_json::Value::as_str),
+            obj.get("open").and_then(serde_json::Value::as_bool),
+        ) else {
+            return Ok(Vec::new());
+        };
+        out.push(SavedInspectorSection {
+            id: id.to_owned(),
+            open,
+        });
+    }
+    Ok(out)
+}
+
 /// All that is kept.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Saved {
@@ -123,6 +176,13 @@ pub(crate) struct Saved {
     /// Whether the Tab Inspector is open. A file of an older version has none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inspector_open: bool,
+    /// Ordered folding state of the Tab Inspector sections (#539).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_inspector_sections",
+        skip_serializing_if = "is_default_inspector_sections"
+    )]
+    pub inspector_sections: Vec<SavedInspectorSection>,
     /// The switch of `claude_tab` is off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plain_terminal: bool,
@@ -566,6 +626,7 @@ mod tests {
             inactive: vec![],
             profile_index: 0,
             inspector_open: false,
+            inspector_sections: Vec::new(),
             plain_terminal: false,
             active: SavedDesk {
                 filter: String::new(),

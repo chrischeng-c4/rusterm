@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crate::inspector::{
     count_by, elapsed, fits, next_change, one_line, width_of, Changes, ChangesWorker, Ticker,
 };
-use crate::process_page::InspectorPage;
+use crate::process_page::InspectorSection;
 use crate::seen::Seen;
 use crate::terminal::{ProgramStatus, State};
 use crate::worktree_diff::tests::{Scratch, PLENTY};
@@ -392,10 +392,25 @@ fn a_folder_is_counted_only_while_its_line_can_be_seen() {
         assert_eq!(rusterm.counted_folder(), None, "the panel is hidden");
         rusterm.window = (1400., 900.);
 
-        rusterm.inspector_page = InspectorPage::Processes;
-        // A shell tab has no pages, so its line is there.
-        let counted = (program == Program::Shell).then(|| folder.clone());
-        assert_eq!(rusterm.counted_folder(), counted, "{program:?}");
+        // Unfolding Processes alone does not turn off Overview.
+        rusterm
+            .inspector_sections
+            .set_open(InspectorSection::Processes, true);
+        assert_eq!(
+            rusterm.counted_folder(),
+            Some(folder.clone()),
+            "{program:?}: Overview stays unfolded"
+        );
+
+        // Folding Overview stops git counts for both agent and shell tabs.
+        rusterm
+            .inspector_sections
+            .set_open(InspectorSection::Overview, false);
+        assert_eq!(
+            rusterm.counted_folder(),
+            None,
+            "{program:?}: Overview is folded"
+        );
     }
 }
 
@@ -517,7 +532,7 @@ fn narrow_inspector_panel_clamps_width_and_shows_return_to_terminal_control() {
 }
 
 #[test]
-fn shell_tab_shows_questions_tab_only_while_asking() {
+fn shell_tab_shows_questions_section_only_while_asking() {
     let make = |asking: bool| {
         let mut session = Session::new("~/dev/a", None, Program::Shell, Status::Idle);
         session.asking = asking;
@@ -527,14 +542,14 @@ fn shell_tab_shows_questions_tab_only_while_asking() {
         app
     };
     let (empty, _) = mount_inspector(make(false));
-    assert!(!has_id(&empty, "inspector-tab-questions"));
-    assert!(!has_id(&empty, "inspector-tab-overview"));
-    assert!(!has_id(&empty, "inspector-tab-processes"));
+    assert!(has_id(&empty, "inspector-section-overview"));
+    assert!(!has_id(&empty, "inspector-section-questions"));
+    assert!(!has_id(&empty, "inspector-section-processes"));
 
     let (asking, _) = mount_inspector(make(true));
-    assert!(has_id(&asking, "inspector-tab-overview"));
-    assert!(has_id(&asking, "inspector-tab-questions"));
-    assert!(!has_id(&asking, "inspector-tab-processes"));
+    assert!(has_id(&asking, "inspector-section-overview"));
+    assert!(has_id(&asking, "inspector-section-questions"));
+    assert!(!has_id(&asking, "inspector-section-processes"));
 }
 
 #[test]
@@ -553,44 +568,68 @@ fn toggle_button_shows_waiting_dot_when_asking_and_questions_not_visible() {
     harness.draw();
     harness.draw();
     assert!(
-        has_id(&harness, "inspector-waiting-dot"),
-        "still shown on Overview"
+        !has_id(&harness, "inspector-waiting-dot"),
+        "pinned Questions is unfolded and visible"
     );
 
     harness
         .runtime_mut()
-        .activate("inspector-tab-questions")
+        .activate("inspector-section-questions")
         .unwrap();
     harness.draw();
     harness.draw();
     assert!(
-        !has_id(&harness, "inspector-waiting-dot"),
-        "cleared when Questions is visible"
+        has_id(&harness, "inspector-waiting-dot"),
+        "dot returns when user folds the pinned Questions section"
     );
 }
 
 #[test]
-fn questions_page_stops_git_changes_and_process_detail_and_is_not_saved() {
+fn folded_sections_stop_git_changes_and_process_detail_and_save_folding() {
     let app = agent_app(1280., 800.);
     let before = serde_json::to_string(&app.saved()).unwrap();
     let (mut harness, kept) = mount_inspector(app);
+    let state = kept.borrow().unwrap().0;
+    assert_eq!(
+        state.with(Rusterm::counted_folder),
+        Some(PathBuf::from("/made/up"))
+    );
+    assert_eq!(state.with(Rusterm::process_detail), None);
+
+    // Folding Overview stops git changes; unfolding Processes starts process detail.
     harness
         .runtime_mut()
-        .activate("inspector-tab-questions")
+        .activate("inspector-section-overview")
+        .unwrap();
+    harness
+        .runtime_mut()
+        .activate("inspector-section-processes")
         .unwrap();
     harness.draw();
 
-    let state = kept.borrow().unwrap().0;
     assert_eq!(state.with(Rusterm::counted_folder), None);
-    assert_eq!(state.with(Rusterm::process_detail), None);
-    assert_eq!(
+    assert!(state.with(Rusterm::process_detail).is_some());
+    assert_ne!(
         serde_json::to_string(&state.with(Rusterm::saved)).unwrap(),
-        before
+        before,
+        "folding state must be persisted"
     );
+
+    // Both Overview and Processes can be unfolded and read at the same time.
+    harness
+        .runtime_mut()
+        .activate("inspector-section-overview")
+        .unwrap();
+    harness.draw();
+    assert_eq!(
+        state.with(Rusterm::counted_folder),
+        Some(PathBuf::from("/made/up"))
+    );
+    assert!(state.with(Rusterm::process_detail).is_some());
 }
 
 #[test]
-fn shell_tab_asking_on_questions_page_stops_git_changes_and_pr_lookup_until_overview() {
+fn shell_tab_asking_pins_questions_and_stops_git_changes_until_overview_unfolded() {
     let folder = PathBuf::from("/made/up");
     let mut shell = Session::new("~/dev/a", None, Program::Shell, Status::Idle);
     shell.path = Some(folder.clone());
@@ -600,19 +639,13 @@ fn shell_tab_asking_on_questions_page_stops_git_changes_and_pr_lookup_until_over
     rusterm.window = (1400., 900.);
     rusterm.inspector_open = true;
 
-    rusterm.inspector_page = InspectorPage::Overview;
-    assert_eq!(rusterm.counted_folder(), Some(folder.clone()));
+    // Pinned Questions folds Overview, pausing git changes.
+    assert_eq!(rusterm.counted_folder(), None);
     assert_eq!(rusterm.pull_key(), None);
 
-    rusterm.inspector_page = InspectorPage::Questions;
-    assert_eq!(
-        rusterm.counted_folder(),
-        None,
-        "asking shell on Questions must pause git changes"
-    );
-    assert_eq!(rusterm.pull_key(), None);
-
-    rusterm.inspector_page = InspectorPage::Overview;
+    // Unfolding Overview transiently resumes git changes on shell tab (still no PR lookup).
+    let s = rusterm.workspaces[0].sessions[0].clone();
+    rusterm.toggle_section(&s, InspectorSection::Overview);
     assert_eq!(rusterm.counted_folder(), Some(folder.clone()));
     assert_eq!(rusterm.pull_key(), None);
 
@@ -624,11 +657,12 @@ fn shell_tab_asking_on_questions_page_stops_git_changes_and_pr_lookup_until_over
     agent_app.window = (1400., 900.);
     agent_app.inspector_open = true;
 
-    agent_app.inspector_page = InspectorPage::Questions;
+    // Pinned Questions folds Overview, pausing both git changes and PR lookup.
     assert_eq!(agent_app.counted_folder(), None);
     assert_eq!(agent_app.pull_key(), None);
 
-    agent_app.inspector_page = InspectorPage::Overview;
+    let a = agent_app.workspaces[0].sessions[0].clone();
+    agent_app.toggle_section(&a, InspectorSection::Overview);
     assert_eq!(agent_app.counted_folder(), Some(folder.clone()));
     assert_eq!(
         agent_app.pull_key(),

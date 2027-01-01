@@ -330,19 +330,22 @@ exec cat >>'{log}'"#,
 }
 
 #[test]
-fn a_shell_tab_has_no_page_row() {
+fn a_shell_tab_has_no_processes_section() {
     let mut shell = open("norow", true);
     shell.ready();
-    assert!(!shell.window.has("inspector-tab-overview"));
+    assert!(shell.window.has("inspector-section-overview"));
+    assert!(!shell.window.has("inspector-section-processes"));
 }
 
 #[test]
-fn an_agent_tab_has_the_page_row_and_nothing_of_the_shell() {
+fn an_agent_tab_has_the_processes_section_and_nothing_of_the_shell() {
     let script = "printf '\\033]7501;state=working:app=claude-code\\033\\\\'; sleep 30";
     home();
     let mut window = Window::sh(script);
     window.inspect();
-    window.wait("the page row", |w| w.has("inspector-tab-overview"));
+    window.wait("the processes section", |w| {
+        w.has("inspector-section-processes")
+    });
     assert!(!window.has(BUTTON));
     assert!(!window.has("inspector-resume-0"));
 }

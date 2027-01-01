@@ -493,10 +493,13 @@ fn no_key_reaches_the_terminal_while_the_field_is_drawn() {
         h.runtime().dom().by_id("inspector-pane").is_some()
     });
     if !has(&app, "inspector-questions") {
-        wait(&mut app.harness, "questions tab", |h| {
-            h.runtime().dom().by_id("inspector-tab-questions").is_some()
+        wait(&mut app.harness, "questions section", |h| {
+            h.runtime()
+                .dom()
+                .by_id("inspector-section-questions")
+                .is_some()
         });
-        click(&mut app, "inspector-tab-questions", 1);
+        click(&mut app, "inspector-section-questions", 1);
     }
     wait(&mut app.harness, "questions page", |h| {
         h.runtime().dom().by_id("inspector-questions").is_some()

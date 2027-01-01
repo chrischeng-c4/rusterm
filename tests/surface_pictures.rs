@@ -257,7 +257,7 @@ fn the_settings_with_their_tabs_in_pictures() {
     shot.write(&folder, "wide-tab-settings");
 
     let mut shot = Shot::open((1280., 800.), inspecting());
-    if shot.act_if_shown("inspector-tab-processes") {
+    if shot.act_if_shown("inspector-section-processes") {
         shot.write(&folder, "wide-inspector-processes");
     }
 }
@@ -396,5 +396,189 @@ fn the_page_of_auto_ask_in_pictures() {
         shot.write(&folder, name);
         shot.act("judge-haiku");
         shot.write(&folder, &format!("{name}-haiku"));
+    }
+}
+
+/// Pictures of the #539 PR 1 foldable Inspector sections: `open`, `folded`,
+/// `question`, and `shell`, wide (`1280x800`) and narrow (`760x720`).
+#[test]
+#[ignore = "draws on a GPU and writes pictures"]
+fn inspector_sections_539_in_pictures() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use home::Alone;
+    use rusterm::cli::send_request;
+    use rusterm::terminal::SpawnOptions;
+    use rusterm::Launch;
+    use serde_json::json;
+    use surface_platform::Clipboard;
+    use weave_desktop::testing::Harness;
+
+    let folder = picture_folder();
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let agent = |status| {
+        let mut s = Session::new("~/checkout", Some("main"), Program::Claude, status);
+        s.reported = true;
+        s.status_since = Some(Instant::now() - Duration::from_secs(240));
+        s.session_name = Some("checkout:login".to_owned());
+        s.task_title = Some("Refactor the checkout form".to_owned());
+        s
+    };
+    let agent_app = || {
+        let mut r = Rusterm::new(vec![Workspace::new(
+            "checkout",
+            vec![agent(Status::Running)],
+        )]);
+        r.inspector_open = true;
+        r
+    };
+    let shell_app = || {
+        let mut s = Session::new("~/checkout", Some("main"), Program::Shell, Status::Idle);
+        s.branch = Some("main".to_owned());
+        let mut r = Rusterm::new(vec![Workspace::new("checkout", vec![s])]);
+        r.inspector_open = true;
+        r
+    };
+    let open_panel = |shot: &mut Shot| {
+        if shot.runtime.dom().by_id("inspector-pane").is_none() {
+            shot.act("inspector-toggle-btn");
+        }
+    };
+
+    for (prefix, size) in [("wide", (1280., 800.)), ("narrow", (760., 720.))] {
+        let mut shot = Shot::open(size, agent_app());
+        open_panel(&mut shot);
+        shot.write(&folder, &format!("539-{prefix}-open"));
+
+        shot.act("inspector-section-overview");
+        shot.write(&folder, &format!("539-{prefix}-folded"));
+
+        let mut shot = Shot::open(size, shell_app());
+        open_panel(&mut shot);
+        shot.write(&folder, &format!("539-{prefix}-shell"));
+
+        // Live question pinned at the top with amber border.
+        let sock =
+            std::env::temp_dir().join(format!("rt-pic-539-{prefix}-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let for_app = sock.clone();
+        let mut harness = Harness::open(size.0, size.1, move |wake| {
+            rusterm::live_app_with_control(
+                move || wake.wake(),
+                || {
+                    let mut opts = SpawnOptions::new("/bin/sh", "/tmp")
+                        .args(["-c", "stty -echo; printf '\\033]7501;state=working:app=claude-code\\033\\\\'; read a"])
+                        .env("PATH", "/usr/bin:/bin");
+                    opts.alone();
+                    Ok(Launch {
+                        options: opts,
+                        fallback: false,
+                    })
+                },
+                Clipboard::memory(),
+                None,
+                for_app.clone(),
+            )
+        });
+        let wait_dom = |h: &mut Harness, id: &str| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while h.runtime().dom().by_id(id).is_none() {
+                assert!(Instant::now() < deadline, "timeout waiting for {id}");
+                let _ = h.take_wake(Duration::from_millis(20));
+                h.draw();
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        let s = sock.clone();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Ok(resp) = send_request(&s, "tab.list", json!({})) {
+                    let tab = &resp["tabs"][0];
+                    if let (Some(id), Some(p)) =
+                        (tab["session_id"].as_u64(), tab["profile_id"].as_str())
+                    {
+                        let _ = tx.send((id, p.to_owned()));
+                        return;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let (session_id, profile) = {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                if let Ok(pair) = rx.try_recv() {
+                    break pair;
+                }
+                assert!(Instant::now() < deadline, "no tab.list");
+                let _ = harness.take_wake(Duration::from_millis(20));
+                harness.draw();
+            }
+        };
+        let body = json!({
+            "questions": [{
+                "name": "Old data",
+                "question": "Delete the 14 old test records, or archive them first?",
+                "options": [
+                    { "label": "Archive them first", "description": "Can be restored at any time." },
+                    { "label": "Delete them", "description": "Cannot be undone." }
+                ]
+            }]
+        });
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rusterm"));
+        cmd.alone();
+        cmd.env("RUSTERM_SOCKET", &sock)
+            .env("RUSTERM_SESSION_ID", session_id.to_string())
+            .env("RUSTERM_PROFILE_ID", &profile)
+            .arg("ask")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().expect("rusterm ask");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.to_string().as_bytes())
+            .unwrap();
+        wait_dom(&mut harness, "inspector-waiting-dot");
+        harness
+            .runtime_mut()
+            .activate("inspector-toggle-btn")
+            .unwrap();
+        harness.draw();
+        wait_dom(&mut harness, "ask-panel");
+        let mut renderer = gpu_renderer();
+        let mut list = None;
+        for _ in 0..8 {
+            list = Some(
+                harness
+                    .runtime_mut()
+                    .render_extended(size.0, size.1, &mut renderer.text)
+                    .expect("frame"),
+            );
+            if !harness.runtime().needs_frame() {
+                break;
+            }
+        }
+        let px = (size.0 as u32 * 2, size.1 as u32 * 2);
+        save(
+            &mut renderer,
+            &folder,
+            &format!("539-{prefix}-question"),
+            &list.unwrap(),
+            px,
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&sock);
     }
 }

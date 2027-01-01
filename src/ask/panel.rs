@@ -1126,7 +1126,13 @@ fn question(one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
             (false, true, false) => "Use",
             (false, false, false) => "Use",
         };
-        bottom.push(plain_line("Enter"));
+        // On a 320 px Inspector, Back/Cancel + own input + chosen + Enter + Next
+        // would crush `ask-own` to 0 px on one row (dropping it from Tab order).
+        // Omit the redundant "Enter" hint (the shortcut line below already names
+        // it) when all five controls share the footer row.
+        if !(has_left_button && question.multiple) {
+            bottom.push(plain_line("Enter"));
+        }
         bottom.push(send(one, one.is_answered(at), label, of, false, 0, nav));
     }
 
@@ -1623,7 +1629,7 @@ fn forwarded_strip(app: &Rusterm, fwd: &Waiting, of: &Of) -> V {
                         } else {
                             h.inspector_overlay_open = true;
                         }
-                        h.inspector_page = crate::process_page::InspectorPage::Questions;
+                        h.open_questions_for_jump(dest_id);
                         let unlocked = super::window::unlock_notice(h, dest_id);
                         if h.asks.of(dest_id).is_some() && !unlocked {
                             super::window::arm_enter_guard(h, dest_id);
@@ -1632,6 +1638,7 @@ fn forwarded_strip(app: &Rusterm, fwd: &Waiting, of: &Of) -> V {
                     }
                 }
             });
+            go_sessions.scroll_to_child_top("inspector-scroll", "inspector-section-questions");
             if let Some(n) = node {
                 go_sessions.focus_node(&n);
             } else {

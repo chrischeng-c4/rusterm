@@ -635,11 +635,13 @@ impl Rusterm {
 }
 
 /// The settings of the app that the file keeps: the global Auto-Ask setting,
-/// the font size and whether the Inspector is open.
+/// the font size, whether the Inspector is open, and section folding.
 fn apply_saved_app_settings(rusterm: &mut Rusterm, saved: &Saved) {
     rusterm.features = saved.features;
     rusterm.plain_terminal = saved.plain_terminal;
     rusterm.inspector_open = saved.inspector_open;
+    rusterm.inspector_sections =
+        process_page::InspectorSections::from_saved(&saved.inspector_sections);
     if let Some(font_size) = saved.font_size {
         rusterm.set_font_size(font_size);
     }
@@ -1628,8 +1630,11 @@ pub struct Rusterm {
     /// Whether the temporary narrow overlay Inspector is currently open
     /// (transient, never persisted).
     pub(crate) inspector_overlay_open: bool,
-    /// The page of the Inspector for agent tabs.
-    inspector_page: process_page::InspectorPage,
+    /// Ordered folding state of the Inspector sections, shared across all
+    /// tabs and profiles (#539).
+    inspector_sections: process_page::InspectorSections,
+    /// Per-tab transient fold overrides while a waiting question is pinned.
+    inspector_pin_overrides: std::collections::HashMap<String, process_page::PinOverride>,
     /// The changed files of the folders that the Inspector showed.
     changes: std::collections::HashMap<PathBuf, inspector::Changes>,
     /// What Claude Code used, of the tabs that run it in the shown workspace.
@@ -1743,7 +1748,8 @@ impl Rusterm {
             inspector_open: false,
             inspector_overlay_open: false,
             plain_terminal: false,
-            inspector_page: Default::default(),
+            inspector_sections: Default::default(),
+            inspector_pin_overrides: Default::default(),
             changes: Default::default(),
             context: Default::default(),
             shell_panel: Default::default(),
@@ -1786,15 +1792,7 @@ impl Rusterm {
     /// The folder of the changes line, only while the line can be seen.
     fn counted_folder(&self) -> Option<PathBuf> {
         let session = self.inspected()?;
-        // The Processes page of an agent tab and the Questions page of an
-        // agent or asking shell tab have no changes line.
-        let shell_has_questions = session.asking
-            || session.forwarded_waiting
-            || session.live.is_some_and(|id| self.asks.has_tab_panel(id));
-        let shown = (session.program == Program::Shell
-            && !(shell_has_questions
-                && self.inspector_page == process_page::InspectorPage::Questions))
-            || self.inspector_page == process_page::InspectorPage::Overview;
+        let shown = self.section_open(session, process_page::InspectorSection::Overview);
         session.path.clone().filter(|_| shown)
     }
 
@@ -1809,7 +1807,8 @@ impl Rusterm {
                 .status_since
                 .map(|since| inspector::next_change(since, now))
         };
-        let queue_tick = (self.inspector_page == process_page::InspectorPage::Overview)
+        let queue_tick = self
+            .section_open(session, process_page::InspectorSection::Overview)
             .then(|| self.msg_queue.oldest_queued_at_ms(&session.tab_id))
             .flatten()
             .map(|at_ms| msg_queue_view::next_wait_tick(at_ms, msg_queue_view::wall_now_ms(), now));
@@ -2731,6 +2730,7 @@ impl Rusterm {
             features: self.features,
             font_size,
             inspector_open: self.inspector_open,
+            inspector_sections: self.inspector_sections.to_saved(),
             plain_terminal: self.plain_terminal,
         }
     }
@@ -6881,12 +6881,13 @@ fn shortcuts(
 
 /// `⌘J`: unlock a safe cancellation notice straight into the next queued
 /// question on this tab, or jump to the next tab that waits, opening its
-/// Inspector on the Questions page when an ask request is waiting.
+/// Inspector and unfolding `Questions` when an ask request is waiting.
 fn next_waiting(state: Shared, ui: &Ui) -> Action {
     let ui = ui.clone();
     action(move || {
         let mut prev_cur = None;
         let mut unlocked_here = false;
+        let mut jumped_to_ask = false;
         state.1.update(|h| {
             prev_cur = h
                 .current()
@@ -6900,7 +6901,8 @@ fn next_waiting(state: Shared, ui: &Ui) -> Action {
                     } else {
                         h.inspector_overlay_open = true;
                     }
-                    h.inspector_page = process_page::InspectorPage::Questions;
+                    h.open_questions_for_jump(cur);
+                    jumped_to_ask = true;
                 }
             }
         });
@@ -6925,13 +6927,19 @@ fn next_waiting(state: Shared, ui: &Ui) -> Action {
                         } else {
                             h.inspector_overlay_open = true;
                         }
-                        h.inspector_page = process_page::InspectorPage::Questions;
+                        h.open_questions_for_jump(cur);
+                        jumped_to_ask = true;
                     }
                 }
             });
         }
-        if let (Some(sessions), Some(node)) = (&ui, state.0.with(ask::window::first_node)) {
-            sessions.focus_node(&node);
+        if let Some(sessions) = &ui {
+            if jumped_to_ask {
+                sessions.scroll_to_child_top("inspector-scroll", "inspector-section-questions");
+            }
+            if let Some(node) = state.0.with(ask::window::first_node) {
+                sessions.focus_node(&node);
+            }
         }
     })
 }
@@ -9629,6 +9637,7 @@ mod tests {
             inactive: vec![],
             profile_index: 0,
             inspector_open: false,
+            inspector_sections: Vec::new(),
             plain_terminal: false,
             active: SavedDesk {
                 filter: String::new(),
@@ -10455,6 +10464,7 @@ mod tests {
             inactive: vec![],
             profile_index: 0,
             inspector_open: false,
+            inspector_sections: Vec::new(),
             plain_terminal: false,
             active: SavedDesk {
                 filter: String::new(),
@@ -10551,6 +10561,7 @@ mod tests {
             inactive: vec![],
             profile_index: 0,
             inspector_open: false,
+            inspector_sections: Vec::new(),
             plain_terminal: false,
             active: SavedDesk {
                 filter: String::new(),

@@ -164,7 +164,8 @@ fn the_percentage_ends_at_the_edge_of_the_content() {
         let panel = window.bounds("inspector-pane");
         let (text, at, natural) = window.texts("osc7501-progress").remove(0);
         assert_eq!(text, format!("{percent}%"));
-        let edge = panel.x + panel.width - 16.;
+        // #539 section layout: 8px outer column padding + 10px card body padding = 18px.
+        let edge = panel.x + panel.width - 18.;
         assert!((at.x + at.width - edge).abs() < 0.5, "{at:?} {edge}");
         // The words are at the right of their box.
         assert!(at.width <= natural + 1., "{natural} {at:?}");
@@ -173,12 +174,9 @@ fn the_percentage_ends_at_the_edge_of_the_content() {
 
 #[test]
 fn every_control_of_a_low_window_can_be_reached() {
-    // Wherever the pointer is on the parts, the wheel moves them.
-    for over in [
-        "inspector-status",
-        "inspector-status-icon",
-        "inspector-status-detail",
-    ] {
+    // #539: header and status line stay fixed at the top; scrolling inside the
+    // visible sections column brings every control into view.
+    for over in ["inspector-scroll", "inspector-section-overview"] {
         let mut window = Window::open((1120., 300.), Program::Claude, agent);
         let panel = window.bounds("inspector-pane");
         assert!(
@@ -187,6 +185,7 @@ fn every_control_of_a_low_window_can_be_reached() {
         );
         assert!((bottom(panel) - bottom(window.bounds("terminal"))).abs() < 0.5);
         let close = window.bounds("inspector-close-btn");
+        let status = window.bounds("inspector-status");
         assert!(bottom(window.bounds("info-auto-nudge")) > bottom(panel));
         let at = window.bounds(over);
         window
@@ -205,6 +204,7 @@ fn every_control_of_a_low_window_can_be_reached() {
             "{over}: {pill:?} {panel:?}"
         );
         assert_eq!(window.bounds("inspector-close-btn"), close, "stays");
+        assert_eq!(window.bounds("inspector-status"), status, "stays");
     }
 }
 

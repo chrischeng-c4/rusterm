@@ -1,36 +1,276 @@
-//! The Processes page of the Inspector (`docs/inspector.md`, section 3.1.6):
-//! the page row of an agent tab, the list, and when command text is asked for.
+//! The foldable sections of the Tab Inspector (`docs/inspector.md`,
+//! `docs/inspector-questions.md`, #539 PR 1): `Overview`, `Processes`, and
+//! `Questions`, their saved folding state, transient pinning of a waiting
+//! question, and when command text and ports are asked for.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use surface::{Align, Color, Edges, Length, Node, Role, Style};
 use surface_app::View;
+use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action};
 use weave_reactive::{effect, ReadSignal};
 
-use crate::inspector::{memory, one_line, WHOLE, WIDTH};
-use crate::look::{ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE, PRIMARY, SURFACE_HIGH, WAITING};
+use crate::inspector::{fitted, memory, one_line, WHOLE, WIDTH};
+use crate::look::{
+    ON_SURFACE, ON_SURFACE_VARIANT, SURFACE, SURFACE_HIGH, WAITING, WARNING_CONTAINER,
+};
 use crate::processes::{ProcessRow, RowOrigin, TabProcesses};
 use crate::sessions::Sessions;
-use crate::view::{group, medium, mono, spacer, text, V};
-use crate::{Program, Rusterm, Session, Shared, Ui};
+use crate::store::{is_default_inspector_sections, SavedInspectorSection};
+use crate::view::{group, medium, mono, spacer, symbol, text, V};
+use crate::{Program, Rusterm, Session, SessionId, Shared, Ui};
 
 /// The color of the tag of a row.
 const CYAN: Color = Color::rgb(0x7f, 0xd8, 0xdc);
-/// The width inside a row: the panel without its padding and that of the row.
-const ROW: f32 = WIDTH - 2. * 16. - 2. * 12.;
+/// The width inside a process card inside a section card:
+/// panel without outer column padding (2*8), section body padding (2*10),
+/// and card padding (2*12).
+const ROW: f32 = WIDTH - 2. * 8. - 2. * 10. - 2. * 12.;
 /// A column of the 12px mono font, and about one of the 11px tag.
 const COMMAND_COLUMN: f32 = 7.2;
 const TAG_COLUMN: f32 = 6.2;
-/// The page of an Inspector tab. One choice for the window, never saved.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum InspectorPage {
-    #[default]
+/// Height of a section header button in the design (`inspector-539.html`).
+pub(crate) const HEADER_HEIGHT: f32 = 38.;
+/// Folded section card height plus the gap to the next card.
+pub(crate) const FOLDED_SLOT_HEIGHT: f32 = HEADER_HEIGHT + 6.;
+
+/// A built-in foldable section of the Tab Inspector (#539 PR 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum InspectorSection {
     Overview,
     Processes,
     Questions,
+}
+
+impl InspectorSection {
+    pub(crate) const ALL: [Self; 3] = [Self::Overview, Self::Processes, Self::Questions];
+
+    pub(crate) const fn id(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Processes => "processes",
+            Self::Questions => "questions",
+        }
+    }
+
+    pub(crate) fn parse(id: &str) -> Option<Self> {
+        match id {
+            "overview" => Some(Self::Overview),
+            "processes" => Some(Self::Processes),
+            "questions" => Some(Self::Questions),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn header_id(self) -> &'static str {
+        match self {
+            Self::Overview => "inspector-section-overview",
+            Self::Processes => "inspector-section-processes",
+            Self::Questions => "inspector-section-questions",
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Processes => "Processes",
+            Self::Questions => "Questions",
+        }
+    }
+
+    pub(crate) const fn default_open(self) -> bool {
+        matches!(self, Self::Overview)
+    }
+}
+
+/// Ordered folding state of Inspector sections, shared across all tabs and
+/// profiles. Unknown ids from newer versions are preserved in place and not
+/// shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InspectorSections {
+    entries: Vec<SavedInspectorSection>,
+}
+
+impl Default for InspectorSections {
+    fn default() -> Self {
+        Self {
+            entries: InspectorSection::ALL
+                .into_iter()
+                .map(|section| SavedInspectorSection {
+                    id: section.id().to_owned(),
+                    open: section.default_open(),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl InspectorSections {
+    /// Builds normalized state from saved entries:
+    /// - duplicate ids keep only their first entry,
+    /// - unknown ids stay in place and are not shown,
+    /// - missing built-in sections are inserted at their usual place relative
+    ///   to neighboring built-in sections.
+    pub(crate) fn from_saved(raw: &[SavedInspectorSection]) -> Self {
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(raw.len() + InspectorSection::ALL.len());
+        for entry in raw {
+            if seen.insert(entry.id.as_str()) {
+                out.push(entry.clone());
+            }
+        }
+        for (idx, section) in InspectorSection::ALL.into_iter().enumerate() {
+            if out.iter().any(|e| e.id == section.id()) {
+                continue;
+            }
+            let after_prev = InspectorSection::ALL[..idx]
+                .iter()
+                .rev()
+                .find_map(|prev| out.iter().position(|e| e.id == prev.id()))
+                .map(|pos| pos + 1);
+            let before_next = InspectorSection::ALL[idx + 1..]
+                .iter()
+                .find_map(|next| out.iter().position(|e| e.id == next.id()));
+            let insert_at = after_prev.or(before_next).unwrap_or(out.len());
+            out.insert(
+                insert_at,
+                SavedInspectorSection {
+                    id: section.id().to_owned(),
+                    open: section.default_open(),
+                },
+            );
+        }
+        Self { entries: out }
+    }
+
+    /// Returns the list to persist, omitting the field when at default state
+    /// with no unknown ids.
+    pub(crate) fn to_saved(&self) -> Vec<SavedInspectorSection> {
+        if is_default_inspector_sections(&self.entries) {
+            Vec::new()
+        } else {
+            self.entries.clone()
+        }
+    }
+
+    pub(crate) fn is_open(&self, section: InspectorSection) -> bool {
+        self.entries
+            .iter()
+            .find(|e| e.id == section.id())
+            .map_or_else(|| section.default_open(), |e| e.open)
+    }
+
+    pub(crate) fn set_open(&mut self, section: InspectorSection, open: bool) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == section.id()) {
+            entry.open = open;
+        } else {
+            self.entries.push(SavedInspectorSection {
+                id: section.id().to_owned(),
+                open,
+            });
+        }
+    }
+
+    /// Built-in sections in their saved order.
+    pub(crate) fn order(&self) -> Vec<InspectorSection> {
+        self.entries
+            .iter()
+            .filter_map(|e| InspectorSection::parse(&e.id))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> &[SavedInspectorSection] {
+        &self.entries
+    }
+}
+
+/// Identifies the waiting question, forwarded card, or notice currently pinned
+/// on a tab so a user's transient fold override ends when that item ends or a
+/// different question arrives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PinKey {
+    Ask(String),
+    Forwarded(String),
+    Notice(String),
+    Synthetic,
+}
+
+/// Transient fold overrides while a specific waiting item is pinned on a tab.
+/// Never saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PinOverride {
+    pub key: PinKey,
+    pub overview_open: bool,
+    pub processes_open: bool,
+    pub questions_open: bool,
+}
+
+impl PinOverride {
+    fn new(key: PinKey) -> Self {
+        Self {
+            key,
+            overview_open: false,
+            processes_open: false,
+            questions_open: true,
+        }
+    }
+
+    fn get(&self, section: InspectorSection) -> bool {
+        match section {
+            InspectorSection::Overview => self.overview_open,
+            InspectorSection::Processes => self.processes_open,
+            InspectorSection::Questions => self.questions_open,
+        }
+    }
+
+    fn set(&mut self, section: InspectorSection, open: bool) {
+        match section {
+            InspectorSection::Overview => self.overview_open = open,
+            InspectorSection::Processes => self.processes_open = open,
+            InspectorSection::Questions => self.questions_open = open,
+        }
+    }
+}
+
+/// Whether `session` should show the Questions section.
+pub(crate) fn has_questions_section(app: &Rusterm, session: &Session) -> bool {
+    session.program != Program::Shell
+        || session.asking
+        || session.forwarded_waiting
+        || session.live.is_some_and(|id| app.asks.has_tab_panel(id))
+}
+
+/// Whether `session` has a waiting question, forwarded card, or notice.
+pub(crate) fn has_waiting_indicator(app: &Rusterm, session: &Session) -> bool {
+    session.asking
+        || session.forwarded_waiting
+        || session
+            .live
+            .is_some_and(|id| app.asks.notices.contains_key(&id))
+}
+
+/// Key identifying the currently pinned item of `session`, if any.
+pub(crate) fn pin_key(app: &Rusterm, session: &Session) -> Option<PinKey> {
+    if !has_waiting_indicator(app, session) {
+        return None;
+    }
+    if let Some(id) = session.live {
+        if let Some(one) = app.asks.of(id) {
+            return Some(PinKey::Ask(one.token.clone()));
+        }
+        if let Some(one) = app.asks.forwarded_from(id) {
+            return Some(PinKey::Forwarded(one.token.clone()));
+        }
+        if let Some(texts) = app.asks.notices.get(&id) {
+            return Some(PinKey::Notice(texts.join("\n")));
+        }
+    }
+    Some(PinKey::Synthetic)
 }
 
 /// What one row says.
@@ -42,7 +282,7 @@ pub(crate) struct RowView {
     pub line: String,
 }
 
-/// What the page says.
+/// What the section says.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Model {
     pub summary: Option<String>,
@@ -106,8 +346,8 @@ fn row_view(row: &ProcessRow, detailed: bool, now_us: u64) -> RowView {
     }
 }
 
-/// The words of the page for the last snapshot of a tab. The oldest process
-/// is first, so a row does not move when a new process appears.
+/// The words of the Processes section for the last snapshot of a tab. The
+/// oldest process is first, so a row does not move when a new process appears.
 pub(crate) fn model(tab: Option<&TabProcesses>, now_us: u64) -> Model {
     let Some(tab) = tab else {
         return Model {
@@ -158,7 +398,7 @@ fn card(row: RowView) -> V {
         .as_ref()
         .map_or(0., |tag| tag.chars().count() as f32 * TAG_COLUMN + 8.);
     // One column stays for the ellipsis.
-    let columns = ((ROW - tag_width) / COMMAND_COLUMN) as usize - 1;
+    let columns = ((ROW - tag_width) / COMMAND_COLUMN).max(1.) as usize - 1;
     let mut first = vec![group(
         "",
         Style::row().clip(true),
@@ -205,7 +445,7 @@ fn cards(id: &str, heading: &str, rows: Vec<RowView>) -> Option<V> {
     ))
 }
 
-/// The page itself: the summary, the two groups and the note.
+/// The Processes body itself: the summary, the two groups and the note.
 pub(crate) fn list(tab: Option<&TabProcesses>, now_us: u64) -> V {
     let shown = model(tab, now_us);
     let mut parts = Vec::new();
@@ -225,235 +465,441 @@ pub(crate) fn list(tab: Option<&TabProcesses>, now_us: u64) -> V {
         shown.left,
     ));
     parts.push(text(
-        "Command text and ports are read while this page is open.",
+        "Command text and ports are read while this section is open.",
         11.,
         ON_SURFACE_VARIANT,
     ));
     part(
         "inspector-processes",
         "Processes",
-        Style::column().gap(12.),
+        Style::column().gap(10.),
         parts,
     )
 }
 
+/// In-memory summary for the `Overview` header (rule 4): branch and last
+/// known changed file count. Never starts a read; omits unknown pieces.
+pub(crate) fn overview_summary(app: &Rusterm, session: &Session) -> Option<String> {
+    let mut pieces = Vec::new();
+    if let Some(branch) = session.branch.as_deref().filter(|b| !b.is_empty()) {
+        pieces.push(branch.to_owned());
+    }
+    if let Some(files) = session
+        .path
+        .as_ref()
+        .and_then(|path| app.changes.get(path))
+        .map(|changes| changes.files)
+        .filter(|&files| files > 0)
+    {
+        pieces.push(if files == 1 {
+            "1 file".to_owned()
+        } else {
+            format!("{files} files")
+        });
+    }
+    (!pieces.is_empty()).then(|| pieces.join(" · "))
+}
+
+/// In-memory summary for the `Processes` header (rule 4): number of processes
+/// if known without detailed reading, omitted when unknown or zero.
+pub(crate) fn processes_summary(
+    app: &Rusterm,
+    session: &Session,
+    tab: Option<&TabProcesses>,
+) -> Option<String> {
+    let from_rows = tab.map(|t| t.rows.len()).filter(|&n| n > 0);
+    let from_metrics = app
+        .sys_metrics
+        .as_ref()
+        .and_then(|sys| sys.session(session.live?))
+        .map(|u| u.procs)
+        .filter(|&n| n > 0);
+    from_rows.or(from_metrics).map(|n| n.to_string())
+}
+
 impl Rusterm {
+    /// Visible sections for `session` in their effective order (pinned waiting
+    /// `Questions` moved first without touching saved order).
+    pub(crate) fn effective_section_order(&self, session: &Session) -> Vec<InspectorSection> {
+        let show_processes = session.program != Program::Shell;
+        let show_questions = has_questions_section(self, session);
+        let mut order: Vec<InspectorSection> = self
+            .inspector_sections
+            .order()
+            .into_iter()
+            .filter(|section| match section {
+                InspectorSection::Overview => true,
+                InspectorSection::Processes => show_processes,
+                InspectorSection::Questions => show_questions,
+            })
+            .collect();
+        if pin_key(self, session).is_some() && show_questions {
+            order.retain(|s| *s != InspectorSection::Questions);
+            order.insert(0, InspectorSection::Questions);
+        }
+        order
+    }
+
+    /// Whether `section` is currently unfolded for `session`.
+    pub(crate) fn section_open(&self, session: &Session, section: InspectorSection) -> bool {
+        if section == InspectorSection::Processes && session.program == Program::Shell {
+            return false;
+        }
+        if section == InspectorSection::Questions && !has_questions_section(self, session) {
+            return false;
+        }
+        if let Some(key) = pin_key(self, session) {
+            if let Some(ov) = self
+                .inspector_pin_overrides
+                .get(&session.tab_id)
+                .filter(|ov| ov.key == key)
+            {
+                return ov.get(section);
+            }
+            return section == InspectorSection::Questions;
+        }
+        self.inspector_sections.is_open(section)
+    }
+
+    /// Toggles `section` for `session`. While a waiting item is pinned, edits
+    /// only the transient per-tab override so saved state never changes.
+    /// Returns the new open state.
+    pub(crate) fn toggle_section(&mut self, session: &Session, section: InspectorSection) -> bool {
+        if let Some(key) = pin_key(self, session) {
+            let entry = self
+                .inspector_pin_overrides
+                .entry(session.tab_id.clone())
+                .or_insert_with(|| PinOverride::new(key.clone()));
+            if entry.key != key {
+                *entry = PinOverride::new(key);
+            }
+            let next = !entry.get(section);
+            entry.set(section, next);
+            return next;
+        }
+        let next = !self.inspector_sections.is_open(section);
+        self.inspector_sections.set_open(section, next);
+        next
+    }
+
+    /// Unfolds `Questions` for an explicit jump (`⌘J` or "Go to console").
+    /// Leaves saved state untouched when a waiting item is pinned.
+    pub(crate) fn open_questions_for_jump(&mut self, id: SessionId) {
+        let Some((ws, at)) = crate::find_session_location(self, id) else {
+            return;
+        };
+        let session = self.workspaces[ws].sessions[at].clone();
+        if let Some(key) = pin_key(self, &session) {
+            let entry = self
+                .inspector_pin_overrides
+                .entry(session.tab_id)
+                .or_insert_with(|| PinOverride::new(key.clone()));
+            if entry.key != key {
+                *entry = PinOverride::new(key);
+            }
+            entry.questions_open = true;
+        } else {
+            self.inspector_sections
+                .set_open(InspectorSection::Questions, true);
+        }
+    }
+
+    /// Drops transient pin overrides whose waiting item has ended or changed.
+    pub(crate) fn clear_stale_inspector_pin_overrides(&mut self) {
+        if self.inspector_pin_overrides.is_empty() {
+            return;
+        }
+        let mut keep = HashSet::new();
+        for profile in &self.profiles {
+            for ws in &profile.workspaces {
+                for session in &ws.sessions {
+                    if let (Some(key), Some(ov)) = (
+                        pin_key(self, session),
+                        self.inspector_pin_overrides.get(&session.tab_id),
+                    ) {
+                        if ov.key == key {
+                            keep.insert(session.tab_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        self.inspector_pin_overrides
+            .retain(|tab_id, _| keep.contains(tab_id));
+    }
+
     /// The tab whose command text and ports are wanted now: the one whose
-    /// Processes page is on the screen.
+    /// `Processes` section is unfolded on the screen.
     pub(crate) fn process_detail(&self) -> Option<String> {
-        if self.quit_confirmed || self.inspector_page != InspectorPage::Processes {
+        if self.quit_confirmed {
             return None;
         }
-        self.inspected()
-            .filter(|session| session.program != Program::Shell)
-            .map(|session| session.tab_id.clone())
+        let session = self.inspected()?;
+        if session.program == Program::Shell
+            || !self.section_open(session, InspectorSection::Processes)
+        {
+            return None;
+        }
+        Some(session.tab_id.clone())
     }
 }
 
-fn open_page((_, set_state): Shared, ui: &Ui, page: InspectorPage) -> Action {
+fn toggle_section_action(
+    (_, set_state): Shared,
+    ui: &Ui,
+    section: InspectorSection,
+    return_terminal_focus: bool,
+) -> Action {
     let ui = ui.clone();
     action(move || {
-        let mut shown = None;
+        let mut now_open = false;
         let mut locked_notice = false;
+        let mut shown = None;
         set_state.update(|rusterm| {
-            rusterm.inspector_page = page;
+            let Some(session) = rusterm
+                .current()
+                .and_then(crate::Workspace::current)
+                .cloned()
+            else {
+                return;
+            };
             shown = rusterm.shown_live();
-            if page == InspectorPage::Questions {
-                locked_notice = shown.is_some_and(|id| rusterm.asks.notice_locked.contains(&id));
+            now_open = rusterm.toggle_section(&session, section);
+            if now_open && section == InspectorSection::Questions {
+                locked_notice = session
+                    .live
+                    .is_some_and(|id| rusterm.asks.notice_locked.contains(&id));
             }
         });
         if let Some(sessions) = &ui {
-            if locked_notice {
+            if now_open && locked_notice {
                 sessions.focus_node("ask-notice");
-            } else {
+            } else if !now_open {
+                sessions.focus_node(section.header_id());
+            } else if return_terminal_focus {
                 sessions.focus(shown);
             }
         }
     })
 }
 
-fn page_tab(id: &str, name: &str, open: bool, muted: bool, waiting: bool, press: Action) -> V {
-    let (color, line) = if open {
-        (ON_SURFACE, PRIMARY)
-    } else if muted {
-        (OUTLINE, Color(0, 0, 0, 0))
-    } else {
-        (ON_SURFACE_VARIANT, Color(0, 0, 0, 0))
-    };
-    let words = if open {
-        medium(name, 13., color)
-    } else {
-        text(name, 13., color)
-    };
-    let label = if waiting {
-        let dot = V::new(
-            Node::new(Role::Group, "").id(format!("{id}-dot")).styled(
-                Style::default()
-                    .width(Length::Px(6.))
-                    .height(Length::Px(6.))
-                    .radius(3.)
-                    .background(WAITING),
-            ),
-        );
-        group("", Style::row().gap(5.).align(Align::Center), [words, dot])
-    } else {
-        words
-    };
-    let underline = group(
-        "",
-        Style::row()
-            .height(Length::Px(3.))
-            .radius(1.5)
-            .background(line),
-        [],
-    );
+fn waiting_pill(label: &str) -> V {
     V::new(
-        crate::look::focusable(
-            Role::Tab,
-            name,
-            Style::column().gap(6.).state_layer(ON_SURFACE),
-        )
-        .id(id)
-        .selected(open),
+        Node::new(Role::Group, label)
+            .id("inspector-section-questions-badge")
+            .styled(
+                Style::row()
+                    .height(Length::Px(18.))
+                    .radius(9.)
+                    .padding_edges(Edges {
+                        left: 7.,
+                        right: 7.,
+                        top: 0.,
+                        bottom: 0.,
+                    })
+                    .align(Align::Center)
+                    .background(WARNING_CONTAINER)
+                    .shrink(0.),
+            ),
     )
-    .children([label, underline])
-    .cursor(surface_app::CursorStyle::Pointer)
-    .on_press(press)
+    .children([medium(label, 11., WAITING)])
 }
 
-fn page_row(open: InspectorPage, session: &Session, waiting: bool, state: Shared, ui: &Ui) -> V {
-    let tabs: Vec<V> = if session.program == Program::Shell {
-        vec![
-            page_tab(
-                "inspector-tab-overview",
-                "Overview",
-                open == InspectorPage::Overview,
-                false,
-                false,
-                open_page(state, ui, InspectorPage::Overview),
-            ),
-            page_tab(
-                "inspector-tab-questions",
-                "Questions",
-                open == InspectorPage::Questions,
-                !waiting,
-                waiting,
-                open_page(state, ui, InspectorPage::Questions),
-            ),
-        ]
-    } else {
-        vec![
-            page_tab(
-                "inspector-tab-overview",
-                "Overview",
-                open == InspectorPage::Overview,
-                false,
-                false,
-                open_page(state, ui, InspectorPage::Overview),
-            ),
-            page_tab(
-                "inspector-tab-processes",
-                "Processes",
-                open == InspectorPage::Processes,
-                false,
-                false,
-                open_page(state, ui, InspectorPage::Processes),
-            ),
-            page_tab(
-                "inspector-tab-questions",
-                "Questions",
-                open == InspectorPage::Questions,
-                !waiting,
-                waiting,
-                open_page(state, ui, InspectorPage::Questions),
-            ),
-        ]
-    };
-    View::new(Node::new(Role::TabList, "Inspector pages").styled(
-        Style::row().gap(16.).border_edges(
-            Edges {
-                left: 0.,
-                right: 0.,
-                top: 0.,
-                bottom: 1.,
-            },
-            SURFACE_HIGH,
-        ),
-    ))
-    .children(tabs)
-}
-
-/// Whether `session` should show the Questions tab in the Inspector page bar.
-pub(crate) fn has_questions_tab(app: &Rusterm, session: &Session) -> bool {
-    session.program != Program::Shell
-        || session.asking
-        || session.forwarded_waiting
-        || session.live.is_some_and(|id| app.asks.has_tab_panel(id))
-}
-
-/// Whether `session` should display the amber waiting indicator on Questions.
-pub(crate) fn has_waiting_indicator(app: &Rusterm, session: &Session) -> bool {
-    session.asking
-        || session.forwarded_waiting
-        || session
-            .live
-            .is_some_and(|id| app.asks.notices.contains_key(&id))
-}
-
-/// Adds the page row below the status line of an agent tab, or of a shell tab
-/// that has a question, forwarded card, or notice. Returns `Some((row, page))`
-/// when `Questions` is active so the Inspector can pin header/footer outside
-/// the outer scroll container.
-pub(crate) fn pages(
+fn section_summary(
     app: &Rusterm,
     session: &Session,
-    state: Shared,
-    ui: &Ui,
-    below_status: usize,
-    parts: &mut Vec<V>,
-) -> Option<(V, V)> {
-    if !has_questions_tab(app, session) {
-        return None;
-    }
-    let waiting = has_waiting_indicator(app, session);
-    let effective =
-        if session.program == Program::Shell && app.inspector_page == InspectorPage::Processes {
-            InspectorPage::Overview
-        } else {
-            app.inspector_page
-        };
-    let row = page_row(effective, session, waiting, state, ui);
-    match effective {
-        InspectorPage::Overview => {
-            parts.insert(below_status, row);
-            None
-        }
-        InspectorPage::Processes => {
-            let tab = ui.as_ref().and_then(|sessions| {
-                sessions
-                    .processes()
-                    .into_iter()
-                    .find(|tab| tab.tab_id == session.tab_id)
-            });
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |since| since.as_micros() as u64);
-            parts.truncate(below_status);
-            parts.push(row);
-            parts.push(list(tab.as_ref(), now));
-            None
-        }
-        InspectorPage::Questions => {
-            parts.truncate(below_status);
-            Some((
-                row,
-                crate::inspector::questions_page(app, session, state, ui),
+    section: InspectorSection,
+    tab: Option<&TabProcesses>,
+    waiting: bool,
+) -> Option<V> {
+    match section {
+        InspectorSection::Overview => {
+            let summary = overview_summary(app, session)?;
+            let shown = fitted(&summary, 148., 11.);
+            Some(group(
+                "",
+                Style::row().shrink(0.).clip(true),
+                [text(&shown, 11., ON_SURFACE_VARIANT)],
             ))
+        }
+        InspectorSection::Processes => {
+            let summary = processes_summary(app, session, tab)?;
+            Some(group(
+                "",
+                Style::row().shrink(0.),
+                [text(&summary, 11., ON_SURFACE_VARIANT)],
+            ))
+        }
+        InspectorSection::Questions => {
+            if waiting {
+                Some(waiting_pill("1 waits"))
+            } else {
+                Some(group(
+                    "",
+                    Style::row().shrink(0.),
+                    [text("None", 11., ON_SURFACE_VARIANT)],
+                ))
+            }
         }
     }
 }
 
-/// Tells the sampler which tab is on the page, whenever that changes.
+fn section_header(
+    section: InspectorSection,
+    open: bool,
+    summary: Option<V>,
+    state: Shared,
+    ui: &Ui,
+) -> V {
+    let chevron = if open {
+        MaterialSymbol::ArrowDropDown
+    } else {
+        MaterialSymbol::PlayArrow
+    };
+    let mut children = vec![
+        symbol(
+            &format!("{}-chevron", section.header_id()),
+            chevron,
+            ON_SURFACE_VARIANT,
+        ),
+        medium(section.label(), 13., ON_SURFACE),
+        spacer(),
+    ];
+    children.extend(summary);
+    let key_ui = ui.clone();
+    V::new(
+        crate::look::focusable(
+            Role::Button,
+            section.label(),
+            Style::row()
+                .height(Length::Px(HEADER_HEIGHT))
+                .gap(7.)
+                .padding_edges(Edges {
+                    left: 10.,
+                    right: 10.,
+                    top: 0.,
+                    bottom: 0.,
+                })
+                .radius(12.)
+                .align(Align::Center)
+                .state_layer(ON_SURFACE)
+                .shrink(0.),
+        )
+        .id(section.header_id())
+        .disclosure_expanded(open),
+    )
+    .children(children)
+    .cursor(surface_app::CursorStyle::Pointer)
+    .on_key(move |press| {
+        if press.modifiers != surface_app::Modifiers::default() {
+            return None;
+        }
+        matches!(press.key, surface_app::Key::Enter | surface_app::Key::Space)
+            .then(|| toggle_section_action(state, &key_ui, section, false))
+    })
+    .on_press(toggle_section_action(state, ui, section, true))
+}
+
+/// Layout flags for rendering one Inspector section card.
+pub(crate) struct CardState<'a> {
+    pub section: InspectorSection,
+    pub open: bool,
+    pub waiting: bool,
+    pub pinned: bool,
+    pub grow: bool,
+    pub explicit_height: Option<f32>,
+    pub body: Option<V>,
+    pub tab: Option<&'a TabProcesses>,
+}
+
+/// One section card (header + optional body).
+pub(crate) fn section_card(
+    app: &Rusterm,
+    session: &Session,
+    card: CardState<'_>,
+    state: Shared,
+    ui: &Ui,
+) -> V {
+    let CardState {
+        section,
+        open,
+        waiting,
+        pinned,
+        grow,
+        explicit_height,
+        body,
+        tab,
+    } = card;
+    let summary = section_summary(app, session, section, tab, waiting);
+    let header = section_header(section, open, summary, state, ui);
+    let mut style = Style::column().radius(12.).background(SURFACE).clip(true);
+    if section == InspectorSection::Questions && pinned {
+        style = style.border(1., WAITING);
+    }
+    if grow {
+        style = style.grow(1.);
+    } else if let Some(h) = explicit_height {
+        style = style.height(Length::Px(h)).shrink(0.);
+    } else {
+        style = style.shrink(0.);
+    }
+    let mut children = vec![header];
+    if let Some(body_view) = body {
+        let mut body_style = Style::column()
+            .padding_edges(Edges {
+                left: 10.,
+                right: 10.,
+                top: 2.,
+                bottom: 11.,
+            })
+            .gap(9.)
+            .clip(true);
+        body_style = if grow || explicit_height.is_some() {
+            body_style.grow(1.)
+        } else {
+            body_style.shrink(0.)
+        };
+        let node = Node::new(Role::Group, "")
+            .styled(body_style)
+            .shrink_to_fit_width();
+        let node = if grow || explicit_height.is_some() {
+            node.shrink_to_fit_height()
+        } else {
+            node
+        };
+        children.push(View::new(node).children([body_view]));
+    }
+    let card_node = Node::new(Role::Group, section.label())
+        .id(format!("inspector-card-{}", section.id()))
+        .styled(style)
+        .shrink_to_fit_width();
+    let card_node = if grow || explicit_height.is_some() {
+        card_node.shrink_to_fit_height()
+    } else {
+        card_node
+    };
+    View::new(card_node).children(children)
+}
+
+/// Returns the cached `TabProcesses` snapshot for `session`, if available.
+pub(crate) fn tab_processes(session: &Session, ui: &Ui) -> Option<TabProcesses> {
+    ui.as_ref().and_then(|sessions| {
+        sessions
+            .processes()
+            .into_iter()
+            .find(|tab| tab.tab_id == session.tab_id)
+    })
+}
+
+/// Returns the current wall clock in Unix microseconds for process durations.
+pub(crate) fn now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_micros() as u64)
+}
+
+/// Tells the sampler which tab has its Processes section unfolded, whenever
+/// that changes.
 pub(crate) fn watch(state: ReadSignal<Rusterm>, sessions: Rc<Sessions>) {
     let last = RefCell::new(None::<String>);
     effect(move || {

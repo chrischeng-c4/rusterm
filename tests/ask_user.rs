@@ -212,9 +212,9 @@ impl Window {
             self.press("inspector-toggle-btn");
         }
         self.shows("inspector-pane");
+        self.shows("inspector-section-questions");
         if !self.has("inspector-questions") {
-            self.shows("inspector-tab-questions");
-            self.press("inspector-tab-questions");
+            self.press("inspector-section-questions");
         }
         self.shows("inspector-questions");
     }
@@ -369,6 +369,8 @@ fn a_click_picks_and_only_the_button_sends() {
         answered(json!([{"name": "Login", "chosen": ["Email"], "own": null}]))
     );
     window.gone("ask-panel");
+    // #539 Rule 5: once no question waits, Questions returns to folded state.
+    window.open_questions();
     assert!(window.texts().contains("Answered: Email"));
     let screen = window.screen(&caller);
     assert!(!screen.contains("Email"), "nothing is typed: {screen}");
@@ -728,9 +730,10 @@ fn the_panel_changes_the_size_of_the_terminal_once() {
     window.shows("inspector-pane");
     wait(&mut window, &caller, 1);
     let asked = caller.ask(&[], &login());
-    window.shows("inspector-waiting-dot");
+    // #539 Rule 5/12: Inspector is already open, so Questions pins unfolded with no dot.
+    window.shows("ask-panel");
+    assert!(!window.has("inspector-waiting-dot"));
     wait(&mut window, &caller, 1);
-    window.open_questions();
     window.shows("ask-panel");
     wait(&mut window, &caller, 1);
     window.press("ask-close");
@@ -1308,6 +1311,8 @@ fn the_line_of_the_answer_goes_away() {
     window.press("ask-option-0");
     window.press("ask-send");
     window.answer_of(asked);
+    // #539 Rule 5: unfold Questions to inspect the brief confirmation card.
+    window.open_questions();
     window.shows("ask-answered");
     let start = Instant::now();
     window.gone("ask-answered");
@@ -1830,9 +1835,15 @@ fn a_long_answer_is_one_line_and_the_line_of_answers_stays_small() {
         window.press("ask-send");
     }
     window.press("ask-send");
+    // #539 Rule 5: unfold Questions to inspect the brief confirmation card.
+    window.open_questions();
     window.shows("ask-answered");
     window.harness.resize(900., 600.);
     window.open_questions();
+    // Fold Overview so the non-waiting confirmation card fits inside the 600px viewport.
+    if window.has("info-auto-nudge") {
+        window.press("inspector-section-overview");
+    }
     let bounds = measured(&mut window, (900., 600.));
     let line = bounds(&window, "ask-answered");
     // Four lines of 20 px and the frame.
