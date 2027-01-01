@@ -948,3 +948,76 @@ fn unnamed_tab_keeps_claude_name_across_save_and_restart() {
     again.session_changed(1, None, None, Some(&outer_auto), false);
     assert_eq!(name(&again), Some("mine-by-rename"));
 }
+
+#[test]
+fn outer_name_survives_returning_without_name_after_inner_claude_and_a_b_a_clears() {
+    // 1. Outer given name -> inner claude (different id) -> outer without name
+    //    -> outer with automatic title: given name stays throughout.
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    let outer_given = given_info("outer", "mine-by-rename");
+    let inner = inner_info("inner", Some("Inner"), json!({}));
+    let outer_none = claude("outer", None);
+    let outer_auto = auto_info("outer", "Auto outer");
+
+    shown.session_changed(1, None, None, Some(&outer_given), false);
+    shown.session_changed(1, None, None, Some(&inner), false);
+    assert_eq!(
+        shown.workspaces[0].sessions[0].claude_session_id.as_deref(),
+        Some("inner")
+    );
+    assert_eq!(name(&shown), Some("mine-by-rename"));
+
+    shown.session_changed(1, None, None, Some(&outer_none), false);
+    assert_eq!(
+        shown.workspaces[0].sessions[0].claude_session_id.as_deref(),
+        Some("outer")
+    );
+    assert_eq!(
+        name(&shown),
+        Some("mine-by-rename"),
+        "outer given name must stay when outer returns without a name"
+    );
+    assert_eq!(
+        serde_json::to_value(&shown.workspaces[0].sessions[0].claude_name).unwrap(),
+        json!({"conversation": "outer", "name": "mine-by-rename"})
+    );
+
+    shown.session_changed(1, None, None, Some(&outer_auto), false);
+    assert_eq!(name(&shown), Some("mine-by-rename"));
+
+    // 2. Same with an automatic outer name: kept when outer returns without a
+    //    name, then replaced by a newer automatic title.
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    let outer_auto1 = auto_info("outer", "Auto 1");
+    let outer_auto2 = auto_info("outer", "Auto 2");
+    shown.session_changed(1, None, None, Some(&outer_auto1), false);
+    shown.session_changed(1, None, None, Some(&inner), false);
+    shown.session_changed(1, None, None, Some(&outer_none), false);
+    assert_eq!(
+        name(&shown),
+        Some("Auto 1"),
+        "outer auto name must stay when outer returns without a name"
+    );
+    assert_eq!(
+        serde_json::to_value(&shown.workspaces[0].sessions[0].claude_name).unwrap(),
+        json!({"conversation": "outer", "name": "Auto 1", "source": "auto"})
+    );
+    shown.session_changed(1, None, None, Some(&outer_auto2), false);
+    assert_eq!(name(&shown), Some("Auto 2"));
+
+    // 3. Real non-inner conversation switch A -> B -> A still follows the table:
+    //    B clears A's name and replaces claude_name, so A returning without a
+    //    name stays None and then takes an automatic title.
+    let mut shown = window(vec![pane(1, "/x/a")]);
+    let a_given = given_info("a", "name-a");
+    let b_none = claude("b", None);
+    let a_none = claude("a", None);
+    let a_auto = auto_info("a", "Auto A");
+    shown.session_changed(1, None, None, Some(&a_given), false);
+    shown.session_changed(1, None, None, Some(&b_none), false);
+    assert_eq!(name(&shown), None);
+    shown.session_changed(1, None, None, Some(&a_none), false);
+    assert_eq!(name(&shown), None);
+    shown.session_changed(1, None, None, Some(&a_auto), false);
+    assert_eq!(name(&shown), Some("Auto A"));
+}
