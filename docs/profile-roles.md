@@ -55,6 +55,16 @@ rusterm profile roles reset <console|worker|reviewer|planner> [--profile <name-o
 - Updating role defaults via `rusterm profile roles set|reset` is an **instruction for agents**, not a permission boundary: Rusterm cannot reliably distinguish an agent running a shell command inside a tab from a user typing the command. Bundled agent skills instruct agents not to edit defaults, and MCP intentionally exposes no role-mutation tool.
 - Managed callers inside a tab may only inspect or update their own profile; passing `--profile` for another profile is refused.
 
+### Profile settings UI
+
+Profile settings (`src/profile_view.rs`, `src/profile_roles_ui.rs`) is a second way to inspect and edit the same `RoleDefaults` values shown by `rusterm profile roles`. It displays the four roles in design order (`Console`, `Planner`, `Worker`, `Reviewer`) below Auto-Ask Nudge, while `AgentRole::ALL` keeps its CLI order.
+
+- Reads options exclusively from in-memory `agent_catalog` results (`visible_models()` for choices, `find_model()` to check saved names). Nothing runs on the UI thread; `agy` and Codex catalogs load on background threads using the sign-in search folders (`PATH` is `None` when empty).
+- Never overwrites saved values during load, refresh, check, sign-in, or sign-out. Only an explicit user choice calls `RoleDefaults::set` for that role (preserving unknown fields).
+- **Choosing a new agent** writes once with the first visible model of its list and effort `high` if supported, else the model's default effort, else none. With no list loaded, only the agent is saved (`model` and `effort` unset, displayed as `Default`). Choosing the already-selected valid agent does nothing.
+- **Choosing a new model** keeps the current effort (even if unsupported, so it is marked rather than swapped). Models with no efforts or unknown efforts save without an effort and disable the effort selector; if a saved entry still carries an effort there, it is kept, marked, and offers `Default`.
+- **Changes via `profile.roles`** while Profile settings is open appear immediately in the window. See [design/profiles.md](../design/profiles.md) for the exact marks, banners, and keyboard rules.
+
 ## Launch syntax
 
 ```text

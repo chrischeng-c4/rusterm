@@ -139,6 +139,19 @@ impl Shot {
         }
     }
 
+    /// Scrolls `id` vertically by `dy` pixels (positive scrolls down to lower content).
+    fn scroll(&mut self, id: &str, dy: f32) {
+        let b = self.bounds(id);
+        self.runtime
+            .dispatch(surface_app::Event::Scroll {
+                x: b.x + b.width * 0.5,
+                y: b.y + b.height * 0.5,
+                delta_x: 0.,
+                delta_y: dy,
+            })
+            .unwrap();
+        self.frame();
+    }
     /// Writes the picture of the frame, and prints its wrapped operations.
     fn write(&mut self, folder: &Path, name: &str) {
         let list = self.frame();
@@ -262,34 +275,389 @@ fn the_settings_with_their_tabs_in_pictures() {
     }
 }
 
-/// Profile settings (#518 PR 1) at 420, 570 and 720 px for Default (1 and 2
-/// profiles) and a custom profile, drawn on the GPU with real fonts.
+fn preview_catalogs(
+    agy_stale: bool,
+    agy_date: Option<&str>,
+    codex_stale: bool,
+    codex_date: Option<&str>,
+    codex_unavailable: bool,
+) -> Vec<rusterm::agent_catalog::AgentCatalog> {
+    use rusterm::agent_catalog::{AgentCatalog, AgentKind, CatalogSource, ModelEntry};
+    let entry = |id: &str, display: &str, efforts: &[&str], default: Option<&str>| ModelEntry {
+        id: id.to_owned(),
+        display_name: display.to_owned(),
+        efforts: efforts.iter().map(|s| (*s).to_owned()).collect(),
+        default_effort: default.map(str::to_owned),
+        hidden: false,
+        efforts_known: true,
+    };
+    let agy = AgentCatalog {
+        agent: AgentKind::Agy,
+        source: CatalogSource::Cache,
+        fetched_at: Some(1_700_000_000),
+        fetched_date: agy_date.map(str::to_owned),
+        stale: agy_stale,
+        warnings: if agy_stale {
+            vec!["offline".into()]
+        } else {
+            Vec::new()
+        },
+        program_path: Some("/bin/agy".into()),
+        models: vec![
+            entry(
+                "gemini-helium",
+                "Gemini Helium",
+                &["low", "medium", "high", "xhigh"],
+                None,
+            ),
+            entry(
+                "gemini-4-neon",
+                "Gemini Neon",
+                &["low", "medium", "high", "xhigh"],
+                None,
+            ),
+            entry(
+                "gemini-4-carbon",
+                "Gemini Carbon",
+                &["low", "medium", "high"],
+                None,
+            ),
+            entry("orchestrator-neon", "Orchestrator (Neon)", &[], None),
+        ],
+    };
+    let codex = if codex_unavailable {
+        AgentCatalog {
+            agent: AgentKind::Codex,
+            source: CatalogSource::Unavailable,
+            fetched_at: None,
+            fetched_date: None,
+            stale: false,
+            warnings: vec!["unavailable".into()],
+            program_path: None,
+            models: Vec::new(),
+        }
+    } else {
+        AgentCatalog {
+            agent: AgentKind::Codex,
+            source: CatalogSource::Cache,
+            fetched_at: Some(1_700_000_000),
+            fetched_date: codex_date.map(str::to_owned),
+            stale: codex_stale,
+            warnings: if codex_stale {
+                vec!["offline".into()]
+            } else {
+                Vec::new()
+            },
+            program_path: Some("/bin/codex".into()),
+            models: vec![
+                entry(
+                    "gpt-6.3-astra",
+                    "GPT-6.3-Astra",
+                    &[
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                        "ultra",
+                        "persistent",
+                    ],
+                    Some("high"),
+                ),
+                entry(
+                    "gpt-6.2-sol",
+                    "GPT-6.2-Sol",
+                    &["low", "medium", "high", "xhigh", "max", "ultra"],
+                    Some("medium"),
+                ),
+            ],
+        }
+    };
+    vec![agy, codex]
+}
+
+fn custom_sample() -> Rusterm {
+    let mut h = sample(1, 2);
+    h.add_profile("Work").unwrap();
+    h.select_profile(1);
+    h.copy_workspaces(0, &[0]);
+    h.profile.configured = true;
+    h
+}
+
+/// Profile settings (#518 PR 1 & PR 2) at 420/448, 570/598 and 720 px, plus
+/// role states and un-drawn edge states, drawn on the GPU with real fonts.
 #[test]
 #[ignore = "draws on a GPU and writes pictures"]
 fn profile_settings_518_in_pictures() {
+    use rusterm::agent_signin::{CheckOutcome, SignInState};
+    use rusterm::roles::{AgentRole, RoleDefaults};
     let folder = picture_folder();
-    for height in [420., 570., 720.] {
-        let mut h = sample(1, 2);
-        h.add_profile("Work").unwrap();
-        h.select_profile(1);
-        h.copy_workspaces(0, &[0]);
-        let mut shot = Shot::open((640., height), h);
+    let fresh_cats =
+        || preview_catalogs(false, Some("2026-12-30"), false, Some("2026-12-30"), false);
+    let checking = CheckOutcome {
+        state: SignInState::Checking,
+        reason: None,
+    };
+
+    // Core heights for custom, default (2 profiles), and default (only profile).
+    for (win_h, label) in [(448., "448"), (598., "598"), (720., "720")] {
+        let mut h = custom_sample();
+        rusterm::seed_profile_roles_preview(
+            &mut h,
+            Some(CheckOutcome::SIGNED_IN),
+            Some(CheckOutcome::SIGNED_IN),
+            Some(CheckOutcome::SIGNED_IN),
+            Some(true),
+            fresh_cats(),
+        );
+        let mut shot = Shot::open((640., win_h), h);
         shot.act("profile-menu-button");
         shot.act("profile-manage");
-        shot.write(&folder, &format!("profile-518-custom-{}", height as u32));
+        shot.write(&folder, &format!("profile-518-custom-{label}"));
 
         let mut h = sample(1, 2);
         h.add_profile("Work").unwrap();
         h.select_profile(0);
-        let mut shot = Shot::open((640., height), h);
+        rusterm::seed_profile_roles_preview(
+            &mut h,
+            Some(CheckOutcome::SIGNED_IN),
+            Some(CheckOutcome::SIGNED_IN),
+            Some(CheckOutcome::SIGNED_IN),
+            None,
+            fresh_cats(),
+        );
+        let mut shot = Shot::open((640., win_h), h);
         shot.act("profile-menu-button");
         shot.act("profile-manage");
-        shot.write(&folder, &format!("profile-518-default-{}", height as u32));
+        shot.write(&folder, &format!("profile-518-default-{label}"));
     }
-    let mut shot = Shot::open((640., 570.), sample(1, 2));
+    let mut h = sample(1, 2);
+    rusterm::seed_profile_roles_preview(
+        &mut h,
+        Some(CheckOutcome::SIGNED_IN),
+        Some(CheckOutcome::SIGNED_IN),
+        Some(CheckOutcome::SIGNED_IN),
+        None,
+        fresh_cats(),
+    );
+    let mut shot = Shot::open((640., 598.), h);
     shot.act("profile-menu-button");
     shot.act("profile-manage");
-    shot.write(&folder, "profile-518-only-570");
+    shot.write(&folder, "profile-518-only-598");
+
+    // Narrow window (width 420)
+    let mut h = custom_sample();
+    rusterm::seed_profile_roles_preview(
+        &mut h,
+        Some(CheckOutcome::SIGNED_IN),
+        Some(CheckOutcome::SIGNED_IN),
+        Some(CheckOutcome::SIGNED_IN),
+        Some(true),
+        fresh_cats(),
+    );
+    let mut shot = Shot::open((420., 598.), h);
+    shot.act("profile-menu-button");
+    shot.act("profile-manage");
+    shot.write(&folder, "profile-518-narrow-420");
+
+    // Dropdown open (worker model list)
+    let mut h = custom_sample();
+    rusterm::seed_profile_roles_preview(
+        &mut h,
+        Some(CheckOutcome::SIGNED_IN),
+        Some(CheckOutcome::SIGNED_IN),
+        Some(CheckOutcome::SIGNED_IN),
+        Some(true),
+        fresh_cats(),
+    );
+    let mut shot = Shot::open((640., 720.), h);
+    shot.act("profile-menu-button");
+    shot.act("profile-manage");
+    shot.act("role-worker-model");
+    shot.scroll("profile-content", 420.);
+    shot.write(&folder, "profile-518-dropdown-open");
+
+    // Unlisted custom model
+    let mut h = custom_sample();
+    h.profile
+        .roles
+        .set(
+            AgentRole::Worker,
+            "claude",
+            Some("claude-sonnet-4-9-custom"),
+            Some("high"),
+        )
+        .unwrap();
+    rusterm::seed_profile_roles_preview(
+        &mut h,
+        Some(CheckOutcome::SIGNED_IN),
+        Some(CheckOutcome::SIGNED_IN),
+        Some(CheckOutcome::SIGNED_IN),
+        Some(true),
+        fresh_cats(),
+    );
+    let mut shot = Shot::open((640., 598.), h);
+    shot.act("profile-menu-button");
+    shot.act("profile-manage");
+    shot.scroll("profile-content", 420.);
+    shot.write(&folder, "profile-518-custom-unverified");
+
+    // Unsupported combo
+    let mut h = custom_sample();
+    h.profile
+        .roles
+        .set(
+            AgentRole::Reviewer,
+            "codex",
+            Some("gpt-6.2-sol"),
+            Some("persistent"),
+        )
+        .unwrap();
+    rusterm::seed_profile_roles_preview(
+        &mut h,
+        Some(CheckOutcome::SIGNED_IN),
+        Some(CheckOutcome::SIGNED_IN),
+        Some(CheckOutcome::SIGNED_IN),
+        Some(true),
+        fresh_cats(),
+    );
+    let mut shot = Shot::open((640., 598.), h);
+    shot.act("profile-menu-button");
+    shot.act("profile-manage");
+    shot.scroll("profile-content", 420.);
+    shot.write(&folder, "profile-518-unsupported-combo");
+
+    // Sign-in and catalog states
+    type PreviewState = (
+        &'static str,
+        Option<CheckOutcome>,
+        Option<CheckOutcome>,
+        Option<CheckOutcome>,
+        Option<bool>,
+        Vec<rusterm::agent_catalog::AgentCatalog>,
+    );
+    let states: Vec<PreviewState> = vec![
+        (
+            "stale-offline",
+            Some(CheckOutcome::SIGNED_IN),
+            Some(CheckOutcome::SIGNED_IN),
+            Some(CheckOutcome::SIGNED_IN),
+            Some(true),
+            preview_catalogs(true, Some("2026-12-28"), true, Some("2026-12-28"), false),
+        ),
+        (
+            "checking",
+            Some(checking),
+            Some(checking),
+            Some(checking),
+            None,
+            Vec::new(),
+        ),
+        (
+            "role-signed-out",
+            Some(CheckOutcome::SIGNED_IN),
+            Some(CheckOutcome::SIGNED_IN),
+            Some(CheckOutcome::SIGNED_OUT),
+            Some(true),
+            fresh_cats(),
+        ),
+        (
+            "missing-cli",
+            Some(CheckOutcome::SIGNED_IN),
+            Some(CheckOutcome::SIGNED_IN),
+            Some(CheckOutcome::MISSING_CLI),
+            Some(true),
+            fresh_cats(),
+        ),
+        (
+            "not-known",
+            Some(CheckOutcome::SIGNED_IN),
+            Some(CheckOutcome::NOT_KNOWN),
+            Some(CheckOutcome::SIGNED_IN),
+            Some(true),
+            fresh_cats(),
+        ),
+        (
+            "signed-out",
+            Some(CheckOutcome::SIGNED_OUT),
+            Some(CheckOutcome::SIGNED_OUT),
+            Some(CheckOutcome::SIGNED_OUT),
+            Some(false),
+            fresh_cats(),
+        ),
+        (
+            "one-offline",
+            Some(CheckOutcome::SIGNED_IN),
+            Some(CheckOutcome::SIGNED_IN),
+            Some(CheckOutcome::SIGNED_IN),
+            Some(true),
+            preview_catalogs(true, Some("2026-12-20"), false, Some("2026-12-30"), false),
+        ),
+        (
+            "two-dates",
+            Some(CheckOutcome::SIGNED_IN),
+            Some(CheckOutcome::SIGNED_IN),
+            Some(CheckOutcome::SIGNED_IN),
+            Some(true),
+            preview_catalogs(true, Some("2026-12-20"), true, Some("2026-12-28"), false),
+        ),
+        (
+            "no-list",
+            Some(CheckOutcome::SIGNED_IN),
+            Some(CheckOutcome::SIGNED_IN),
+            Some(CheckOutcome::SIGNED_IN),
+            Some(true),
+            preview_catalogs(false, Some("2026-12-30"), false, None, true),
+        ),
+    ];
+    for (name, claude, agy, codex, key, cats) in states {
+        let mut h = custom_sample();
+        rusterm::seed_profile_roles_preview(&mut h, claude, agy, codex, key, cats);
+        let mut shot = Shot::open((640., 598.), h);
+        shot.act("profile-menu-button");
+        shot.act("profile-manage");
+        if matches!(name, "role-signed-out" | "missing-cli" | "not-known") {
+            shot.scroll("profile-content", 420.);
+        }
+        shot.write(&folder, &format!("profile-518-{name}"));
+    }
+
+    // Broken role (unknown agent)
+    let mut h = custom_sample();
+    h.profile.roles = serde_json::from_value(serde_json::json!({
+        "worker": { "agent": "bogus", "model": "x" }
+    }))
+    .unwrap();
+    rusterm::seed_profile_roles_preview(
+        &mut h,
+        Some(CheckOutcome::SIGNED_IN),
+        Some(CheckOutcome::SIGNED_IN),
+        Some(CheckOutcome::SIGNED_IN),
+        Some(true),
+        fresh_cats(),
+    );
+    let mut shot = Shot::open((640., 598.), h);
+    shot.act("profile-menu-button");
+    shot.act("profile-manage");
+    shot.scroll("profile-content", 420.);
+    shot.write(&folder, "profile-518-broken-role");
+
+    // Malformed roles object
+    let mut h = custom_sample();
+    h.profile.roles = RoleDefaults::Malformed(serde_json::json!("corrupt"));
+    rusterm::seed_profile_roles_preview(
+        &mut h,
+        Some(CheckOutcome::SIGNED_IN),
+        Some(CheckOutcome::SIGNED_IN),
+        Some(CheckOutcome::SIGNED_IN),
+        Some(true),
+        fresh_cats(),
+    );
+    let mut shot = Shot::open((640., 598.), h);
+    shot.act("profile-menu-button");
+    shot.act("profile-manage");
+    shot.write(&folder, "profile-518-malformed-roles");
 }
 
 /// One terminal screen: Chinese in halves and in full, emoji with a joiner

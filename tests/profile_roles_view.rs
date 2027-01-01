@@ -122,7 +122,7 @@ fn install_standins(bins: &Path, data: &Path) {
         "claude",
         &format!(
             r#"case "$*" in
-  'auth status --json') cat '{d}/claude.auth'; exit "$(cat '{d}/claude.auth.rc')";;
+  'auth status --json') /bin/cat '{d}/claude.auth'; exit "$(/bin/cat '{d}/claude.auth.rc')";;
   *) exit 1;;
 esac"#
         ),
@@ -132,14 +132,14 @@ esac"#
         "agy",
         &format!(
             r#"case "$*" in
-  'login --status') cat '{d}/agy.auth'; exit "$(cat '{d}/agy.auth.rc')";;
+  'login --status') /bin/cat '{d}/agy.auth'; exit "$(/bin/cat '{d}/agy.auth.rc')";;
   'models')
     if [ -f '{d}/agy.models.wait' ]; then
       echo started > '{d}/agy.models.started'
       while [ -f '{d}/agy.models.wait' ]; do /bin/sleep 0.05; done
     fi
     echo x >> '{d}/agy.models.count'
-    cat '{d}/agy.models'; exit "$(cat '{d}/agy.models.rc')";;
+    /bin/cat '{d}/agy.models'; exit "$(/bin/cat '{d}/agy.models.rc')";;
   *) exit 1;;
 esac"#
         ),
@@ -149,14 +149,14 @@ esac"#
         "codex",
         &format!(
             r#"case "$*" in
-  'login status') cat '{d}/codex.auth' >&2; exit "$(cat '{d}/codex.auth.rc')";;
+  'login status') /bin/cat '{d}/codex.auth' >&2; exit "$(/bin/cat '{d}/codex.auth.rc')";;
   'debug models')
     if [ -f '{d}/codex.models.wait' ]; then
       echo started > '{d}/codex.models.started'
       while [ -f '{d}/codex.models.wait' ]; do /bin/sleep 0.05; done
     fi
     echo x >> '{d}/codex.models.count'
-    cat '{d}/codex.models'; exit "$(cat '{d}/codex.models.rc')";;
+    /bin/cat '{d}/codex.models'; exit "$(/bin/cat '{d}/codex.models.rc')";;
   *) exit 1;;
 esac"#
         ),
@@ -168,9 +168,7 @@ esac"#
         ("agy", "login", "--status"),
         ("codex", "login", "status"),
     ] {
-        let _ = Command::new(bins.join(bin))
-            .args([arg1, arg2])
-            .output();
+        let _ = Command::new(bins.join(bin)).args([arg1, arg2]).output();
     }
 }
 
@@ -429,7 +427,10 @@ fn changing_all_four_roles_updates_rpc_and_preserves_unknown_fields() {
     // 4. Reviewer: change model to gpt-6.2-sol (keeps persistent => unsupported combo), then effort to medium.
     click(&mut win.harness, "role-reviewer-model");
     click(&mut win.harness, "role-pick-model-gpt-6.2-sol");
-    assert!(said_containing(&win.harness, "Kept as it is, but GPT-6.2-Sol has only"));
+    assert!(said_containing(
+        &win.harness,
+        "Kept as it is, but GPT-6.2-Sol has only"
+    ));
     click(&mut win.harness, "role-reviewer-effort");
     click(&mut win.harness, "role-pick-effort-medium");
 
@@ -540,23 +541,44 @@ fn keyboard_order_escape_focus_and_leaving_page() {
     // Dialog still opens with focus on Close.
     assert_eq!(focused_id(&win.harness).as_deref(), Some("profile-close"));
 
-    // Opening a model menu focuses the search field.
+    // Opening a model menu focuses the search field and scrolls the menu into view.
     click(&mut win.harness, "role-worker-model");
     assert!(win.harness.runtime().dom().by_id("role-menu").is_some());
-    assert_eq!(focused_id(&win.harness).as_deref(), Some("role-menu-search"));
+    assert_eq!(
+        focused_id(&win.harness).as_deref(),
+        Some("role-menu-search")
+    );
+    let sc = bounds(&win.harness, "profile-content");
+    let menu_box = bounds(&win.harness, "role-menu");
+    assert!(
+        menu_box.y < sc.y + sc.height && menu_box.y + menu_box.height > sc.y,
+        "menu_box={menu_box:?} not visible inside profile-content={sc:?}"
+    );
 
     // Only one list is open at a time.
     click(&mut win.harness, "role-console-agent");
-    assert_eq!(
-        win.harness.runtime().dom().by_id("role-menu-search").is_none(),
-        true
-    );
-    assert!(win.harness.runtime().dom().by_id("role-pick-agent-claude").is_some());
+    assert!(win
+        .harness
+        .runtime()
+        .dom()
+        .by_id("role-menu-search")
+        .is_none());
+    assert!(win
+        .harness
+        .runtime()
+        .dom()
+        .by_id("role-pick-agent-claude")
+        .is_some());
 
     // First Escape closes the list and returns focus to its selector; dialog stays open.
     press_key(&mut win.harness, Key::Escape, Modifiers::default());
     assert!(win.harness.runtime().dom().by_id("role-menu").is_none());
-    assert!(win.harness.runtime().dom().by_id("profile-dialog").is_some());
+    assert!(win
+        .harness
+        .runtime()
+        .dom()
+        .by_id("profile-dialog")
+        .is_some());
     assert_eq!(
         focused_id(&win.harness).as_deref(),
         Some("role-console-agent")
@@ -564,7 +586,12 @@ fn keyboard_order_escape_focus_and_leaving_page() {
 
     // Second Escape closes the dialog.
     press_key(&mut win.harness, Key::Escape, Modifiers::default());
-    assert!(win.harness.runtime().dom().by_id("profile-dialog").is_none());
+    assert!(win
+        .harness
+        .runtime()
+        .dom()
+        .by_id("profile-dialog")
+        .is_none());
 
     // Reopen and verify tab focus order across the four roles (Console, Planner, Worker, Reviewer).
     click(&mut win.harness, "profile-menu-button");

@@ -4,10 +4,11 @@
 //! from the in-memory [`AgentCatalog`] values: `visible_models()` for choices
 //! and `find_model()` to decide whether a saved model name is known.
 
-use crate::agent_catalog::{AgentCatalog, AgentKind};
-use crate::agent_signin::CheckOutcome;
+use crate::agent_catalog::{self, AgentCatalog, AgentKind, CatalogSource};
+use crate::agent_signin::{CheckOutcome, SignInState};
 use crate::profiles::AuthSource;
-use crate::roles::{AgentRole, RoleDefaults};
+use crate::roles::{self, AgentRole, RoleDefaults, RoleSpec};
+use serde_json::Value;
 
 /// Screen order required by the approved #518 design.
 /// `AgentRole::ALL` keeps its own CLI order; do not change it.
@@ -130,12 +131,255 @@ pub(crate) const fn agent_display_name(agent: AgentKind) -> &'static str {
 /// Formats a model's display name for the UI without modifying the catalog.
 /// Capitalizes the first ASCII letter when `display_name == id`.
 pub(crate) fn display_model_name(id: &str, display_name: &str) -> String {
-    let _ = id;
+    if display_name == id {
+        let mut chars = display_name.chars();
+        if let Some(first) = chars.next() {
+            if first.is_ascii_lowercase() {
+                let mut out = String::with_capacity(display_name.len());
+                out.push(first.to_ascii_uppercase());
+                out.push_str(chars.as_str());
+                return out;
+            }
+        }
+    }
     display_name.to_owned()
 }
 
+/// Returns distinct effort names occurring across `catalog.visible_models()`.
+/// Known levels in `crate::effort::LEVELS` appear first in canonical order,
+/// followed by any extra levels (such as `ultra`, `persistent`) in order of
+/// first appearance.
+pub(crate) fn distinct_efforts(catalog: &AgentCatalog) -> Vec<String> {
+    let mut extras = Vec::new();
+    let mut has_known = [false; crate::effort::LEVELS.len()];
+    for model in catalog.visible_models() {
+        for effort in &model.efforts {
+            if let Some(idx) = crate::effort::LEVELS.iter().position(|k| k == effort) {
+                has_known[idx] = true;
+            } else if !extras.iter().any(|e| e == effort) {
+                extras.push(effort.clone());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (idx, level) in crate::effort::LEVELS.iter().enumerate() {
+        if has_known[idx] {
+            out.push((*level).to_owned());
+        }
+    }
+    out.extend(extras);
+    out
+}
+
+enum ParsedRole {
+    Valid(AgentKind, RoleSpec),
+    Broken { raw_agent: Option<String> },
+}
+
+fn parse_saved_role(defaults: &RoleDefaults, role: AgentRole) -> ParsedRole {
+    match defaults {
+        RoleDefaults::Empty => {
+            let spec = role.default_spec();
+            let agent = AgentKind::parse(&spec.agent).expect("built-in agent valid");
+            ParsedRole::Valid(agent, spec)
+        }
+        RoleDefaults::Malformed(_) => ParsedRole::Broken { raw_agent: None },
+        RoleDefaults::Map(map) => match map.get(role.as_str()) {
+            None => {
+                let spec = role.default_spec();
+                let agent = AgentKind::parse(&spec.agent).expect("built-in agent valid");
+                ParsedRole::Valid(agent, spec)
+            }
+            Some(raw) => {
+                let Some(obj) = raw.as_object() else {
+                    return ParsedRole::Broken { raw_agent: None };
+                };
+                if obj.is_empty() {
+                    let spec = role.default_spec();
+                    let agent = AgentKind::parse(&spec.agent).expect("built-in agent valid");
+                    return ParsedRole::Valid(agent, spec);
+                }
+                let raw_agent = obj.get("agent").and_then(Value::as_str).map(str::to_owned);
+                let Some(agent_str) = obj.get("agent").and_then(Value::as_str) else {
+                    return ParsedRole::Broken { raw_agent };
+                };
+                let Some(agent) = AgentKind::parse(agent_str) else {
+                    return ParsedRole::Broken { raw_agent };
+                };
+                let model = match obj.get("model") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(m)) if agent_catalog::check_model_syntax(m).is_ok() => {
+                        Some(m.clone())
+                    }
+                    Some(_) => return ParsedRole::Broken { raw_agent },
+                };
+                let effort = match obj.get("effort") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(e))
+                        if agent_catalog::check_syntax(
+                            agent.as_str(),
+                            model.as_deref(),
+                            Some(e),
+                        )
+                        .is_ok() =>
+                    {
+                        Some(e.clone())
+                    }
+                    Some(_) => return ParsedRole::Broken { raw_agent },
+                };
+                ParsedRole::Valid(
+                    agent,
+                    RoleSpec {
+                        agent: agent.as_str().to_owned(),
+                        model,
+                        effort,
+                    },
+                )
+            }
+        },
+    }
+}
+
+fn build_banners(
+    catalogs: &CatalogSlots<'_>,
+    signin: &impl Fn(AgentKind) -> CheckOutcome,
+) -> Vec<CatalogBanner> {
+    let mut offline: Vec<(AgentKind, String)> = Vec::new();
+    let mut unavailable: Vec<AgentKind> = Vec::new();
+    for agent in [AgentKind::Agy, AgentKind::Codex] {
+        if signin(agent).state == SignInState::MissingCli {
+            continue;
+        }
+        let Some(cat) = catalogs.get(agent) else {
+            continue;
+        };
+        if cat.source == CatalogSource::Unavailable {
+            unavailable.push(agent);
+        } else if cat.source == CatalogSource::Cache && (cat.stale || !cat.warnings.is_empty()) {
+            let date = cat
+                .fetched_date
+                .clone()
+                .unwrap_or_else(|| "an earlier date".to_owned());
+            offline.push((agent, date));
+        }
+    }
+    let mut banners = Vec::new();
+    if !offline.is_empty() {
+        let text = match offline.as_slice() {
+            [(a, d)] => format!(
+                "Offline. Model list of {} is from {d}.",
+                agent_display_name(*a)
+            ),
+            [(a1, d1), (a2, d2)] if d1 == d2 => format!(
+                "Offline. Model lists of {} and {} are from {d1}.",
+                agent_display_name(*a1),
+                agent_display_name(*a2)
+            ),
+            [(a1, d1), (a2, d2)] => format!(
+                "Offline. Model list of {} is from {d1}; {} is from {d2}.",
+                agent_display_name(*a1),
+                agent_display_name(*a2)
+            ),
+            _ => unreachable!("only agy and codex have remote catalogs"),
+        };
+        banners.push(CatalogBanner {
+            text,
+            agents: offline.into_iter().map(|(a, _)| a).collect(),
+            unavailable: false,
+        });
+    }
+    if !unavailable.is_empty() {
+        let text = match unavailable.as_slice() {
+            [a] => format!(
+                "No model list of {}. Names are unverified.",
+                agent_display_name(*a)
+            ),
+            [a1, a2] => format!(
+                "No model lists of {} and {}. Names are unverified.",
+                agent_display_name(*a1),
+                agent_display_name(*a2)
+            ),
+            _ => unreachable!("only agy and codex have remote catalogs"),
+        };
+        banners.push(CatalogBanner {
+            text,
+            agents: unavailable,
+            unavailable: true,
+        });
+    }
+    banners
+}
+
+fn signin_issue_for(
+    agent: AgentKind,
+    outcome: CheckOutcome,
+    is_custom_profile: bool,
+    profile_source: AuthSource,
+    key_verified: Option<bool>,
+) -> (BorderTone, Option<RoleIssue>) {
+    if agent == AgentKind::Claude && is_custom_profile && profile_source == AuthSource::ApiKey {
+        if outcome.state == SignInState::MissingCli {
+            return (
+                BorderTone::Error,
+                Some(RoleIssue {
+                    tone: IssueTone::Error,
+                    text: "Claude Code: program not found".to_owned(),
+                    action: Some(IssueAction::CheckLogin(AgentKind::Claude)),
+                }),
+            );
+        }
+        return if key_verified == Some(false) {
+            (
+                BorderTone::Warn,
+                Some(RoleIssue {
+                    tone: IssueTone::Warn,
+                    text: "Claude Code: API key missing or invalid".to_owned(),
+                    action: Some(IssueAction::AddApiKey),
+                }),
+            )
+        } else {
+            (BorderTone::None, None)
+        };
+    }
+
+    let name = agent_display_name(agent);
+    match outcome.state {
+        SignInState::SignedIn | SignInState::Checking => (BorderTone::None, None),
+        SignInState::SignedOut => {
+            let suffix = if agent != AgentKind::Claude {
+                " on this Mac"
+            } else {
+                ""
+            };
+            (
+                BorderTone::Warn,
+                Some(RoleIssue {
+                    tone: IssueTone::Warn,
+                    text: format!("{name}: not signed in{suffix}"),
+                    action: Some(IssueAction::SignIn(agent)),
+                }),
+            )
+        }
+        SignInState::MissingCli => (
+            BorderTone::Error,
+            Some(RoleIssue {
+                tone: IssueTone::Error,
+                text: format!("{name}: program not found"),
+                action: Some(IssueAction::CheckLogin(agent)),
+            }),
+        ),
+        SignInState::NotKnown => (
+            BorderTone::Warn,
+            Some(RoleIssue {
+                tone: IssueTone::Warn,
+                text: format!("{name}: sign-in not known"),
+                action: Some(IssueAction::CheckLogin(agent)),
+            }),
+        ),
+    }
+}
+
 /// Computes the full in-memory state of the ROLES section.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_roles_section(
     defaults: &RoleDefaults,
     catalogs: &CatalogSlots<'_>,
@@ -144,19 +388,217 @@ pub(crate) fn build_roles_section(
     profile_source: AuthSource,
     key_verified: Option<bool>,
 ) -> RolesSectionState {
-    let _ = (
-        defaults,
-        catalogs,
-        signin,
-        is_custom_profile,
-        profile_source,
-        key_verified,
-    );
+    if defaults.is_malformed() {
+        let rows = SCREEN_ROLE_ORDER
+            .into_iter()
+            .map(|role| RoleRowState {
+                role,
+                title: role_title(role),
+                subtitle: role_subtitle(role),
+                agent: None,
+                agent_display: "—".to_owned(),
+                agent_border: BorderTone::None,
+                agent_enabled: false,
+                model_raw: None,
+                model_display: "—".to_owned(),
+                model_border: BorderTone::None,
+                model_enabled: false,
+                effort_raw: None,
+                effort_display: "—".to_owned(),
+                effort_border: BorderTone::None,
+                effort_enabled: false,
+                effort_options: Vec::new(),
+                queue_note: None,
+                issues: Vec::new(),
+                broken_saved_entry: true,
+            })
+            .collect();
+        return RolesSectionState {
+            malformed: true,
+            malformed_text: Some("The saved roles cannot be read. Kept as they are."),
+            banners: Vec::new(),
+            rows,
+        };
+    }
+
+    let banners = build_banners(catalogs, &signin);
+    let rows = SCREEN_ROLE_ORDER
+        .into_iter()
+        .map(|role| match parse_saved_role(defaults, role) {
+            ParsedRole::Broken { raw_agent } => RoleRowState {
+                role,
+                title: role_title(role),
+                subtitle: role_subtitle(role),
+                agent: None,
+                agent_display: raw_agent.unwrap_or_else(|| "Invalid".to_owned()),
+                agent_border: BorderTone::Error,
+                agent_enabled: true,
+                model_raw: None,
+                model_display: "—".to_owned(),
+                model_border: BorderTone::None,
+                model_enabled: false,
+                effort_raw: None,
+                effort_display: "—".to_owned(),
+                effort_border: BorderTone::None,
+                effort_enabled: false,
+                effort_options: Vec::new(),
+                queue_note: None,
+                issues: vec![RoleIssue {
+                    tone: IssueTone::Error,
+                    text: "Kept as it is. Choose an agent to replace it.".to_owned(),
+                    action: None,
+                }],
+                broken_saved_entry: true,
+            },
+            ParsedRole::Valid(agent, spec) => {
+                let mut issues = Vec::new();
+                let (agent_border, signin_issue) = signin_issue_for(
+                    agent,
+                    signin(agent),
+                    is_custom_profile,
+                    profile_source,
+                    key_verified,
+                );
+                if let Some(issue) = signin_issue {
+                    issues.push(issue);
+                }
+
+                let mut model_border = BorderTone::None;
+                let mut effort_border = BorderTone::None;
+                let mut effort_enabled = true;
+                let mut effort_options: Vec<Option<String>> = Vec::new();
+                let model_display;
+                let effort_display = spec.effort.clone().unwrap_or_else(|| "Default".to_owned());
+
+                match catalogs.get(agent) {
+                    None => {
+                        // Still loading for the first time: show saved names without marks.
+                        model_display = spec.model.clone().unwrap_or_else(|| "Default".to_owned());
+                    }
+                    Some(cat) if cat.source == CatalogSource::Unavailable => {
+                        // No list at all: banner already explains; do not mark names.
+                        model_display = spec.model.clone().unwrap_or_else(|| "Default".to_owned());
+                    }
+                    Some(cat) => match spec.model.as_deref() {
+                        None => {
+                            model_display = "Default".to_owned();
+                            effort_options =
+                                distinct_efforts(cat).into_iter().map(Some).collect();
+                            effort_enabled = !effort_options.is_empty();
+                        }
+                        Some(m) => {
+                            if let Some(entry) = cat.find_model(m) {
+                                model_display = display_model_name(&entry.id, &entry.display_name);
+                                if !entry.efforts_known || entry.efforts.is_empty() {
+                                    if let Some(saved_effort) = spec.effort.as_deref() {
+                                        effort_options = vec![None];
+                                        effort_enabled = true;
+                                        if !cat.stale {
+                                            if entry.efforts_known {
+                                                effort_border = BorderTone::Error;
+                                                issues.push(RoleIssue {
+                                                    tone: IssueTone::Error,
+                                                    text: format!(
+                                                        "Kept as it is, but {model_display} has no efforts. Choose Default."
+                                                    ),
+                                                    action: None,
+                                                });
+                                            } else {
+                                                effort_border = BorderTone::Warn;
+                                                issues.push(RoleIssue {
+                                                    tone: IssueTone::Warn,
+                                                    text: "Kept as it is, unverified (supported efforts unknown)."
+                                                        .to_owned(),
+                                                    action: None,
+                                                });
+                                            }
+                                        }
+                                        let _ = saved_effort;
+                                    } else {
+                                        effort_enabled = false;
+                                        effort_options = Vec::new();
+                                    }
+                                } else {
+                                    effort_options =
+                                        entry.efforts.iter().cloned().map(Some).collect();
+                                    effort_enabled = true;
+                                    if let Some(saved_effort) = spec.effort.as_deref() {
+                                        if agent_catalog::validate_against(
+                                            cat,
+                                            Some(m),
+                                            Some(saved_effort),
+                                        )
+                                        .is_err()
+                                        {
+                                            effort_border = BorderTone::Error;
+                                            issues.push(RoleIssue {
+                                                tone: IssueTone::Error,
+                                                text: format!(
+                                                    "Kept as it is, but {model_display} has only {}.",
+                                                    entry.efforts.join(", ")
+                                                ),
+                                                action: None,
+                                            });
+                                        }
+                                    }
+                                }
+                            } else {
+                                model_display = m.to_owned();
+                                model_border = BorderTone::Warn;
+                                issues.push(RoleIssue {
+                                    tone: IssueTone::Warn,
+                                    text: format!(
+                                        "Not in the list of {}. Kept as it is, unverified.",
+                                        agent_display_name(agent)
+                                    ),
+                                    action: None,
+                                });
+                                effort_options =
+                                    distinct_efforts(cat).into_iter().map(Some).collect();
+                                effort_enabled = !effort_options.is_empty();
+                            }
+                        }
+                    },
+                }
+
+                let queue_note = if effort_border != BorderTone::Error
+                    && roles::persistent_warning(agent.as_str(), spec.effort.as_deref()).is_some()
+                {
+                    Some("persistent: messages wait in the queue")
+                } else {
+                    None
+                };
+
+                RoleRowState {
+                    role,
+                    title: role_title(role),
+                    subtitle: role_subtitle(role),
+                    agent: Some(agent),
+                    agent_display: agent_display_name(agent).to_owned(),
+                    agent_border,
+                    agent_enabled: true,
+                    model_raw: spec.model,
+                    model_display,
+                    model_border,
+                    model_enabled: true,
+                    effort_raw: spec.effort,
+                    effort_display,
+                    effort_border,
+                    effort_enabled,
+                    effort_options,
+                    queue_note,
+                    issues,
+                    broken_saved_entry: false,
+                }
+            }
+        })
+        .collect();
+
     RolesSectionState {
         malformed: false,
         malformed_text: None,
-        banners: Vec::new(),
-        rows: Vec::new(),
+        banners,
+        rows,
     }
 }
 
@@ -168,8 +610,25 @@ pub(crate) fn choose_agent(
     new_agent: AgentKind,
     catalog: Option<&AgentCatalog>,
 ) -> Option<(AgentKind, Option<String>, Option<String>)> {
-    let _ = (current_agent, current_is_broken, new_agent, catalog);
-    None
+    if !current_is_broken && current_agent == Some(new_agent) {
+        return None;
+    }
+    let first = catalog
+        .filter(|c| c.source != CatalogSource::Unavailable)
+        .and_then(|c| c.visible_models().into_iter().next());
+    match first {
+        Some(entry) => {
+            let effort = if !entry.efforts_known || entry.efforts.is_empty() {
+                None
+            } else if entry.efforts.iter().any(|e| e == "high") {
+                Some("high".to_owned())
+            } else {
+                entry.default_effort.clone()
+            };
+            Some((new_agent, Some(entry.id.clone()), effort))
+        }
+        None => Some((new_agent, None, None)),
+    }
 }
 
 /// Computes `(model, effort)` to write when the user chooses a model (Rule 7).
@@ -178,8 +637,12 @@ pub(crate) fn choose_model(
     new_model: &str,
     catalog: Option<&AgentCatalog>,
 ) -> (String, Option<String>) {
-    let _ = (current_effort, catalog);
-    (new_model.to_owned(), None)
+    if let Some(entry) = catalog.and_then(|c| c.find_model(new_model)) {
+        if !entry.efforts_known || entry.efforts.is_empty() {
+            return (new_model.to_owned(), None);
+        }
+    }
+    (new_model.to_owned(), current_effort.map(str::to_owned))
 }
 
 #[cfg(test)]
@@ -210,10 +673,30 @@ mod tests {
             warnings: Vec::new(),
             program_path: None,
             models: vec![
-                entry("fable", "fable", &["low", "medium", "high", "xhigh", "max"], None),
-                entry("opus", "opus", &["low", "medium", "high", "xhigh", "max"], None),
-                entry("sonnet", "sonnet", &["low", "medium", "high", "xhigh", "max"], None),
-                entry("haiku", "haiku", &["low", "medium", "high", "xhigh", "max"], None),
+                entry(
+                    "fable",
+                    "fable",
+                    &["low", "medium", "high", "xhigh", "max"],
+                    None,
+                ),
+                entry(
+                    "opus",
+                    "opus",
+                    &["low", "medium", "high", "xhigh", "max"],
+                    None,
+                ),
+                entry(
+                    "sonnet",
+                    "sonnet",
+                    &["low", "medium", "high", "xhigh", "max"],
+                    None,
+                ),
+                entry(
+                    "haiku",
+                    "haiku",
+                    &["low", "medium", "high", "xhigh", "max"],
+                    None,
+                ),
             ],
         }
     }
@@ -275,7 +758,15 @@ mod tests {
                 entry(
                     "gpt-6.3-astra",
                     "GPT-6.3-Astra",
-                    &["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+                    &[
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                        "ultra",
+                        "persistent",
+                    ],
                     Some("high"),
                 ),
                 entry(
@@ -416,11 +907,8 @@ mod tests {
         let worker = &section.rows[2];
         assert_eq!(worker.model_display, "claude-sonnet-4-9-custom");
         assert_eq!(worker.model_border, BorderTone::Warn);
-        assert!(worker
-            .issues
-            .iter()
-            .any(|i| i.tone == IssueTone::Warn
-                && i.text == "Not in the list of Claude Code. Kept as it is, unverified."));
+        assert!(worker.issues.iter().any(|i| i.tone == IssueTone::Warn
+            && i.text == "Not in the list of Claude Code. Kept as it is, unverified."));
         assert_eq!(
             worker.effort_options,
             vec![
@@ -752,17 +1240,32 @@ mod tests {
 
         // Same valid agent: no write.
         assert_eq!(
-            choose_agent(Some(AgentKind::Claude), false, AgentKind::Claude, Some(&claude)),
+            choose_agent(
+                Some(AgentKind::Claude),
+                false,
+                AgentKind::Claude,
+                Some(&claude)
+            ),
             None
         );
         // Same agent on broken entry: repairs it!
         assert_eq!(
-            choose_agent(Some(AgentKind::Claude), true, AgentKind::Claude, Some(&claude)),
+            choose_agent(
+                Some(AgentKind::Claude),
+                true,
+                AgentKind::Claude,
+                Some(&claude)
+            ),
             Some((AgentKind::Claude, Some("fable".into()), Some("high".into())))
         );
         // New agent with high effort available.
         assert_eq!(
-            choose_agent(Some(AgentKind::Claude), false, AgentKind::Codex, Some(&codex)),
+            choose_agent(
+                Some(AgentKind::Claude),
+                false,
+                AgentKind::Codex,
+                Some(&codex)
+            ),
             Some((
                 AgentKind::Codex,
                 Some("gpt-6.3-astra".into()),
@@ -876,10 +1379,7 @@ mod tests {
         );
         assert!(s.rows[0].issues.is_empty());
         assert_eq!(s.rows[2].issues[0].text, "agy: not signed in on this Mac");
-        assert_eq!(
-            s.rows[3].issues[0].text,
-            "Codex: not signed in on this Mac"
-        );
+        assert_eq!(s.rows[3].issues[0].text, "Codex: not signed in on this Mac");
 
         // Custom profile using API key: verified or unchecked => no warning.
         for key in [Some(true), None] {
@@ -913,10 +1413,7 @@ mod tests {
             Some(false),
         );
         assert_eq!(s.rows[0].agent_border, BorderTone::Warn);
-        assert_eq!(
-            s.rows[0].issues[0].action,
-            Some(IssueAction::AddApiKey)
-        );
+        assert_eq!(s.rows[0].issues[0].action, Some(IssueAction::AddApiKey));
 
         // Missing CLI is always shown even when API key is verified.
         let s = build_roles_section(

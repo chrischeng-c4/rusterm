@@ -223,7 +223,10 @@ fn slow_check_does_not_block_clicks_or_other_agents_and_leaves_tabs_alone() {
         bins.path(),
         "agy",
         &format!(
-            "while [ ! -f '{}' ]; do /bin/sleep 0.05; done; echo 'Signed in as dev@example.invalid (Google OAuth).'",
+            "case \"$*\" in\n\
+             'login --status') while [ ! -f '{}' ]; do /bin/sleep 0.05; done; echo 'Signed in as dev@example.invalid (Google OAuth).';;\n\
+             *) exit 1;;\n\
+             esac",
             release.display()
         ),
     );
@@ -471,7 +474,10 @@ fn settings_recheck_only_on_open_and_explicit_check_not_subpage_return() {
         bins.path(),
         "agy",
         &format!(
-            "echo x >> '{}'; echo 'Signed in as dev@example.invalid (Google OAuth).'",
+            "case \"$*\" in\n\
+             'login --status') echo x >> '{}'; echo 'Signed in as dev@example.invalid (Google OAuth).';;\n\
+             *) exit 1;;\n\
+             esac",
             count_file.display()
         ),
     );
@@ -595,7 +601,8 @@ fn late_old_check_cannot_overwrite_newer_state() {
         bins.path(),
         "agy",
         &format!(
-            "if [ -f '{}' ]; then echo 'Signed in as dev@example.invalid (Google OAuth).'; exit 0; fi\n\
+            "if [ \"$1\" != \"login\" ]; then exit 1; fi\n\
+             if [ -f '{}' ]; then echo 'Signed in as dev@example.invalid (Google OAuth).'; exit 0; fi\n\
              echo $$ > '{}'\n\
              echo started > '{}'\n\
              while [ ! -f '{}' ]; do /bin/sleep 0.05; done\n\
@@ -677,7 +684,8 @@ fn closing_window_cancels_running_check_process() {
         bins.path(),
         "agy",
         &format!(
-            "echo $$ > '{}'; echo started > '{}'; exec /bin/sleep 30",
+            "if [ \"$1\" != \"login\" ]; then exit 1; fi\n\
+             echo $$ > '{}'; echo started > '{}'; exec /bin/sleep 30",
             pid_file.display(),
             started_file.display()
         ),
