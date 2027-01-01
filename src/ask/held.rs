@@ -237,7 +237,11 @@ fn hold_with_hooks<S>(
             WriterState::Done(outcome) => outcome,
         }
     };
+    // Complete BACK means the caller timed out without reading any result, so
+    // it overrides the writer outcome (never `ask.sent`).
+    let back = said == super::client::BACK;
     match outcome {
+        _ if back => left(id, true),
         WriterOutcome::Finished {
             notify: true,
             written,
@@ -254,9 +258,7 @@ fn hold_with_hooks<S>(
                 call: Call::default(),
             });
         }
-        WriterOutcome::Finished { notify: false, .. } | WriterOutcome::Left => {
-            left(id, said == super::client::BACK)
-        }
+        WriterOutcome::Finished { notify: false, .. } | WriterOutcome::Left => left(id, false),
     }
 }
 
