@@ -1474,13 +1474,54 @@ while (1) {{
         );
         assert!(settled, "keys stayed in starting");
         assert_eq!(history_of(msg_id), ("delivered".into(), None));
+        // `agent::keys` returns as soon as the bytes are written to the PTY
+        // master, before the fake `agy` process echoes and redraws them onto
+        // the terminal screen. Wait for the exact draft line, then send a
+        // harmless trailing key and wait for it to appear so we know `fake_agy`
+        // has processed everything before it (including any accidental Enter)
+        // before asserting that nothing was submitted.
+        let has_line = |expected: &str| {
+            state.0.with(|h| {
+                let live = h.workspaces[0].sessions[0].live.unwrap();
+                sessions
+                    .live(live)
+                    .unwrap()
+                    .transport()
+                    .tail_lines(20)
+                    .iter()
+                    .any(|line| line.trim_end() == expected)
+            })
+        };
+        let drawn = pump_until(
+            &mut window,
+            state,
+            &sessions,
+            Duration::from_secs(5),
+            || has_line("> draft"),
+        );
         let screen = state.0.with(|h| {
             let live = h.workspaces[0].sessions[0].live.unwrap();
             sessions.live(live).unwrap().transport().tail_lines(20)
         });
+        assert!(drawn, "draft is not in the input box: {screen:?}");
+        live_of(state, &sessions)
+            .transport()
+            .write_user(b"!")
+            .unwrap();
+        let flushed = pump_until(
+            &mut window,
+            state,
+            &sessions,
+            Duration::from_secs(5),
+            || has_line("> draft!"),
+        );
+        let screen_after = state.0.with(|h| {
+            let live = h.workspaces[0].sessions[0].live.unwrap();
+            sessions.live(live).unwrap().transport().tail_lines(20)
+        });
         assert!(
-            screen.iter().any(|line| line.contains("> draft")),
-            "draft is not in the input box: {screen:?}"
+            flushed,
+            "trailing marker did not appear after draft: {screen_after:?}"
         );
         // No Enter was pressed, so nothing was submitted.
         assert!(!log.exists());

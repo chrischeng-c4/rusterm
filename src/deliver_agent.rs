@@ -11,12 +11,13 @@ use super::{
 };
 use crate::input;
 use crate::input_box::Content;
+use crate::last_keys::{Drawn, LastKeys};
 use crate::terminal::Snapshot;
 use crate::transport::{Now, Steps};
 use crate::Program;
 use std::ffi::{c_char, c_int};
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What the shared way has to know of an agent.
 pub(crate) struct Agent {
@@ -184,9 +185,42 @@ fn process(pid: u32) -> Option<libc::proc_bsdinfo> {
 
 /// Also without bracketed paste nobody can tell: the message is never typed as
 /// letters.
+pub(crate) fn read_screen(agent: &Agent, screen: &Snapshot) -> Option<Content> {
+    screen.bracketed_paste.then_some(())?;
+    (agent.read)(screen)
+}
+
 fn read(agent: &Agent, now: &Now) -> Option<Content> {
-    now.screen.bracketed_paste.then_some(())?;
-    (agent.read)(&now.screen)
+    read_screen(agent, &now.screen)
+}
+
+/// Checks whether `agent`'s input box on `screen` can accept a message right
+/// now, using the same rules as delivery (bracketed paste, open menu, and
+/// `last_keys`). Returns `Ok(())` when the box is empty and the last keys are
+/// drawn or old.
+pub(crate) fn check_box(
+    agent: &Agent,
+    screen: &Snapshot,
+    keys: &LastKeys,
+    came: Instant,
+    now: Instant,
+) -> Result<(), Why> {
+    let Some(found) = read_screen(agent, screen) else {
+        return Err(Why::NoBox);
+    };
+    match found {
+        Content::Shell => return Err(Why::ShellMode),
+        Content::Draft(_) => return Err(Why::DraftThere),
+        Content::Empty => {}
+    }
+    if matches!((agent.hindrance)(screen), Some(Why::MenuBehind)) {
+        return Err(Why::Menu);
+    }
+    let drawn = keys.drawn("");
+    if !keys.are_old(drawn, came, now) {
+        return Err(Why::NotDrawn);
+    }
+    Ok(())
 }
 
 /// Whether the agent's input box is readable in `now`.
@@ -253,7 +287,7 @@ pub(super) fn attempt(
         tab.to_bottom();
     }
     let strict = message.whom != For::Anyone;
-    let (now, found) = match rests(agent, tab, strict)? {
+    let (now, found) = match rests(agent, tab, message, strict)? {
         Ok(rests) => rests,
         Err(why) => return Ok(Err(why)),
     };
@@ -262,6 +296,9 @@ pub(super) fn attempt(
         Some(Content::Shell) => return Ok(Err(Why::ShellMode)),
         Some(Content::Draft(_)) => return Ok(Err(Why::DraftThere)),
         Some(Content::Empty) => {}
+    }
+    if matches!((agent.hindrance)(&now.screen), Some(Why::MenuBehind)) {
+        return Ok(Err(Why::Menu));
     }
     if !message.call.begin() {
         return Ok(Err(Why::Gone));
@@ -392,14 +429,18 @@ pub(super) fn keys(
     Ok(Ok(Draft::None))
 }
 
-/// Looks until nothing was typed and the box did not change for a while.
+/// Looks until nothing was typed, the box did not change for a while, and (for
+/// an empty box without an open menu) the last keys of this window are drawn or
+/// old.
 #[allow(clippy::type_complexity)]
 fn rests(
     agent: &Agent,
     tab: &mut dyn Tab,
+    message: &Message,
     strict: bool,
 ) -> io::Result<Result<(Now, Option<Content>), Why>> {
     let end = tab.now() + SHOWS;
+    let keys = tab.last_keys();
     let mut before = tab.look()?;
     loop {
         tab.pause(QUIET)?;
@@ -412,11 +453,22 @@ fn rests(
         }
         let found = read(agent, &now);
         let same = found == read(agent, &before) && now.typed == before.typed;
-        if same && fresh {
+        let check_keys = found == Some(Content::Empty)
+            && !matches!((agent.hindrance)(&now.screen), Some(Why::MenuBehind));
+        let drawn = check_keys.then(|| keys.drawn(""));
+        let done = drawn.is_none_or(|drawn| keys.are_old(drawn, message.came, tab.now()));
+        if drawn == Some(Drawn::Missing) && !done {
+            return Ok(Err(Why::NotDrawn));
+        }
+        if same && done && fresh {
+            if let Some(drawn) = drawn.filter(|&d| d != Drawn::Missing) {
+                let _ = drawn;
+                tab.keys_are_drawn();
+            }
             return Ok(Ok((now, found)));
         }
         if tab.now() >= end {
-            return Ok(Err(if same { Why::Slow } else { Why::Typing }));
+            return Ok(Err(if same && done { Why::Slow } else { Why::Typing }));
         }
         before = now;
     }

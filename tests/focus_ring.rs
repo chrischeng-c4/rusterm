@@ -9,7 +9,9 @@ mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rusterm::terminal::SpawnOptions;
 use rusterm::{Launch, Program, Rusterm, Session, Status, Workspace};
+use support::home::Alone;
 use support::{sh, Metrics, Window};
 use surface::{Color, ExtendedPaintOp, NodeId, PaintOp, Rect};
 use surface_app::{EditKey, Event, Key, KeyPress, Modifiers, Runtime};
@@ -696,6 +698,27 @@ fn live(open: impl FnOnce(&mut Window)) -> Window {
     window
 }
 
+/// The window with a running program started in `cwd`, after `open`.
+fn live_in(cwd: std::path::PathBuf, open: impl FnOnce(&mut Window)) -> Window {
+    let mut window = Window::launching(move || {
+        let mut options = SpawnOptions::new("/bin/sh", cwd.clone())
+            .args(["-c", "echo ready; exec cat"])
+            .env("PATH", "/usr/bin:/bin")
+            .env("PS1", "$ ");
+        options.alone();
+        Ok(Launch {
+            options,
+            fallback: true,
+        })
+    });
+    window.resize(SIZE.0, SIZE.1);
+    window.see("ready");
+    open(&mut window);
+    window.draw();
+    window.draw();
+    window
+}
+
 fn right_click(window: &mut Harness, id: &str) {
     let node = window.runtime().dom().by_id(id).expect("a node");
     let at = bounds(window.runtime(), node);
@@ -834,12 +857,22 @@ fn the_rings_of_a_window_with_programs_can_be_seen() {
         ),
     ] {
         let open = || {
-            live(|window| {
-                if let Some(id) = press {
-                    window.press(id);
-                    taken_read(window, id);
-                }
-            })
+            // Start the "new tab" picker's tab in `home` (the workspace root)
+            // so the list has the same single row whether the initial disk read
+            // finished before or after `quick-open-tab` was pressed.
+            if press == Some("quick-open-tab") {
+                live_in(home.clone(), |window| {
+                    window.press("quick-open-tab");
+                    taken_read(window, "quick-open-tab");
+                })
+            } else {
+                live(|window| {
+                    if let Some(id) = press {
+                        window.press(id);
+                        taken_read(window, id);
+                    }
+                })
+            }
         };
         scenes.push((scene, crawl(open, root, own)));
     }

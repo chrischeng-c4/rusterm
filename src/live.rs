@@ -4250,6 +4250,9 @@ mod tests {
         fn is_current(&self) -> bool {
             self.inner.is_current()
         }
+        fn last_keys(&self) -> crate::last_keys::LastKeys {
+            self.inner.last_keys()
+        }
     }
 
     /// The next thing that is typed, such as a report of the pointer, is not

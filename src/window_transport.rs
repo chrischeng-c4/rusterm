@@ -1103,6 +1103,10 @@ impl SessionTransport for WindowTransport {
     fn is_current(&self) -> bool {
         !self.mirror.old.load(Ordering::Acquire)
     }
+
+    fn last_keys(&self) -> crate::last_keys::LastKeys {
+        self.input.last_keys()
+    }
 }
 
 #[cfg(test)]

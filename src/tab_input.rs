@@ -304,6 +304,13 @@ impl Queue {
     }
 }
 
+impl Queue {
+    /// Snapshot of what the user typed last through this window.
+    pub(crate) fn last_keys(&self) -> LastKeys {
+        lock(&self.0.last_keys).clone()
+    }
+}
+
 #[cfg(test)]
 impl Queue {
     pub(crate) fn half_written(&self) -> bool {

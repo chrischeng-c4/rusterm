@@ -14,7 +14,7 @@ Issue [#238](https://github.com/chrischeng-c4/rusterm/issues/238). `msg send` an
 | Claude Code, shell mode with nothing after the `!` | Does not type: the message would run as a command |
 | Antigravity (`agy`) | See [below](#antigravity-agy) |
 | Codex CLI (`codex`) | See [below](#codex) |
-| Another program that reports its state | Types as before when it does not wait for an answer, and the last key that went through this window was Enter or there was none. Otherwise it does not type |
+| Another program that reports its state (not Claude Code, `agy` or `codex`) | Types as before when it does not wait for an answer, and the last key that went through this window was Enter or there was none. Otherwise it does not type |
 | A program that reports nothing, such as a shell | Types as before. A half written command line is not protected |
 
 The report of a program can stay after the program has ended. So when there is no box, or for another agent, Rusterm asks `rustermd` whether the shell shows an empty prompt. If it does, the tab is a shell.
@@ -73,7 +73,9 @@ Each step has 1.5 s for its looks, the one for the draft that comes back 1 s. A 
 
 ## Keys that are not drawn yet
 
-Issue [#265](https://github.com/chrischeng-c4/rusterm/issues/265). A key that was typed right before the message is not on the screen yet. Claude Code needed 3 to 11 ms for it, but on a busy Mac it can take longer than any fixed limit. A box that is read too early looks empty, and the message is typed behind the letters. So Rusterm compares the box with what it has written.
+Issue [#265](https://github.com/chrischeng-c4/rusterm/issues/265), extended to `agy` and `codex` in [#560](https://github.com/chrischeng-c4/rusterm/issues/560). A key that was typed right before the message is not on the screen yet. Claude Code needed 3 to 11 ms for it, but on a busy Mac it can take longer than any fixed limit. A box that is read too early looks empty, and the message is typed behind the letters. So Rusterm compares the box with what it has written.
+
+For Claude Code, the box is compared with the end of the last run of text as below. For `agy` and `codex` (`src/deliver_agent.rs`), there is no stash and the box has to be empty before pasting, so Rusterm uses the same `LastKeys` timer on the empty box (`""`): a text key that is not in the box stops a message that came within 10 s of it (`NotDrawn`), and any other key (arrows, Escape, Backspace, Enter, Ctrl+C, Tab, mouse button) waits until the key is 1 s old. Because each try of the message queue counts from its own start, a key that never enters the box (for example a command letter in a full-screen view, or `0`/`1`/`2` answering a survey or a menu) stops delivery only temporarily and a later try after 10 s gets through.
 
 The queue of the tab writes all keys of this window, in their order. It remembers the end of the last **run** of text (32 letters at most), whether another key came after it, when the last key was written, and the last 256 letters that were typed before the run. They stay in the memory of the window and are never logged. This costs no request to `rustermd`, and the thread of the window does nothing for it. A program takes its keys in order: when the last run is in the box, everything that was typed before it is done too.
 
@@ -136,7 +138,7 @@ A tab whose program reports nothing gets its text as before, and the answer come
 | `rustermd` did not answer; the message was not typed, and a blank may be in the box when the answer says so | no |
 | The connection was lost while the message was typed; it may have been sent. No part of a message is typed a second time | no |
 
-**A half written line** in Codex or Antigravity (their box is read as well): letters and pastes make one, Enter and Ctrl+C end it. An empty paste (⌘V without a text, #301) changes nothing. The keys Up, Down, Ctrl+P and Ctrl+N make one too, because they can bring back an older prompt; it stays one when Down leads back to an empty line. Escape, other arrows, page keys, other control keys and the mouse change nothing, and neither do keys that answer a question.
+**A half written line** is checked only for a program that reports its state and is neither Claude Code nor an agent in `AGENTS` (`agy`, `codex`): letters and pastes make one, Enter and Ctrl+C end it. An empty paste (⌘V without a text, #301) changes nothing. The keys Up, Down, Ctrl+P and Ctrl+N make one too, because they can bring back an older prompt; it stays one when Down leads back to an empty line. Escape, other arrows, page keys, other control keys and the mouse change nothing, and neither do keys that answer a question. For `agy` and `codex`, the box itself decides together with [keys that are not drawn yet](#keys-that-are-not-drawn-yet): deleting a text, returning to an empty box with Down, closing a full-screen view with Esc, or answering an unreported survey or menu with one key no longer leaves a permanent block.
 
 ## The shared way: an agent whose box can only be read
 
@@ -208,7 +210,7 @@ message waits or is refused.
 | Shell mode | Does not type |
 | `agy` runs in front and has not reported yet (it can ask to trust the folder) | Does not type a text with Enter. The name of the program in front tells: `agy`, or `antigravity`, which the Homebrew command starts |
 | A question (`blocked`) | Does not type |
-| A line that may be half written in this window | Does not type |
+| Empty box, and the last keys may not be drawn yet | Does not type (`NotDrawn`): text waits for messages that came within 10 s, other keys for 1 s |
 | `agy` works | The same as above: `agy` queues the message and handles it once after the turn |
 | No box that can be read, also without bracketed paste | Does not type, and says so |
 
@@ -304,7 +306,8 @@ commands as for `agy`, and no stash either. The measurements are in
 | Shell mode | Does not type |
 | `codex` runs in front and has not reported yet | Does not type a text with Enter |
 | A question (`blocked`) | Does not type |
-| A line that may be half written in this window | Does not type |
+| An open menu above the box | Does not type |
+| Empty box, and the last keys may not be drawn yet | Does not type (`NotDrawn`): text waits for messages that came within 10 s, other keys for 1 s |
 | `codex` works | The same as with an empty box: the message reaches the model at once |
 | No box that can be read: the cursor is hidden or outside the box, or there is no bracketed paste | Does not type, and says so |
 
@@ -372,7 +375,7 @@ it; that would need a design first.
 - A question that appears between the last look and the Enter gets the Enter. That is some milliseconds. Keys of the user have the same risk.
 - With vim mode in normal mode a `!command` before a blank is text and not a command. So one of several lines, or one for a box with only blanks, is not sent there: it stays in the box, and the sender is told.
 - A report is lost at `Ctrl+Z` all the same when the program cleared it itself before it stopped, or when a process of the job that had the terminal has ended since the report, also a helper with the terminal. A program that writes nothing after `fg` has its report again when `rustermd` is next asked for it, so the window can show it late.
-- For Codex and Antigravity Rusterm knows only the keys that went through this window. After a restart of the window it does not know of an older half written line.
+- For Claude Code, `codex` and `agy`, Rusterm knows only the keys that went through this window (`LastKeys`). After a restart of the window it does not know of keys typed before the restart; the box check itself still protects any text that is already visible in the box.
 - The box can still be read too early in three cases: when a key that the box cannot prove (the second and third row of the table [above](#keys-that-are-not-drawn-yet)) is drawn more than 1 s late, when text is drawn more than 10 s late, and when another client typed the key, which gets only the 150 ms. The same holds for keys that went through an earlier window. Then the message is typed behind the key. The exact comparison before the Enter still stops it, except for a message that is taller than the box. A `Ctrl+S` of the user in that time can lose their stash.
 - Claude Code reads a picture from the clipboard after ⌘V, and shows `Pasting…` meanwhile. Rusterm does not read that sign. When the picture takes longer than 1 s, the message can be typed before it, and the exact comparison before the Enter stops a message that has the picture in it by then.
 - After 10 s a Claude Code that hangs cannot be told from one that draws nothing for a letter. The message is typed then, and can come behind the letters when it goes on. Enter is not pressed, and the sender is told.

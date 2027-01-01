@@ -1740,6 +1740,8 @@ impl SessionTransport for DaemonSessionTransport {
         let mut tab = Direct {
             to: self,
             half_written: false,
+            last_keys: crate::last_keys::LastKeys::default(),
+            keys_are_drawn: None,
             write: &write,
         };
         try_now(&mut tab, &message)
@@ -1776,6 +1778,10 @@ impl SessionTransport for DaemonSessionTransport {
 
     fn is_current(&self) -> bool {
         true
+    }
+
+    fn last_keys(&self) -> crate::last_keys::LastKeys {
+        crate::last_keys::LastKeys::default()
     }
 }
 
@@ -2016,10 +2022,21 @@ mod tests {
             let _ = stream.shutdown(Shutdown::Both);
         }
 
+        let mut errors = Vec::new();
         let greetings = (1..=5)
-            .find(|_| client.hello(DAEMON_PROTOCOL_VERSION).is_ok())
-            .expect("an answer");
-        assert_eq!(greetings, 2);
+            .find(|_| match client.hello(DAEMON_PROTOCOL_VERSION) {
+                Ok(_) => true,
+                Err(err) => {
+                    errors.push(format!(
+                        "kind={:?}, os={:?}, msg={err}",
+                        err.kind(),
+                        err.raw_os_error()
+                    ));
+                    false
+                }
+            })
+            .unwrap_or_else(|| panic!("no answer; errors: {errors:?}"));
+        assert_eq!(greetings, 2, "errors: {errors:?}");
         let _ = fs::remove_file(path);
     }
 
