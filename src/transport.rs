@@ -242,6 +242,10 @@ pub trait SessionTransport: Send + Sync {
     /// False while the screen is one from before the session was hidden, and
     /// changed since. A click must not act on it.
     fn is_current(&self) -> bool;
+
+    /// What the user typed last through this window, for checking whether the
+    /// input box shows it yet.
+    fn last_keys(&self) -> crate::last_keys::LastKeys;
 }
 
 /// In-process [`SessionTransport`] backed directly by a local [`Terminal`].
@@ -252,6 +256,8 @@ pub struct InProcessTransport {
     user_keys: Arc<AtomicU64>,
     /// The user's last key was not an Enter.
     half_written: Arc<AtomicBool>,
+    /// What was typed last through this transport.
+    last_keys: Arc<Mutex<crate::last_keys::LastKeys>>,
     /// The input behind a [`SessionTransport::hold_input`] that goes on.
     held: Arc<Mutex<Option<VecDeque<Later>>>>,
 }
@@ -269,6 +275,7 @@ impl InProcessTransport {
             user_input_seq: Arc::default(),
             user_keys: Arc::default(),
             half_written: Arc::default(),
+            last_keys: Arc::default(),
             held: Arc::default(),
         }
     }
@@ -300,10 +307,20 @@ impl InProcessTransport {
     fn write_now(&self, bytes: &[u8]) -> io::Result<()> {
         self.terminal.write(bytes)?;
         let status = self.terminal.program_status();
-        if status.is_none_or(|status| status.state != State::Blocked) {
+        let blocked = status.is_some_and(|status| status.state == State::Blocked);
+        if !blocked {
             let half = half_written_after(self.half_written.load(Ordering::Acquire), bytes);
             self.half_written.store(half, Ordering::Release);
         }
+        let mut last = self
+            .last_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        last.note(bytes, Instant::now());
+        if blocked {
+            last.no_text(bytes);
+        }
+        drop(last);
         if !bytes.is_empty() {
             self.user_input_seq.fetch_add(1, Ordering::AcqRel);
         }
@@ -375,6 +392,10 @@ impl SessionTransport for InProcessTransport {
             let half = to.half_written.load(Ordering::Acquire);
             let written = to.write_now(&bytes);
             to.half_written.store(half, Ordering::Release);
+            to.last_keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .no_text(&bytes);
             written
         }))
     }
@@ -451,6 +472,10 @@ impl SessionTransport for InProcessTransport {
         let typed = self.terminal.type_at_prompt(line);
         if typed == Prompt::Ready {
             self.user_input_seq.fetch_add(1, Ordering::AcqRel);
+            self.last_keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .are_drawn();
         }
         Ok(typed)
     }
@@ -506,9 +531,22 @@ impl SessionTransport for InProcessTransport {
 
     fn deliver(&self, message: Message) -> Answer {
         let write = |bytes: &[u8]| self.write_now(bytes);
+        let keys_are_drawn = || {
+            self.last_keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .are_drawn();
+        };
+        let last_keys = self
+            .last_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let mut tab = Direct {
             to: self,
             half_written: self.half_written.load(Ordering::Acquire),
+            last_keys,
+            keys_are_drawn: Some(&keys_are_drawn),
             write: &write,
         };
         try_now(&mut tab, &message)
@@ -570,5 +608,12 @@ impl SessionTransport for InProcessTransport {
 
     fn is_current(&self) -> bool {
         true
+    }
+
+    fn last_keys(&self) -> crate::last_keys::LastKeys {
+        self.last_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }

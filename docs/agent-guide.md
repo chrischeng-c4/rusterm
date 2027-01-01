@@ -109,8 +109,8 @@ A command that only reads can always be asked again.
 
 Check each delivery. `failed` means that the message was not submitted, and `reason` says why. With `"outcome": "unknown"` beside it nobody knows: look at the tab, as above. `tab send` gives the reason as an error.
 
-- A question that waits, a draft with another one stashed, any draft in an `agy` tab, shell mode, a half written line: the user is busy in that tab. Wait some minutes and try again, or tell your user. Do not answer the question and do not clear the box.
-- What the user typed last is not to be seen in the input box yet: Claude Code is slow, or the letters were a command, as in the normal mode of vim. Nothing was typed. Wait 10 seconds and send it again. Several lines with `--no-enter`, and a message for a box with only blanks, can need 60 seconds.
+- A question that waits, a draft with another one stashed, any draft in a `codex` or `agy` tab, shell mode, or a half written line in another reporting program: the user is busy in that tab. Wait some minutes and try again, or tell your user. Do not answer the question and do not clear the box.
+- What the user typed last is not to be seen in the input box yet: the agent is slow, or the key never entered the box (for example a command in a full-screen view, a key answering a survey or menu, or a command in the normal mode of vim). Nothing was typed. For `tab send`, wait 10 seconds and send it again; `msg send` stays `queued` with this reason and tries again after 10 seconds. For Claude Code, several lines with `--no-enter`, and a message for a box with only blanks, can need 60 seconds.
 - The input box cannot be read: look at the tab with `tab read`. Do not get around it with `--no-enter`; that would write into the draft.
 - `the message was not typed`: nothing of it is in the box. Look at the tab with `tab read` before you send it again: the program may be busy. A blank can be left in the box; the answer says so, and the next message removes it.
 - `the program did not show that it still takes input`: the text is in the box without an Enter, and the program can still take it. Do not send it again; tell your user.

@@ -55,6 +55,14 @@ pub struct FakeAgy {
     pub tamper_visible: Option<(usize, String)>,
     /// Override the `>` / `!` sign on the first row inside the box.
     pub sign_override: Option<char>,
+    /// Made-up stand-in for `agy`'s unreported satisfaction survey (#477, #560):
+    /// covers the box with no `─` input box and hides the cursor while still
+    /// reporting `idle`. The real screen of the survey is not recorded.
+    pub survey: bool,
+    /// Older prompts recalled by Up/Down when no survey or question is open.
+    pub history: Vec<String>,
+    /// Index into `history` from the newest end (`None` = empty/current draft).
+    pub history_pos: Option<usize>,
     /// Override the task-list bottom border color with SGR red.
     pub task_edge_red: bool,
     /// Skip drawing the second border below the task list.
@@ -85,6 +93,9 @@ impl Default for FakeAgy {
             hidden_delta: 0,
             tamper_visible: None,
             sign_override: None,
+            survey: false,
+            history: Vec::new(),
+            history_pos: None,
             task_edge_red: false,
             no_task_edge: false,
         }
@@ -122,8 +133,48 @@ impl FakeAgy {
                 left = after.to_owned();
                 continue;
             }
+            if let Some(rest) = left
+                .strip_prefix("\x1b[A")
+                .or_else(|| left.strip_prefix("\x1bOA"))
+            {
+                if self.asks.is_none() && !self.survey && !self.history.is_empty() {
+                    let next = self
+                        .history_pos
+                        .map_or(0, |i| (i + 1).min(self.history.len() - 1));
+                    self.history_pos = Some(next);
+                    self.text = self.history[self.history.len() - 1 - next].clone();
+                }
+                left = rest.to_owned();
+                continue;
+            }
+            if let Some(rest) = left
+                .strip_prefix("\x1b[B")
+                .or_else(|| left.strip_prefix("\x1bOB"))
+            {
+                if self.asks.is_none() && !self.survey {
+                    match self.history_pos {
+                        Some(0) => {
+                            self.history_pos = None;
+                            self.text.clear();
+                        }
+                        Some(i) => {
+                            let next = i - 1;
+                            self.history_pos = Some(next);
+                            self.text = self.history[self.history.len() - 1 - next].clone();
+                        }
+                        None => {}
+                    }
+                }
+                left = rest.to_owned();
+                continue;
+            }
             let key = left.remove(0);
             match key {
+                '0' | '1' | '2' if self.survey => {
+                    self.survey = false;
+                }
+                _ if self.survey => {}
+                '\x1b' => {}
                 '\r' if self.asks.is_some() => {
                     self.allowed += 1;
                     self.asks = None;
@@ -185,6 +236,10 @@ impl FakeAgy {
             lines.push("Run this command?".into());
             lines.push(format!("{BLUE}> 1. Yes, run command\x1b[m"));
             lines.push("  4. No, cancel".into());
+        } else if self.survey {
+            // Made-up stand-in screen for the unreported survey (#477, #560).
+            lines.push("How satisfied are you with this session?".into());
+            lines.push("  1. Good  2. Fine  0. Skip".into());
         } else {
             let shown = self.mark.clone().unwrap_or_else(|| self.text.clone());
             let sign = self

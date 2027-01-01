@@ -25,6 +25,32 @@ use weave_desktop::testing::Harness;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Run each test that touches `agent-catalog-*.json` in a child process with
+/// its own temporary `HOME` so neither parallel runs nor a late-finishing
+/// loader thread (including after a panic) can overwrite another test's cache.
+fn in_own_home(test_name: &str, body: impl FnOnce()) {
+    const CHILD: &str = "RUSTERM_TEST_ROLES_VIEW_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        body();
+        return;
+    }
+    let home_dir = TempDir::new(&format!("home-{test_name}"));
+    let exe = std::env::current_exe().expect("current test executable");
+    let output = Command::new(exe)
+        .args(["--exact", test_name, "--nocapture"])
+        .env(CHILD, "1")
+        .env("HOME", home_dir.path())
+        .env("RUSTERM_TEST_HOME", home_dir.path())
+        .output()
+        .expect("run isolated profile_roles_view test");
+    assert!(
+        output.status.success(),
+        "{test_name} failed in isolated HOME:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
@@ -352,430 +378,452 @@ fn sample_with_profile_roles(roles: Value) -> (TempDir, PathBuf) {
 
 #[test]
 fn changing_all_four_roles_updates_rpc_and_preserves_unknown_fields() {
-    let bins = TempDir::new("change-bins");
-    let data = TempDir::new("change-data");
-    install_standins(bins.path(), data.path());
-    let (_store_dir, file) = sample_with_profile_roles(json!({
-        "console": {
-            "agent": "claude",
-            "model": "opus",
-            "effort": "low",
-            "future_field": "keep-me"
-        }
-    }));
-    let mut win = LiveWin::open(
-        "change",
-        (900., 720.),
-        vec![bins.path().to_path_buf()],
-        Duration::from_secs(12),
-        Some(file.clone()),
-    );
-    let tabs_before = win.rpc("tab.list", json!({}));
+    in_own_home(
+        "changing_all_four_roles_updates_rpc_and_preserves_unknown_fields",
+        || {
+            let bins = TempDir::new("change-bins");
+            let data = TempDir::new("change-data");
+            install_standins(bins.path(), data.path());
+            let (_store_dir, file) = sample_with_profile_roles(json!({
+                "console": {
+                    "agent": "claude",
+                    "model": "opus",
+                    "effort": "low",
+                    "future_field": "keep-me"
+                }
+            }));
+            let mut win = LiveWin::open(
+                "change",
+                (900., 720.),
+                vec![bins.path().to_path_buf()],
+                Duration::from_secs(12),
+                Some(file.clone()),
+            );
+            let tabs_before = win.rpc("tab.list", json!({}));
 
-    // The minimal fixture omits generated/default fields (`tab_id`, `features`,
-    // `compact`, `source`, `configured`, `worktree_layout`), so the window's
-    // normal startup save normalizes workspaces.json before Profile settings
-    // is ever opened. Wait for that save to settle and use it as the baseline.
-    win.wait_for(
-        "initial startup save settled",
-        Duration::from_secs(10),
-        |_| {
-            fs::read_to_string(&file)
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .is_some_and(|v| {
-                    v["profile"].get("features").is_some()
-                        && v["profile"].get("compact").is_some()
-                        && v["profile"].get("source").is_some()
-                        && v["profile"].get("configured").is_some()
-                        && v["workspaces"][0].get("worktree_layout").is_some()
-                        && v["workspaces"][0]["tabs"][0].get("tab_id").is_some()
-                })
+            // The minimal fixture omits generated/default fields (`tab_id`, `features`,
+            // `compact`, `source`, `configured`, `worktree_layout`), so the window's
+            // normal startup save normalizes workspaces.json before Profile settings
+            // is ever opened. Wait for that save to settle and use it as the baseline.
+            win.wait_for(
+                "initial startup save settled",
+                Duration::from_secs(10),
+                |_| {
+                    fs::read_to_string(&file)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                        .is_some_and(|v| {
+                            v["profile"].get("features").is_some()
+                                && v["profile"].get("compact").is_some()
+                                && v["profile"].get("source").is_some()
+                                && v["profile"].get("configured").is_some()
+                                && v["workspaces"][0].get("worktree_layout").is_some()
+                                && v["workspaces"][0]["tabs"][0].get("tab_id").is_some()
+                        })
+                },
+            );
+            let settled_file = fs::read_to_string(&file).unwrap();
+            let settled_json: Value = serde_json::from_str(&settled_file).unwrap();
+            assert_eq!(
+                settled_json["profile"]["roles"]["console"]["future_field"],
+                "keep-me"
+            );
+
+            click(&mut win.harness, "profile-menu-button");
+            click(&mut win.harness, "profile-manage");
+            win.wait_for("roles and catalogs loaded", Duration::from_secs(15), |h| {
+                said(h, "Claude Code · Signed in")
+                    && said(h, "agy · Signed in")
+                    && said(h, "Codex · Signed in")
+                    && said(h, "Gemini Helium")
+                    && said(h, "GPT-6.3-Astra")
+            });
+
+            // Every role in AgentRole::ALL is on screen.
+            for role in AgentRole::ALL {
+                let id = format!("role-row-{}", role.as_str());
+                assert!(
+                    win.harness.runtime().dom().by_id(&id).is_some(),
+                    "missing role row {id}"
+                );
+            }
+
+            // Calm footer before any edit.
+            assert!(said(
+                &win.harness,
+                "Defaults for new tabs. Any agent can take any role."
+            ));
+
+            // Codex persistent shows queue note.
+            assert!(said(&win.harness, "persistent: messages wait in the queue"));
+
+            // Opening, refreshing and checking must leave workspaces.json byte-for-byte unchanged.
+            click(&mut win.harness, "role-worker-model");
+            click(&mut win.harness, "role-menu-refresh");
+            win.wait_for("catalog refresh finished", Duration::from_secs(15), |h| {
+                said(h, "Model lists updated.")
+            });
+            let _ = win.harness.runtime_mut().dispatch(Event::Cancel);
+            win.harness.draw();
+            let settle_until = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < settle_until {
+                win.harness.take_wake(Duration::from_millis(20));
+                win.harness.draw();
+            }
+            assert_eq!(fs::read_to_string(&file).unwrap(), settled_file);
+
+            // 1. Console: change model to sonnet, effort to max (keeps future_field).
+            click(&mut win.harness, "role-console-model");
+            click(&mut win.harness, "role-pick-model-sonnet");
+            click(&mut win.harness, "role-console-effort");
+            click(&mut win.harness, "role-pick-effort-max");
+
+            // 2. Planner: switch agent to agy (first visible model gemini-helium, effort high).
+            click(&mut win.harness, "role-planner-agent");
+            click(&mut win.harness, "role-pick-agent-agy");
+
+            // 3. Worker: switch model to orchestrator-neon (no efforts => effort None / Default).
+            click(&mut win.harness, "role-worker-model");
+            click(&mut win.harness, "role-pick-model-orchestrator-neon");
+
+            // 4. Reviewer: change model to gpt-6.2-sol (keeps persistent => unsupported combo), then effort to medium.
+            click(&mut win.harness, "role-reviewer-model");
+            click(&mut win.harness, "role-pick-model-gpt-6.2-sol");
+            assert!(said_containing(
+                &win.harness,
+                "Kept as it is, but GPT-6.2-Sol has only"
+            ));
+            click(&mut win.harness, "role-reviewer-effort");
+            click(&mut win.harness, "role-pick-effort-medium");
+
+            assert!(said(&win.harness, "Applies to new tabs only."));
+
+            // Verify via profile.roles RPC.
+            let rpc = win.rpc("profile.roles", json!({}));
+            assert_eq!(rpc["roles"]["console"]["agent"], "claude");
+            assert_eq!(rpc["roles"]["console"]["model"], "sonnet");
+            assert_eq!(rpc["roles"]["console"]["effort"], "max");
+            assert_eq!(rpc["roles"]["planner"]["agent"], "agy");
+            assert_eq!(rpc["roles"]["planner"]["model"], "gemini-helium");
+            assert_eq!(rpc["roles"]["planner"]["effort"], "high");
+            assert_eq!(rpc["roles"]["worker"]["agent"], "agy");
+            assert_eq!(rpc["roles"]["worker"]["model"], "orchestrator-neon");
+            assert!(rpc["roles"]["worker"]["effort"].is_null());
+            assert_eq!(rpc["roles"]["reviewer"]["agent"], "codex");
+            assert_eq!(rpc["roles"]["reviewer"]["model"], "gpt-6.2-sol");
+            assert_eq!(rpc["roles"]["reviewer"]["effort"], "medium");
+
+            // Force save via closing dialog and waiting for disk write.
+            click(&mut win.harness, "profile-close");
+            win.wait_for("saved file updated", Duration::from_secs(10), |_| {
+                fs::read_to_string(&file)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .is_some_and(|v| v["profile"]["roles"]["reviewer"]["model"] == "gpt-6.2-sol")
+            });
+            let saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+            let roles = &saved["profile"]["roles"];
+            assert_eq!(roles["console"]["future_field"], "keep-me");
+            assert_eq!(roles["console"]["model"], "sonnet");
+            assert_eq!(roles["planner"]["agent"], "agy");
+            assert_eq!(roles["worker"]["model"], "orchestrator-neon");
+            assert!(roles["worker"].get("effort").is_none());
+            assert_eq!(roles["reviewer"]["effort"], "medium");
+
+            // Tabs never changed.
+            assert_eq!(win.rpc("tab.list", json!({})), tabs_before);
         },
     );
-    let settled_file = fs::read_to_string(&file).unwrap();
-    let settled_json: Value = serde_json::from_str(&settled_file).unwrap();
-    assert_eq!(
-        settled_json["profile"]["roles"]["console"]["future_field"],
-        "keep-me"
-    );
-
-    click(&mut win.harness, "profile-menu-button");
-    click(&mut win.harness, "profile-manage");
-    win.wait_for("roles and catalogs loaded", Duration::from_secs(15), |h| {
-        said(h, "Claude Code · Signed in")
-            && said(h, "agy · Signed in")
-            && said(h, "Codex · Signed in")
-            && said(h, "Gemini Helium")
-            && said(h, "GPT-6.3-Astra")
-    });
-
-    // Every role in AgentRole::ALL is on screen.
-    for role in AgentRole::ALL {
-        let id = format!("role-row-{}", role.as_str());
-        assert!(
-            win.harness.runtime().dom().by_id(&id).is_some(),
-            "missing role row {id}"
-        );
-    }
-
-    // Calm footer before any edit.
-    assert!(said(
-        &win.harness,
-        "Defaults for new tabs. Any agent can take any role."
-    ));
-
-    // Codex persistent shows queue note.
-    assert!(said(&win.harness, "persistent: messages wait in the queue"));
-
-    // Opening, refreshing and checking must leave workspaces.json byte-for-byte unchanged.
-    click(&mut win.harness, "role-worker-model");
-    click(&mut win.harness, "role-menu-refresh");
-    win.wait_for("catalog refresh finished", Duration::from_secs(15), |h| {
-        said(h, "Model lists updated.")
-    });
-    let _ = win.harness.runtime_mut().dispatch(Event::Cancel);
-    win.harness.draw();
-    let settle_until = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < settle_until {
-        win.harness.take_wake(Duration::from_millis(20));
-        win.harness.draw();
-    }
-    assert_eq!(fs::read_to_string(&file).unwrap(), settled_file);
-
-    // 1. Console: change model to sonnet, effort to max (keeps future_field).
-    click(&mut win.harness, "role-console-model");
-    click(&mut win.harness, "role-pick-model-sonnet");
-    click(&mut win.harness, "role-console-effort");
-    click(&mut win.harness, "role-pick-effort-max");
-
-    // 2. Planner: switch agent to agy (first visible model gemini-helium, effort high).
-    click(&mut win.harness, "role-planner-agent");
-    click(&mut win.harness, "role-pick-agent-agy");
-
-    // 3. Worker: switch model to orchestrator-neon (no efforts => effort None / Default).
-    click(&mut win.harness, "role-worker-model");
-    click(&mut win.harness, "role-pick-model-orchestrator-neon");
-
-    // 4. Reviewer: change model to gpt-6.2-sol (keeps persistent => unsupported combo), then effort to medium.
-    click(&mut win.harness, "role-reviewer-model");
-    click(&mut win.harness, "role-pick-model-gpt-6.2-sol");
-    assert!(said_containing(
-        &win.harness,
-        "Kept as it is, but GPT-6.2-Sol has only"
-    ));
-    click(&mut win.harness, "role-reviewer-effort");
-    click(&mut win.harness, "role-pick-effort-medium");
-
-    assert!(said(&win.harness, "Applies to new tabs only."));
-
-    // Verify via profile.roles RPC.
-    let rpc = win.rpc("profile.roles", json!({}));
-    assert_eq!(rpc["roles"]["console"]["agent"], "claude");
-    assert_eq!(rpc["roles"]["console"]["model"], "sonnet");
-    assert_eq!(rpc["roles"]["console"]["effort"], "max");
-    assert_eq!(rpc["roles"]["planner"]["agent"], "agy");
-    assert_eq!(rpc["roles"]["planner"]["model"], "gemini-helium");
-    assert_eq!(rpc["roles"]["planner"]["effort"], "high");
-    assert_eq!(rpc["roles"]["worker"]["agent"], "agy");
-    assert_eq!(rpc["roles"]["worker"]["model"], "orchestrator-neon");
-    assert!(rpc["roles"]["worker"]["effort"].is_null());
-    assert_eq!(rpc["roles"]["reviewer"]["agent"], "codex");
-    assert_eq!(rpc["roles"]["reviewer"]["model"], "gpt-6.2-sol");
-    assert_eq!(rpc["roles"]["reviewer"]["effort"], "medium");
-
-    // Force save via closing dialog and waiting for disk write.
-    click(&mut win.harness, "profile-close");
-    win.wait_for("saved file updated", Duration::from_secs(10), |_| {
-        fs::read_to_string(&file)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .is_some_and(|v| v["profile"]["roles"]["reviewer"]["model"] == "gpt-6.2-sol")
-    });
-    let saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-    let roles = &saved["profile"]["roles"];
-    assert_eq!(roles["console"]["future_field"], "keep-me");
-    assert_eq!(roles["console"]["model"], "sonnet");
-    assert_eq!(roles["planner"]["agent"], "agy");
-    assert_eq!(roles["worker"]["model"], "orchestrator-neon");
-    assert!(roles["worker"].get("effort").is_none());
-    assert_eq!(roles["reviewer"]["effort"], "medium");
-
-    // Tabs never changed.
-    assert_eq!(win.rpc("tab.list", json!({})), tabs_before);
 }
 
 #[test]
 fn slow_catalog_does_not_block_clicks_and_control_updates_screen() {
-    let bins = TempDir::new("slow-cat-bins");
-    let data = TempDir::new("slow-cat-data");
-    install_standins(bins.path(), data.path());
-    fs::write(data.path().join("agy.models.wait"), "1").unwrap();
+    in_own_home(
+        "slow_catalog_does_not_block_clicks_and_control_updates_screen",
+        || {
+            let bins = TempDir::new("slow-cat-bins");
+            let data = TempDir::new("slow-cat-data");
+            install_standins(bins.path(), data.path());
+            fs::write(data.path().join("agy.models.wait"), "1").unwrap();
 
-    let mut win = LiveWin::open(
-        "slow-cat",
-        (900., 720.),
-        vec![bins.path().to_path_buf()],
-        Duration::from_secs(12),
-        None,
+            let mut win = LiveWin::open(
+                "slow-cat",
+                (900., 720.),
+                vec![bins.path().to_path_buf()],
+                Duration::from_secs(12),
+                None,
+            );
+            click(&mut win.harness, "profile-menu-button");
+            click(&mut win.harness, "profile-manage");
+
+            win.wait_for("agy models waiting", Duration::from_secs(15), |_| {
+                data.path().join("agy.models.started").is_file()
+            });
+
+            // Clicking inside the dialog stays responsive while agy models blocks.
+            click(&mut win.harness, "profile-auto-nudge-on");
+            assert!(said(&win.harness, "On for this profile"));
+
+            // Control interface changes a role while the dialog is open -> screen follows.
+            win.rpc(
+                "profile.roles",
+                json!({
+                    "action": "set",
+                    "role": "console",
+                    "agent": "claude",
+                    "model": "haiku",
+                    "effort": "high"
+                }),
+            );
+            win.harness.draw();
+            assert!(said(&win.harness, "Haiku"));
+
+            // Close dialog, release old agy load, verify reopening discards stale result.
+            click(&mut win.harness, "profile-close");
+            fs::remove_file(data.path().join("agy.models.wait")).unwrap();
+            win.wait_for("old load settled", Duration::from_secs(10), |_| {
+                data.path().join("agy.models.count").is_file()
+            });
+        },
     );
-    click(&mut win.harness, "profile-menu-button");
-    click(&mut win.harness, "profile-manage");
-
-    win.wait_for("agy models waiting", Duration::from_secs(15), |_| {
-        data.path().join("agy.models.started").is_file()
-    });
-
-    // Clicking inside the dialog stays responsive while agy models blocks.
-    click(&mut win.harness, "profile-auto-nudge-on");
-    assert!(said(&win.harness, "On for this profile"));
-
-    // Control interface changes a role while the dialog is open -> screen follows.
-    win.rpc(
-        "profile.roles",
-        json!({
-            "action": "set",
-            "role": "console",
-            "agent": "claude",
-            "model": "haiku",
-            "effort": "high"
-        }),
-    );
-    win.harness.draw();
-    assert!(said(&win.harness, "Haiku"));
-
-    // Close dialog, release old agy load, verify reopening discards stale result.
-    click(&mut win.harness, "profile-close");
-    fs::remove_file(data.path().join("agy.models.wait")).unwrap();
-    win.wait_for("old load settled", Duration::from_secs(10), |_| {
-        data.path().join("agy.models.count").is_file()
-    });
 }
 
 #[test]
 fn reopening_settings_during_slow_catalog_loads_fresh_list() {
-    let bins = TempDir::new("reopen-cat-bins");
-    let data = TempDir::new("reopen-cat-data");
-    install_standins(bins.path(), data.path());
-    fs::write(data.path().join("agy.models.wait"), "1").unwrap();
+    in_own_home(
+        "reopening_settings_during_slow_catalog_loads_fresh_list",
+        || {
+            let bins = TempDir::new("reopen-cat-bins");
+            let data = TempDir::new("reopen-cat-data");
+            install_standins(bins.path(), data.path());
+            fs::write(data.path().join("agy.models.wait"), "1").unwrap();
 
-    let mut win = LiveWin::open(
-        "reopen-cat",
-        (900., 720.),
-        vec![bins.path().to_path_buf()],
-        Duration::from_secs(12),
-        None,
-    );
-    click(&mut win.harness, "profile-menu-button");
-    click(&mut win.harness, "profile-manage");
-    win.wait_for("first agy models waiting", Duration::from_secs(15), |_| {
-        data.path().join("agy.models.started").is_file()
-    });
+            let mut win = LiveWin::open(
+                "reopen-cat",
+                (900., 720.),
+                vec![bins.path().to_path_buf()],
+                Duration::from_secs(12),
+                None,
+            );
+            click(&mut win.harness, "profile-menu-button");
+            click(&mut win.harness, "profile-manage");
+            win.wait_for("first agy models waiting", Duration::from_secs(15), |_| {
+                data.path().join("agy.models.started").is_file()
+            });
 
-    // Close and reopen while the first agy load is still running.
-    click(&mut win.harness, "profile-close");
-    click(&mut win.harness, "profile-menu-button");
-    click(&mut win.harness, "profile-manage");
+            // Close and reopen while the first agy load is still running.
+            click(&mut win.harness, "profile-close");
+            click(&mut win.harness, "profile-menu-button");
+            click(&mut win.harness, "profile-manage");
 
-    // Release the first load after rewriting `agy.models`. Load 1's reply is
-    // discarded because closing bumped the generation, and the single queued
-    // follow-up `load(..., false)` populates the reopened dialog (reading the
-    // fresh cache that load 1 wrote, so `agy models` runs only once here).
-    fs::write(
-        data.path().join("agy.models"),
-        "gemini-helium-high\tFresh After Reopen (High)\n",
-    )
-    .unwrap();
-    fs::remove_file(data.path().join("agy.models.wait")).unwrap();
+            // Release the first load after rewriting `agy.models`. Load 1's reply is
+            // discarded because closing bumped the generation, and the single queued
+            // follow-up `load(..., false)` populates the reopened dialog (reading the
+            // fresh cache that load 1 wrote, so `agy models` runs only once here).
+            fs::write(
+                data.path().join("agy.models"),
+                "gemini-helium-high\tFresh After Reopen (High)\n",
+            )
+            .unwrap();
+            fs::remove_file(data.path().join("agy.models.wait")).unwrap();
 
-    win.wait_for(
-        "follow-up agy catalog visible after reopen",
-        Duration::from_secs(15),
-        |h| said(h, "Fresh After Reopen"),
-    );
-    assert_eq!(
-        fs::read_to_string(data.path().join("agy.models.count"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
+            win.wait_for(
+                "follow-up agy catalog visible after reopen",
+                Duration::from_secs(15),
+                |h| said(h, "Fresh After Reopen"),
+            );
+            assert_eq!(
+                fs::read_to_string(data.path().join("agy.models.count"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+        },
     );
 }
 
 #[test]
 fn empty_saved_role_object_keeps_file_unchanged_when_picking_same_agent() {
-    let bins = TempDir::new("empty-role-bins");
-    let data = TempDir::new("empty-role-data");
-    install_standins(bins.path(), data.path());
-    // Put a different model first in agy's list so mistakenly treating `{}` as
-    // broken would visibly overwrite model/effort with `aaa-first` / `high`.
-    fs::write(
-        data.path().join("agy.models"),
-        "aaa-first-high\tAAA First (High)\n\
+    in_own_home(
+        "empty_saved_role_object_keeps_file_unchanged_when_picking_same_agent",
+        || {
+            let bins = TempDir::new("empty-role-bins");
+            let data = TempDir::new("empty-role-data");
+            install_standins(bins.path(), data.path());
+            // Put a different model first in agy's list so mistakenly treating `{}` as
+            // broken would visibly overwrite model/effort with `aaa-first` / `high`.
+            fs::write(
+                data.path().join("agy.models"),
+                "aaa-first-high\tAAA First (High)\n\
          gemini-helium-low\tGemini Helium (Low)\n\
          gemini-helium-high\tGemini Helium (High)\n",
-    )
-    .unwrap();
-    let (_store_dir, file) = sample_with_profile_roles(json!({
-        "worker": {}
-    }));
+            )
+            .unwrap();
+            let (_store_dir, file) = sample_with_profile_roles(json!({
+                "worker": {}
+            }));
 
-    let mut win = LiveWin::open(
-        "empty-role",
-        (900., 720.),
-        vec![bins.path().to_path_buf()],
-        Duration::from_secs(12),
-        Some(file.clone()),
-    );
-    win.wait_for(
-        "initial startup save settled",
-        Duration::from_secs(10),
-        |_| {
-            fs::read_to_string(&file)
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .is_some_and(|v| v["workspaces"][0]["tabs"][0].get("tab_id").is_some())
+            let mut win = LiveWin::open(
+                "empty-role",
+                (900., 720.),
+                vec![bins.path().to_path_buf()],
+                Duration::from_secs(12),
+                Some(file.clone()),
+            );
+            win.wait_for(
+                "initial startup save settled",
+                Duration::from_secs(10),
+                |_| {
+                    fs::read_to_string(&file)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                        .is_some_and(|v| v["workspaces"][0]["tabs"][0].get("tab_id").is_some())
+                },
+            );
+            let settled_file = fs::read_to_string(&file).unwrap();
+            let settled_json: Value = serde_json::from_str(&settled_file).unwrap();
+            assert_eq!(settled_json["profile"]["roles"]["worker"], json!({}));
+
+            click(&mut win.harness, "profile-menu-button");
+            click(&mut win.harness, "profile-manage");
+            win.wait_for("catalogs loaded", Duration::from_secs(15), |h| {
+                said(h, "Gemini Helium") && said(h, "GPT-6.3-Astra")
+            });
+
+            // Picking the agent that is already selected (`agy`) on `{}` must be a no-op.
+            click(&mut win.harness, "role-worker-agent");
+            click(&mut win.harness, "role-pick-agent-agy");
+            assert!(!said(&win.harness, "Applies to new tabs only."));
+            assert!(said(&win.harness, "Gemini Helium"));
+
+            let settle_until = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < settle_until {
+                win.harness.take_wake(Duration::from_millis(20));
+                win.harness.draw();
+            }
+            assert_eq!(fs::read_to_string(&file).unwrap(), settled_file);
+            let rpc = win.rpc("profile.roles", json!({}));
+            assert_eq!(rpc["roles"]["worker"]["agent"], "agy");
+            assert_eq!(rpc["roles"]["worker"]["model"], "gemini-helium");
+            assert_eq!(rpc["roles"]["worker"]["effort"], "high");
         },
     );
-    let settled_file = fs::read_to_string(&file).unwrap();
-    let settled_json: Value = serde_json::from_str(&settled_file).unwrap();
-    assert_eq!(settled_json["profile"]["roles"]["worker"], json!({}));
-
-    click(&mut win.harness, "profile-menu-button");
-    click(&mut win.harness, "profile-manage");
-    win.wait_for("catalogs loaded", Duration::from_secs(15), |h| {
-        said(h, "Gemini Helium") && said(h, "GPT-6.3-Astra")
-    });
-
-    // Picking the agent that is already selected (`agy`) on `{}` must be a no-op.
-    click(&mut win.harness, "role-worker-agent");
-    click(&mut win.harness, "role-pick-agent-agy");
-    assert!(!said(&win.harness, "Applies to new tabs only."));
-    assert!(said(&win.harness, "Gemini Helium"));
-
-    let settle_until = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < settle_until {
-        win.harness.take_wake(Duration::from_millis(20));
-        win.harness.draw();
-    }
-    assert_eq!(fs::read_to_string(&file).unwrap(), settled_file);
-    let rpc = win.rpc("profile.roles", json!({}));
-    assert_eq!(rpc["roles"]["worker"]["agent"], "agy");
-    assert_eq!(rpc["roles"]["worker"]["model"], "gemini-helium");
-    assert_eq!(rpc["roles"]["worker"]["effort"], "high");
 }
 
 #[test]
 fn keyboard_order_escape_focus_and_leaving_page() {
-    let bins = TempDir::new("kbd-bins");
-    let data = TempDir::new("kbd-data");
-    install_standins(bins.path(), data.path());
+    in_own_home("keyboard_order_escape_focus_and_leaving_page", || {
+        let bins = TempDir::new("kbd-bins");
+        let data = TempDir::new("kbd-data");
+        install_standins(bins.path(), data.path());
 
-    let mut win = LiveWin::open(
-        "kbd",
-        (900., 720.),
-        vec![bins.path().to_path_buf()],
-        Duration::from_secs(12),
-        None,
-    );
-    click(&mut win.harness, "profile-menu-button");
-    click(&mut win.harness, "profile-manage");
-    win.wait_for("catalogs loaded", Duration::from_secs(15), |h| {
-        said(h, "Gemini Helium") && said(h, "GPT-6.3-Astra")
-    });
+        let mut win = LiveWin::open(
+            "kbd",
+            (900., 720.),
+            vec![bins.path().to_path_buf()],
+            Duration::from_secs(12),
+            None,
+        );
+        click(&mut win.harness, "profile-menu-button");
+        click(&mut win.harness, "profile-manage");
+        win.wait_for("catalogs loaded", Duration::from_secs(15), |h| {
+            said(h, "Gemini Helium") && said(h, "GPT-6.3-Astra")
+        });
 
-    // Dialog still opens with focus on Close.
-    assert_eq!(focused_id(&win.harness).as_deref(), Some("profile-close"));
+        // Dialog still opens with focus on Close.
+        assert_eq!(focused_id(&win.harness).as_deref(), Some("profile-close"));
 
-    // Opening a model menu focuses the search field and scrolls the menu into view.
-    click(&mut win.harness, "role-worker-model");
-    assert!(win.harness.runtime().dom().by_id("role-menu").is_some());
-    assert_eq!(
-        focused_id(&win.harness).as_deref(),
-        Some("role-menu-search")
-    );
-    let sc = bounds(&win.harness, "profile-content");
-    let menu_box = bounds(&win.harness, "role-menu");
-    assert!(
-        menu_box.y < sc.y + sc.height && menu_box.y + menu_box.height > sc.y,
-        "menu_box={menu_box:?} not visible inside profile-content={sc:?}"
-    );
+        // Opening a model menu focuses the search field and scrolls the menu into view.
+        click(&mut win.harness, "role-worker-model");
+        assert!(win.harness.runtime().dom().by_id("role-menu").is_some());
+        assert_eq!(
+            focused_id(&win.harness).as_deref(),
+            Some("role-menu-search")
+        );
+        let sc = bounds(&win.harness, "profile-content");
+        let menu_box = bounds(&win.harness, "role-menu");
+        assert!(
+            menu_box.y < sc.y + sc.height && menu_box.y + menu_box.height > sc.y,
+            "menu_box={menu_box:?} not visible inside profile-content={sc:?}"
+        );
 
-    // Only one list is open at a time.
-    click(&mut win.harness, "role-console-agent");
-    assert!(win
-        .harness
-        .runtime()
-        .dom()
-        .by_id("role-menu-search")
-        .is_none());
-    assert!(win
-        .harness
-        .runtime()
-        .dom()
-        .by_id("role-pick-agent-claude")
-        .is_some());
+        // Only one list is open at a time.
+        click(&mut win.harness, "role-console-agent");
+        assert!(win
+            .harness
+            .runtime()
+            .dom()
+            .by_id("role-menu-search")
+            .is_none());
+        assert!(win
+            .harness
+            .runtime()
+            .dom()
+            .by_id("role-pick-agent-claude")
+            .is_some());
 
-    // First Escape closes the list and returns focus to its selector; dialog stays open.
-    press_key(&mut win.harness, Key::Escape, Modifiers::default());
-    assert!(win.harness.runtime().dom().by_id("role-menu").is_none());
-    assert!(win
-        .harness
-        .runtime()
-        .dom()
-        .by_id("profile-dialog")
-        .is_some());
-    assert_eq!(
-        focused_id(&win.harness).as_deref(),
-        Some("role-console-agent")
-    );
+        // First Escape closes the list and returns focus to its selector; dialog stays open.
+        press_key(&mut win.harness, Key::Escape, Modifiers::default());
+        assert!(win.harness.runtime().dom().by_id("role-menu").is_none());
+        assert!(win
+            .harness
+            .runtime()
+            .dom()
+            .by_id("profile-dialog")
+            .is_some());
+        assert_eq!(
+            focused_id(&win.harness).as_deref(),
+            Some("role-console-agent")
+        );
 
-    // Second Escape closes the dialog.
-    press_key(&mut win.harness, Key::Escape, Modifiers::default());
-    assert!(win
-        .harness
-        .runtime()
-        .dom()
-        .by_id("profile-dialog")
-        .is_none());
+        // Second Escape closes the dialog.
+        press_key(&mut win.harness, Key::Escape, Modifiers::default());
+        assert!(win
+            .harness
+            .runtime()
+            .dom()
+            .by_id("profile-dialog")
+            .is_none());
 
-    // Reopen and verify tab focus order across the four roles (Console, Planner, Worker, Reviewer).
-    click(&mut win.harness, "profile-menu-button");
-    click(&mut win.harness, "profile-manage");
-    let mut visited = Vec::new();
-    for _ in 0..40 {
-        if let Some(id) = focused_id(&win.harness) {
-            if id.starts_with("role-") {
-                visited.push(id);
+        // Reopen and verify tab focus order across the four roles (Console, Planner, Worker, Reviewer).
+        click(&mut win.harness, "profile-menu-button");
+        click(&mut win.harness, "profile-manage");
+        let mut visited = Vec::new();
+        for _ in 0..40 {
+            if let Some(id) = focused_id(&win.harness) {
+                if id.starts_with("role-") {
+                    visited.push(id);
+                }
             }
+            press_key(&mut win.harness, Key::Tab, Modifiers::default());
         }
-        press_key(&mut win.harness, Key::Tab, Modifiers::default());
-    }
-    let expected: Vec<String> = ["console", "planner", "worker", "reviewer"]
-        .into_iter()
-        .flat_map(|r| {
-            [
-                format!("role-{r}-agent"),
-                format!("role-{r}-model"),
-                format!("role-{r}-effort"),
-            ]
-        })
-        .collect();
-    let seen_roles: Vec<String> = visited
-        .into_iter()
-        .filter(|id| expected.contains(id))
-        .take(expected.len())
-        .collect();
-    assert_eq!(seen_roles, expected);
+        let expected: Vec<String> = ["console", "planner", "worker", "reviewer"]
+            .into_iter()
+            .flat_map(|r| {
+                [
+                    format!("role-{r}-agent"),
+                    format!("role-{r}-model"),
+                    format!("role-{r}-effort"),
+                ]
+            })
+            .collect();
+        let seen_roles: Vec<String> = visited
+            .into_iter()
+            .filter(|id| expected.contains(id))
+            .take(expected.len())
+            .collect();
+        assert_eq!(seen_roles, expected);
 
-    // Leaving settings page closes any open menu.
-    click(&mut win.harness, "role-worker-model");
-    assert!(win.harness.runtime().dom().by_id("role-menu").is_some());
-    click(&mut win.harness, "profile-new");
-    click(&mut win.harness, "profile-close");
-    click(&mut win.harness, "profile-menu-button");
-    click(&mut win.harness, "profile-manage");
-    assert!(win.harness.runtime().dom().by_id("role-menu").is_none());
+        // Leaving settings page closes any open menu.
+        click(&mut win.harness, "role-worker-model");
+        assert!(win.harness.runtime().dom().by_id("role-menu").is_some());
+        click(&mut win.harness, "profile-new");
+        click(&mut win.harness, "profile-close");
+        click(&mut win.harness, "profile-menu-button");
+        click(&mut win.harness, "profile-manage");
+        assert!(win.harness.runtime().dom().by_id("role-menu").is_none());
+    });
 }
 
 #[test]
