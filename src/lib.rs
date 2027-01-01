@@ -113,6 +113,7 @@ mod other_agent;
 mod pane_name;
 pub mod peer;
 mod picker;
+mod profile_roles_ui;
 mod profile_view;
 pub mod profiles;
 pub(crate) mod quick_tabs;
