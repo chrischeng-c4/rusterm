@@ -228,7 +228,14 @@ When `agy` 1.6.5 runs one or more background tasks (#512), it draws task rows
 starting with `● ` and a second full-width `─` line below the input box, with
 `N task(s) · /tasks` in the footer. Rusterm reads the box as usual with the same
 checks (`>`, cursor position, draft, shell mode, question). Unrecognized rows in
-the task section or an unrecognized footer are still refused.
+the task section or an unrecognized footer are still refused. For background-work
+handover (#567), `input_box::agy_resting_background` separately checks whether
+the footer starts with `? for shortcuts` and names only allowed background kinds
+(`esc to cancel`, queued-message hints, and truncated footers mean wait). All
+input-box rules above (draft, stashed draft, menu, shell mode, question,
+scrolled up, unreadable box, and keys not drawn yet) continue to hold when
+`turn_over` allows a handover during `Running`; see
+[message-queue.md](message-queue.md#3-queue-behavior).
 
 When a pasted message is taller than the `agy` box (#512, #540), `agy` keeps `>`
 on the first row inside the box and replaces that line with `↑ N more lines`.

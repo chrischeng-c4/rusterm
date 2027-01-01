@@ -448,6 +448,9 @@ pub(crate) struct TabState {
     pub(crate) status: Status,
     pub(crate) exited: bool,
     pub(crate) live: Option<SessionId>,
+    /// True when both background-work turn-end signs agree while `status` is
+    /// `Running` (#567). Always false unless verified off the drawing thread.
+    pub(crate) turn_over: bool,
 }
 
 /// Event fed into [`step`].
@@ -2023,6 +2026,7 @@ impl Rusterm {
                 status: Status::Idle,
                 exited: false,
                 live: None,
+                turn_over: false,
             };
         };
         let tab = self.tab_at(place);
@@ -2035,6 +2039,7 @@ impl Rusterm {
             status: tab.status,
             exited,
             live: tab.live,
+            turn_over: false,
         }
     }
 

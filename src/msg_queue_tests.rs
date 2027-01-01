@@ -33,6 +33,7 @@ fn idle_claude() -> TabState {
         status: Status::Idle,
         exited: false,
         live: Some(10),
+        turn_over: false,
     }
 }
 
@@ -1505,6 +1506,7 @@ fn exhaustive_phase_matrix_never_spins() {
                                             status,
                                             exited,
                                             live,
+                                            turn_over: false,
                                         };
                                         // 1. Tick invariant (due never spins; non-due wake is future).
                                         let due = phase_is_due(&phase, front, state, now);
@@ -3143,6 +3145,7 @@ fn agy_queue_delivers_with_tasks_and_tall_message_without_stalling() {
         status: Status::Idle,
         exited: false,
         live: Some(42),
+        turn_over: false,
     };
     let working_agy = TabState {
         status: Status::Running,
@@ -3246,6 +3249,7 @@ fn issue_540_not_shown_holds_queue_so_next_message_is_not_sent_behind_it() {
         status: Status::Idle,
         exited: false,
         live: Some(9),
+        turn_over: false,
     };
     let mut q = MsgQueue::default();
     let mut m1 = sample(1, "agy-tab", Some(9), "first long msg");
@@ -3635,6 +3639,7 @@ fn queue_560_msg_history_records_and_clears_queued_reason() {
         status: Status::Idle,
         exited: false,
         live: Some(10),
+        turn_over: false,
     };
     state.1.update(|r| {
         r.msg_queue.enqueue(msg.clone()).unwrap();
@@ -4142,6 +4147,7 @@ fn review_564_1_queued_reasons_name_only_the_obstacle() {
         status: Status::Idle,
         exited: false,
         live: Some(10),
+        turn_over: false,
     };
     state.1.update(|r| {
         r.msg_queue.enqueue(msg.clone()).unwrap();
@@ -4226,6 +4232,7 @@ fn review_564_2_busy_during_save_replies_busy_but_clears_history_reason() {
         status: Status::Idle,
         exited: false,
         live: Some(10),
+        turn_over: false,
     };
     let busy_agy = TabState {
         status: Status::Running,
@@ -4329,4 +4336,244 @@ fn review_564_3_retry_switching_between_draft_and_scrolled_up_does_not_write_dis
         "switching retry reason between draft and scrolled up must not write disk"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn turn_over_allows_claude_and_agy_handover_while_running() {
+    let now = Instant::now();
+    for (program, kind) in [
+        (Program::Claude, ProgramKind::Claude),
+        (Program::Agy, ProgramKind::Agy),
+    ] {
+        let state = TabState {
+            exists: true,
+            program,
+            reported: true,
+            status: Status::Running,
+            exited: false,
+            live: Some(10),
+            turn_over: true,
+        };
+        let mut msg = sample(1, "tab-to", Some(1), "hi");
+        msg.expected_program = kind;
+        assert!(phase_is_due(&Phase::Ready, Some(&msg), state, now));
+        let (next, effs) = step(Phase::Ready, StepEvent::Tick, Some(&msg), state, now);
+        assert!(
+            matches!(next, Phase::Saving(_)),
+            "{program:?} with turn_over must transition Ready -> Saving, got {next:?}"
+        );
+        assert!(effs
+            .iter()
+            .any(|e| matches!(e, StepEffect::SaveForHandover(_))));
+
+        // Without turn_over, Running waits as today.
+        let busy = TabState {
+            turn_over: false,
+            ..state
+        };
+        assert!(!phase_is_due(&Phase::Ready, Some(&msg), busy, now));
+        let (still_ready, effs) = step(Phase::Ready, StepEvent::Tick, Some(&msg), busy, now);
+        assert_eq!(still_ready, Phase::Ready);
+        assert!(effs.is_empty());
+    }
+}
+
+#[test]
+fn turn_over_saving_proceeds_when_still_turn_over_and_waits_when_lost() {
+    let now = Instant::now();
+    let msg = sample(1, "tab-to-save", Some(1), "hi");
+    let over = TabState {
+        exists: true,
+        program: Program::Claude,
+        reported: true,
+        status: Status::Running,
+        exited: false,
+        live: Some(10),
+        turn_over: true,
+    };
+    let (next, effs) = step(
+        Phase::Saving(msg.clone()),
+        StepEvent::Saved {
+            msg_id: 1,
+            result: Ok(()),
+        },
+        None,
+        over,
+        now,
+    );
+    assert!(
+        matches!(next, Phase::HandingOver(_)),
+        "Saving with turn_over=true must proceed to HandingOver, got {next:?}"
+    );
+    assert!(effs
+        .iter()
+        .any(|e| matches!(e, StepEffect::StartDelivery(_))));
+
+    let lost = TabState {
+        turn_over: false,
+        ..over
+    };
+    let (back, effs) = step(
+        Phase::Saving(msg),
+        StepEvent::Saved {
+            msg_id: 1,
+            result: Ok(()),
+        },
+        None,
+        lost,
+        now,
+    );
+    assert_eq!(back, Phase::Ready);
+    assert!(effs
+        .iter()
+        .any(|e| matches!(e, StepEffect::ReplyQueued { .. })));
+}
+
+#[test]
+fn turn_over_delivers_two_messages_in_order_waiting_for_new_over() {
+    let now = Instant::now();
+    let m1 = sample(1, "tab-to-2", Some(1), "first");
+    let m2 = sample(2, "tab-to-2", Some(1), "second");
+    let running_busy = TabState {
+        exists: true,
+        program: Program::Agy,
+        reported: true,
+        status: Status::Running,
+        exited: false,
+        live: Some(10),
+        turn_over: false,
+    };
+    let running_over = TabState {
+        turn_over: true,
+        ..running_busy
+    };
+
+    // After first message is delivered, Enter cleared turn_over; AwaitStart -> Working.
+    let (phase, _) = step(
+        Phase::AwaitStart {
+            deadline: now + START_GAP_LIMIT,
+        },
+        StepEvent::Tick,
+        Some(&m2),
+        running_busy,
+        now,
+    );
+    assert_eq!(phase, Phase::Working);
+
+    // While still in m1's turn (Running, turn_over=false), m2 stays waiting.
+    assert!(!phase_is_due(&phase, Some(&m2), running_busy, now));
+    let (phase, _) = step(phase, StepEvent::Tick, Some(&m2), running_busy, now);
+    assert_eq!(phase, Phase::Working);
+
+    // When a NEW `over` arrives (still Running!), Working -> Ready -> Saving m2.
+    assert!(phase_is_due(&phase, Some(&m2), running_over, now));
+    let (phase, _) = step(phase, StepEvent::Tick, Some(&m2), running_over, now);
+    assert_eq!(phase, Phase::Ready);
+    let (phase, effs) = step(phase, StepEvent::Tick, Some(&m2), running_over, now);
+    assert!(matches!(phase, Phase::Saving(ref m) if m.id == m2.id));
+    assert!(effs
+        .iter()
+        .any(|e| matches!(e, StepEffect::SaveForHandover(m) if m.id == m2.id)));
+    let _ = m1;
+}
+
+#[test]
+fn turn_over_retry_and_hold_back_off_to_30s_without_resetting_to_ready() {
+    let now = Instant::now();
+    let msg = sample(1, "tab-to-retry", Some(1), "hi");
+    let over = TabState {
+        exists: true,
+        program: Program::Claude,
+        reported: true,
+        status: Status::Running,
+        exited: false,
+        live: Some(10),
+        turn_over: true,
+    };
+
+    // Retry with turn_over=true must NOT reset to Ready; delay grows to 30s.
+    let mut phase = Phase::Retry {
+        at: now,
+        reason: RetryReason::Blocked,
+        delay: RETRY_DELAY,
+    };
+    let mut seen_delays = Vec::new();
+    for step_idx in 0..5 {
+        let t = now + Duration::from_secs(step_idx * 40);
+        let (next, effs) = step(
+            phase,
+            StepEvent::Tick,
+            Some(&msg),
+            over,
+            t,
+        );
+        assert!(
+            effs.contains(&StepEffect::CheckBox),
+            "step {step_idx}: must check box, not reset to Ready; got {next:?} {effs:?}"
+        );
+        if let Phase::Retry { delay, .. } = next {
+            seen_delays.push(delay);
+        } else {
+            panic!("expected Phase::Retry, got {next:?}");
+        }
+        let (after_box, _) = step(
+            next,
+            StepEvent::BoxChecked {
+                result: BoxCheck::HasDraft,
+            },
+            Some(&msg),
+            over,
+            t,
+        );
+        phase = after_box;
+    }
+    assert_eq!(
+        seen_delays,
+        vec![
+            Duration::from_secs(4),
+            Duration::from_secs(8),
+            Duration::from_secs(16),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        ]
+    );
+
+    // Hold with turn_over=true stays in Hold (checks box) instead of jumping to Working.
+    let (hold_next, effs) = step(
+        Phase::Hold {
+            deadline: Some(now),
+            reason: HoldReason::HasDraft,
+        },
+        StepEvent::Tick,
+        Some(&msg),
+        over,
+        now,
+    );
+    assert!(
+        matches!(hold_next, Phase::Hold { .. }),
+        "Hold with turn_over=true must not jump to Working, got {hold_next:?}"
+    );
+    assert!(effs.contains(&StepEffect::CheckBox));
+}
+
+#[test]
+fn codex_with_background_terminal_reports_done_and_delivers_immediately() {
+    let now = Instant::now();
+    let mut msg = sample(1, "tab-codex-bg", Some(1), "ping");
+    msg.expected_program = ProgramKind::Codex;
+    let codex_done = TabState {
+        exists: true,
+        program: Program::Codex,
+        reported: true,
+        status: Status::Done,
+        exited: false,
+        live: Some(10),
+        turn_over: false,
+    };
+    assert!(phase_is_due(&Phase::Ready, Some(&msg), codex_done, now));
+    let (next, effs) = step(Phase::Ready, StepEvent::Tick, Some(&msg), codex_done, now);
+    assert!(matches!(next, Phase::Saving(_)));
+    assert!(effs
+        .iter()
+        .any(|e| matches!(e, StepEffect::SaveForHandover(_))));
 }

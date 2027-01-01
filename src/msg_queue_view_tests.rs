@@ -486,6 +486,7 @@ fn hold_and_save_failed_reasons_render_without_steer_even_when_empty() {
         status: Status::Idle,
         exited: false,
         live: Some(10),
+        turn_over: false,
     };
     let now = Instant::now();
 
@@ -701,6 +702,7 @@ fn hold_label_reflects_whether_a_check_is_scheduled() {
         status: Status::Idle,
         exited: false,
         live: Some(10),
+        turn_over: false,
     };
     let now = Instant::now();
     for box_check in [BoxCheck::HasDraft, BoxCheck::Unreadable] {

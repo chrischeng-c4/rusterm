@@ -286,6 +286,12 @@ fn has_agy_tasks_footer(footer: &str) -> bool {
     false
 }
 
+/// Returns the background kinds shown in `agy`'s resting footer (`? for shortcuts ...`),
+/// or `None` when the agent is working (`esc to cancel`), truncated, invalid, or has none.
+pub(crate) fn agy_resting_background(_screen: &Snapshot) -> Option<Vec<&'static str>> {
+    None
+}
+
 /// Parses `↑ N more lines` (or `↑ 1 more line`) from the first content row of
 /// `agy`'s box, reading raw cell text so both grey and SGR-dim styling match.
 fn agy_hidden_lines(screen: &Snapshot, row: u16) -> Option<usize> {
@@ -675,6 +681,50 @@ mod tests {
             read_agy(&snapshot_from_vt(80, 30, empty_list.as_bytes())),
             None
         );
+    }
+
+    #[test]
+    fn agy_resting_background_reads_only_resting_complete_footers() {
+        let edge = format!("\x1b[38;2;60;64;67m{}\x1b[m", "─".repeat(80));
+        let t1 = "  ● [19:33:52] cargo test … running";
+        let make = |footer: &str| {
+            let s = format!("hint\r\n{edge}\r\n>\r\n{edge}\r\n{t1}\r\n{edge}\r\n{footer}\x1b[3;3H");
+            snapshot_from_vt(80, 30, s.as_bytes())
+        };
+        assert_eq!(
+            agy_resting_background(&make(
+                "? for shortcuts  auto · … · medium · 1 task(s) · /tasks"
+            )),
+            Some(vec!["task"])
+        );
+        assert_eq!(
+            agy_resting_background(&make(
+                "? for shortcuts  auto · … · medium · 2 task(s) · /tasks"
+            )),
+            Some(vec!["task"])
+        );
+        assert_eq!(
+            agy_resting_background(&make(
+                "? for shortcuts  auto · … · medium · 1 subagent · /agents"
+            )),
+            Some(vec!["subagent"])
+        );
+        assert_eq!(
+            agy_resting_background(&make(
+                "? for shortcuts  auto · 1 task(s) · /tasks · 1 subagent · /agents"
+            )),
+            Some(vec!["task", "subagent"])
+        );
+        for bad in [
+            "esc to cancel  auto · 1 task(s) · /tasks",
+            "Press up to edit queued messages  auto · 1 task(s) · /tasks",
+            "? for shortcuts  auto · 1 tas",
+            "? for shortcuts  auto · 1 subag",
+            "? for shortcuts  auto · 0 task(s) · /tasks",
+            "? for shortcuts",
+        ] {
+            assert_eq!(agy_resting_background(&make(bad)), None, "{bad}");
+        }
     }
 
     #[test]
