@@ -1,9 +1,11 @@
-# 分頁列不顯示前綴（#561 第 3 步 · 草稿）
+# 分頁列不顯示前綴（#561 第 3 步）
 
 檔案：[tab-strip-561.html](./tab-strip-561.html)，圖片在 [pictures](./pictures/)（`561-*.png`）  
 對象：Rusterm 0.10.0  
-狀態：**草稿，待擁有者核准。** 核准前不寫測試和程式。  
-Folio：程式庫 **Rusterm Design 2027**，asset `design-rusterm-tab-strip-561`，**v1 = 草稿，尚未核准**。2027-01-01 放入，檔案是 commit `b5e2ac3` 的 `tab-strip-561.html`，SHA-256 `b096377681e4f6bdaba9f01b51fba48cfa1fee961d4cd7ca6eec17d75ed4ede0`。這是新的程式庫，版本從 1 開始。檔案從 `../../assets/fonts` 載入三個字型，Folio 的檢視器改用系統字型顯示；準確的外觀以 `pictures/` 的圖片為準。
+狀態：**第 1 版，擁有者已於 2027-01-01 核准**（version 1, approved by the owner）。核准的檔案是 commit `b5e2ac3` 的 `tab-strip-561.html`，SHA-256 `b096377681e4f6bdaba9f01b51fba48cfa1fee961d4cd7ca6eec17d75ed4ede0`。  
+Folio：程式庫 **Rusterm Design 2027**，asset `design-rusterm-tab-strip-561`，**v1 = 設計第 1 版（已核准）**。2027-01-01 放入，SHA-256 與上面核准的檔案相同。這是新的程式庫，版本從 1 開始。檔案從 `../../assets/fonts` 載入三個字型，Folio 的檢視器改用系統字型顯示；準確的外觀以 `pictures/` 的圖片為準。
+
+核准後沒有再改 `tab-strip-561.html`，所以頁面上方仍寫著「草稿 · 待核准 · 不在 Folio」。以這份說明為準。
 
 規則已在 [#561](https://github.com/chrischeng-c4/rusterm/issues/561) 核准，這裡只決定畫面。產品畫面是英文，畫面外的說明是中文。
 
@@ -36,11 +38,13 @@ Folio：程式庫 **Rusterm Design 2027**，asset `design-rusterm-tab-strip-561`
 - 終端機上方有一行提示和 `Show changes`，每個分頁都看得到，不搶焦點，也不擋住工作。沒有改任何名稱時不出現。
 - 清單先列加了編號、去掉冒號和舊前綴的，再列只加前綴的。`Later` 保留提示，`Done` 才結束；重開 Rusterm 後，還沒按 `Done` 的提示仍在。
 
-## 要請你決定
+## 擁有者的決定（2027-01-01）
 
-1. **Go to tab 拿掉重複的工作區名稱**（建議）。前綴已經寫了工作區，只有沒名稱的分頁還需要。
-2. **提示沒有 ✕，要按過 `Done` 才消失**（建議）。清單只有一份，直接關掉就看不到改了哪些名稱。
-3. **撞名時只說明，不提供「改用 `reviewer-2`」的按鈕**（建議）。你自己取的名稱由你決定，畫面也比較簡單。
+三項都照建議核准：
+
+1. **Go to tab 拿掉重複的工作區名稱**。前綴已經寫了工作區，只有沒名稱的分頁還需要。
+2. **提示沒有 ✕，要按過 `Done` 才消失**。清單只有一份，直接關掉就看不到改了哪些名稱。
+3. **撞名時只說明，不提供「改用 `reviewer-2`」的按鈕**。你自己取的名稱由你決定，畫面也比較簡單。
 
 ## 狀態
 
