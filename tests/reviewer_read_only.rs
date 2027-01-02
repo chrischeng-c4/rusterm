@@ -961,8 +961,255 @@ fn agy_is_unsupported_in_read_only_table_and_claude_is_supported() {
     ));
     assert!(matches!(
         rusterm::roles::read_only_support(rusterm::agent_catalog::AgentKind::Codex),
-        rusterm::roles::ReadOnlySupport::Unsupported { .. }
+        rusterm::roles::ReadOnlySupport::Supported {
+            measured_version: "0.180.0"
+        }
     ));
+}
+
+fn assert_codex_read_only_args(args: &[String], expected_socket: &Path) {
+    assert_no_bypass_flags(args);
+    assert!(args.iter().any(|a| a == "--no-daemon"), "{args:?}");
+    let sb = args
+        .iter()
+        .position(|a| a == "--sandbox")
+        .expect("missing --sandbox");
+    assert_eq!(args.get(sb + 1).map(String::as_str), Some("read-only"));
+    let ap = args
+        .iter()
+        .position(|a| a == "--ask-for-approval")
+        .expect("missing --ask-for-approval");
+    assert_eq!(args.get(ap + 1).map(String::as_str), Some("never"));
+
+    let configs: Vec<&str> = args
+        .windows(2)
+        .filter(|pair| pair[0] == "-c")
+        .map(|pair| pair[1].as_str())
+        .collect();
+    let has = |needle: &str| configs.iter().any(|c| c.contains(needle));
+    assert!(has("mcp_servers.rusterm.command="), "{configs:?}");
+    assert!(has(r#"mcp_servers.rusterm.args=["mcp"]"#), "{configs:?}");
+    assert!(has("mcp_servers.rusterm.env={RUSTERM_SOCKET="), "{configs:?}");
+    assert!(
+        configs
+            .iter()
+            .any(|c| c.contains("RUSTERM_SOCKET=") && c.contains(&expected_socket.to_string_lossy().into_owned())),
+        "{configs:?}"
+    );
+    assert!(
+        has(r#"mcp_servers.rusterm.enabled_tools=["rusterm_send_message","rusterm_ask_user"]"#)
+            || has(r#"mcp_servers.rusterm.enabled_tools=["rusterm_send_message", "rusterm_ask_user"]"#),
+        "{configs:?}"
+    );
+    assert!(
+        has(r#"mcp_servers.rusterm.tools.rusterm_send_message.approval_mode="approve""#),
+        "{configs:?}"
+    );
+    assert!(
+        has(r#"mcp_servers.rusterm.tools.rusterm_ask_user.approval_mode="approve""#),
+        "{configs:?}"
+    );
+    for forbidden in [
+        "rusterm_open_tab",
+        "rusterm_new_worktree",
+        "rusterm_send_input",
+        "rusterm_close_tab",
+    ] {
+        assert!(
+            !configs.iter().any(|c| c.contains(forbidden)),
+            "forbidden tool {forbidden} in {configs:?}"
+        );
+    }
+}
+
+#[test]
+fn tab_open_reviewer_codex_launches_read_only_with_mcp_and_option_like_prompt() {
+    let w = World::new();
+    let app = MockApp::start(
+        &w.dir,
+        json!({"profile_id": "default", "name": "Default", "auth_source": "native"}),
+        &w.repo,
+        "codex",
+    );
+    let out = w.cli(
+        &app.socket,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            w.plain.to_str().unwrap(),
+            "--role",
+            "reviewer",
+            "--prompt",
+            "--dangerously-bypass-approvals-and-sandbox review this",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["role"], "reviewer");
+    assert_eq!(body["read_only"], true);
+
+    let args = w.read_args();
+    let sep = args.iter().position(|a| a == "--").expect("missing --");
+    assert_codex_read_only_args(&args[..sep], &app.socket);
+    assert_eq!(
+        args.get(sep + 1).map(String::as_str),
+        Some("--dangerously-bypass-approvals-and-sandbox review this"),
+        "{args:?}"
+    );
+}
+
+#[test]
+fn wt_new_reviewer_codex_launches_read_only_with_mcp() {
+    let w = World::new();
+    let app = MockApp::start(
+        &w.dir,
+        json!({"profile_id": "default", "name": "Default", "auth_source": "native"}),
+        &w.repo,
+        "codex",
+    );
+    let out = w.cli(
+        &app.socket,
+        &[
+            "wt",
+            "new",
+            "codex-rev",
+            "--base",
+            "main",
+            "--role",
+            "reviewer",
+            "--prompt",
+            "Review this branch.",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["role"], "reviewer");
+    assert_eq!(body["read_only"], true);
+
+    let args = w.read_args();
+    let sep = args.iter().position(|a| a == "--").expect("missing --");
+    assert_codex_read_only_args(&args[..sep], &app.socket);
+}
+
+#[test]
+fn codex_reviewer_refused_when_rules_allow_writable_commands() {
+    let w = World::new();
+    let rules_dir = w.home.join(".codex/rules");
+    fs::create_dir_all(&rules_dir).unwrap();
+    fs::write(
+        rules_dir.join("rusterm.rules"),
+        "prefix_rule(pattern = [\"git\", \"commit\"], decision = \"allow\")\n",
+    )
+    .unwrap();
+    let app = MockApp::start(
+        &w.dir,
+        json!({"profile_id": "default", "name": "Default", "auth_source": "native"}),
+        &w.repo,
+        "codex",
+    );
+    let out = w.cli(
+        &app.socket,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            w.plain.to_str().unwrap(),
+            "--role",
+            "reviewer",
+        ],
+    );
+    assert_ne!(out.status.code(), Some(0), "must refuse codex with writable allow rules");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("rules") && stderr.contains("--writable") && stderr.contains("claude"),
+        "{stderr}"
+    );
+    assert!(
+        !app.methods().iter().any(|m| m == "tab.open"),
+        "must refuse before tab.open: {:?}",
+        app.methods()
+    );
+
+    // Explicit --writable still allows launching with read_only: false.
+    let ok = w.cli(
+        &app.socket,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            w.plain.to_str().unwrap(),
+            "--role",
+            "reviewer",
+            "--writable",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let body: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(body["read_only"], false);
+}
+
+#[test]
+fn codex_reviewer_allowed_with_only_prompt_or_read_only_rules() {
+    let w = World::new();
+    let rules_dir = w.home.join(".codex/rules");
+    fs::create_dir_all(&rules_dir).unwrap();
+    fs::write(
+        rules_dir.join("rusterm.rules"),
+        "# comment\n\
+         prefix_rule(pattern = [\"git\", \"push\"], decision = \"prompt\")\n\
+         prefix_rule(pattern = [\"rm\"], decision = \"forbidden\")\n\
+         prefix_rule(pattern = [\"git\", \"diff\"], decision = \"allow\")\n\
+         prefix_rule(pattern = [\"gh\", \"pr\", \"view\"], decision = \"allow\")\n",
+    )
+    .unwrap();
+    let app = MockApp::start(
+        &w.dir,
+        json!({"profile_id": "default", "name": "Default", "auth_source": "native"}),
+        &w.repo,
+        "codex",
+    );
+    let out = w.cli(
+        &app.socket,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            w.plain.to_str().unwrap(),
+            "--role",
+            "reviewer",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["read_only"], true);
+    assert_codex_read_only_args(&w.read_args(), &app.socket);
 }
 
 #[test]
