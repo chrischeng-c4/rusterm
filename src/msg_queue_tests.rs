@@ -653,25 +653,33 @@ fn review12_rpc_queue_next_withdraw_and_history_states() {
         profile_id: rusterm.profile.id.clone(),
         id: 0,
         from_session_id: Some(9),
+        from_tab_id: None,
         from_label: "worker-a".to_owned(),
         tab_id: "tab-rpc".to_owned(),
         to_session_id: Some(42),
+        to_name: None,
         workspace: "demo".to_owned(),
         message: "msg-one".to_owned(),
         status: "queued".to_owned(),
         reason: None,
+        outcome_unknown: false,
+        sent_at_ms: 0,
     });
     let id2 = crate::keep_message(crate::MsgRecord {
         profile_id: rusterm.profile.id.clone(),
         id: 0,
         from_session_id: Some(9),
+        from_tab_id: None,
         from_label: "worker-a".to_owned(),
         tab_id: "tab-rpc".to_owned(),
         to_session_id: Some(42),
+        to_name: None,
         workspace: "demo".to_owned(),
         message: "msg-two".to_owned(),
         status: "queued".to_owned(),
         reason: None,
+        outcome_unknown: false,
+        sent_at_ms: 0,
     });
     rusterm
         .msg_queue
@@ -3611,13 +3619,17 @@ fn queue_560_msg_history_records_and_clears_queued_reason() {
         profile_id: "default".to_owned(),
         id: 0,
         from_session_id: Some(1),
+        from_tab_id: None,
         from_label: "sender".to_owned(),
         tab_id: "tab-hist-560".to_owned(),
         to_session_id: Some(10),
+        to_name: None,
         workspace: "ws".to_owned(),
         message: "hello".to_owned(),
         status: "queued".to_owned(),
         reason: None,
+        outcome_unknown: false,
+        sent_at_ms: 0,
     });
     let mut msg = sample(msg_id, "tab-hist-560", Some(1), "hello");
     msg.expected_program = ProgramKind::Agy;
@@ -4123,13 +4135,17 @@ fn review_564_1_queued_reasons_name_only_the_obstacle() {
         profile_id: "default".to_owned(),
         id: 0,
         from_session_id: Some(1),
+        from_tab_id: None,
         from_label: "sender".to_owned(),
         tab_id: "tab-r564-1".to_owned(),
         to_session_id: Some(10),
+        to_name: None,
         workspace: "ws".to_owned(),
         message: "hi".to_owned(),
         status: "queued".to_owned(),
         reason: None,
+        outcome_unknown: false,
+        sent_at_ms: 0,
     });
     let (reply_tx, reply_rx) = DirectReplyHandle::channel();
     let mut msg = sample(msg_id, "tab-r564-1", Some(1), "hi");
@@ -4206,13 +4222,17 @@ fn review_564_2_busy_during_save_replies_busy_but_clears_history_reason() {
         profile_id: "default".to_owned(),
         id: 0,
         from_session_id: Some(1),
+        from_tab_id: None,
         from_label: "sender".to_owned(),
         tab_id: "tab-r564-2".to_owned(),
         to_session_id: Some(10),
+        to_name: None,
         workspace: "ws".to_owned(),
         message: "hello".to_owned(),
         status: "queued".to_owned(),
         reason: Some("the input box cannot be read".to_owned()),
+        outcome_unknown: false,
+        sent_at_ms: 0,
     });
     let (reply_tx, reply_rx) = DirectReplyHandle::channel();
     let mut msg = sample(msg_id, "tab-r564-2", Some(1), "hello");
