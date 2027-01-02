@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>#493 信任一次，三個代理都信任</title>
+<title>#493 共用資料夾信任：一個代理信任過，三個都信任</title>
 <style>
   :root {
     /* Rusterm Material Dark tokens (src/look.rs & design/v0.9.5) */
@@ -246,9 +246,9 @@
 <div class="review-bar" role="region" aria-label="設計稿狀態切換列">
   <div class="review-top">
     <div class="review-title">
-      <h1>#493 信任一次，三個代理都信任</h1>
+      <h1>#493 共用資料夾信任：一個代理信任過，三個都信任</h1>
       <span class="rev-pill">Rusterm 0.10.0 設計稿</span>
-      <span class="rev-pill amber">第 1 版 · 草稿 · 待核准</span>
+      <span class="rev-pill amber">第 2 版 · 已核准 2027-01-02</span>
     </div>
     <div class="review-controls">
       <div class="ctrl-group" role="group" aria-label="對話框高度"><span class="ctrl-label">高度</span>
@@ -414,19 +414,19 @@
   const shared = () => state.projects.filter(p => !p.off);
   const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
   const trustSub = () => state.trust ? (shared().length ? `${count(shared().length, "project", "projects")} shared by the three agents` : "No project is shared yet") : "Each agent asks by itself";
-  const trustLine = () => `<div class="row" id="trust-row"><div class="stack"><span class="med">Folder trust</span><span class="small">${trustSub()}</span></div><span class="spacer"></span>${state.trust ? btn("Projects…", "list") : ""}${seg("Folder trust", "trust", 226, true, [["off", "Each asks"], ["on", "Trust once"]], state.trust ? "on" : "off")}</div>`;
+  const trustLine = () => `<div class="row" id="trust-row"><div class="stack"><span class="med">Folder trust</span><span class="small">${trustSub()}</span></div><span class="spacer"></span>${state.trust ? btn("Projects…", "list") : ""}${seg("Folder trust", "trust", 226, true, [["off", "Each asks"], ["on", "Shared"]], state.trust ? "on" : "off")}</div>`;
 
   const para = t => `<p class="para">${t}</p>`;
   const added = () => shared().reduce((n, p) => n + p.added.length, 0);
   function sheetOn() {
     const n = shared();
-    return `<h2 class="dlg-title" id="dlg-title">Trust a project once for all three agents?</h2><div class="dlg-scroll">
+    return `<h2 class="dlg-title" id="dlg-title">Share folder trust between the three agents?</h2><div class="dlg-scroll">
       ${para("A project that you trusted in Claude Code, agy or Codex is then trusted in the other two as well. You still answer the first time.")}
       ${para("<b>What trust means:</b> an agent may load the settings, hooks and MCP servers that are in the project. Commands, file access and sign-in still ask as before.")}
       ${para("<b>What Rusterm changes:</b> it adds the project to the settings of Claude Code and Codex. This also counts when you start them outside Rusterm." + (isDefault() && state.profileKind === "only" ? "" : " Codex is shared by all profiles.") + " For agy nothing is saved.")}
       ${head("PROJECTS NOW", count(n.length, "project", "projects"))}
       ${n.map(p => `<div class="row"><div class="stack"><span class="med">${p.name}</span><span class="path">${p.path}</span></div><span class="spacer"></span><span class="small">You trusted it in ${p.by}</span></div>`).join("")}
-      </div><div class="dlg-footer"><span class="dlg-note calm">You can take it back at any time.</span>${btn("Cancel", "sheet-no")}${btn("Trust once", "sheet-on", "primary")}</div>`;
+      </div><div class="dlg-footer"><span class="dlg-note calm">You can take it back at any time.</span>${btn("Cancel", "sheet-no")}${btn("Share trust", "sheet-on", "primary")}</div>`;
   }
   function sheetOff() {
     return `<h2 class="dlg-title" id="dlg-title">Let each agent ask again?</h2><div class="dlg-scroll">
