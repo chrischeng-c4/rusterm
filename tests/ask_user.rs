@@ -58,6 +58,14 @@ impl Window {
         Self::telling(Arc::new(rusterm::notify::NoopNotifier))
     }
 
+    fn open_with_clock(clock: Arc<Mutex<Instant>>) -> Self {
+        Self::on_with_clock(
+            Arc::new(rusterm::notify::NoopNotifier),
+            socket_path("no-daemon"),
+            Some(clock),
+        )
+    }
+
     /// A window that tells `notifier` what it would tell macOS.
     fn telling(notifier: Arc<dyn Notifier>) -> Self {
         // No `rustermd` listens there, so the shells run in this process.
@@ -66,12 +74,23 @@ impl Window {
 
     /// A window whose `rustermd` is the one at `daemon`.
     fn on(notifier: Arc<dyn Notifier>, daemon: PathBuf) -> Self {
+        Self::on_with_clock(notifier, daemon, None)
+    }
+
+    fn on_with_clock(
+        notifier: Arc<dyn Notifier>,
+        daemon: PathBuf,
+        clock: Option<Arc<Mutex<Instant>>>,
+    ) -> Self {
         let socket = socket_path("window");
         let for_app = socket.clone();
         let clipboard = Clipboard::memory();
         let held = clipboard.clone();
         let harness = Harness::open(1200., 800., move |wake| {
             rusterm::sign_in_env_of_the_next_window(vec![], Duration::from_secs(1));
+            if let Some(clock) = clock.clone() {
+                rusterm::clock_of_the_next_window(move || *clock.lock().unwrap());
+            }
             rusterm::live_app_with_daemon_and_control(
                 move || wake.wake(),
                 || {
@@ -4131,54 +4150,66 @@ fn single_question_click_focuses_answer_and_allows_repick() {
     assert_eq!(answer["answers"][0]["chosen"], json!(["Email"]));
 }
 
+fn advance_clock(clock: &Arc<Mutex<Instant>>, by: Duration) {
+    *clock.lock().unwrap() += by;
+}
+
 #[test]
 fn native_space_and_enter_respect_confirmation_guards_and_act_once() {
-    let mut window = Window::open();
+    let clock = Arc::new(Mutex::new(Instant::now()));
+    let mut window = Window::open_with_clock(Arc::clone(&clock));
     let caller = window.caller();
     let asked = caller.ask(&[], &login());
     window.shows("inspector-waiting-dot");
     window.key(Key::Character("j".into()), command_j());
     window.shows("ask-panel");
-    // Wait past the 220ms entry guard armed by ⌘J before testing Enter confirmation guard.
-    let_pass(&mut window, Duration::from_millis(260));
+    // Advance past the 220ms entry guard armed by ⌘J before testing Enter confirmation guard.
+    advance_clock(&clock, Duration::from_millis(220));
 
     // Single-question confirmation (Answer): Enter picks option 0 and focuses ask-send.
     stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
     assert!(window.has("ask-panel"));
     assert_eq!(window.focused().as_deref(), Some("ask-send"));
 
-    // Within 220ms guard: plain Enter, repeat Enter, and native Space down+repeat+up must NOT send.
-    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
-    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), true);
-    stroke_key(
-        &mut window,
-        Key::Space,
-        Some(" "),
-        Modifiers::default(),
-        false,
-    );
-    stroke_key(
-        &mut window,
-        Key::Space,
-        Some(" "),
-        Modifiers::default(),
-        true,
-    );
-    release_key(&mut window, Key::Space);
-    assert!(
-        window.has("ask-panel"),
-        "plain Enter, repeat Enter, and native Space must not bypass single-question guard"
-    );
+    // At 0ms (even after a 300ms real-time pause) and at 219ms: plain Enter,
+    // repeat Enter, and native Space down+repeat+up must NOT send.
+    std::thread::sleep(Duration::from_millis(300));
+    for elapsed in [0u64, 219] {
+        if elapsed > 0 {
+            advance_clock(&clock, Duration::from_millis(elapsed));
+        }
+        stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+        stroke_key(&mut window, Key::Enter, None, Modifiers::default(), true);
+        stroke_key(
+            &mut window,
+            Key::Space,
+            Some(" "),
+            Modifiers::default(),
+            false,
+        );
+        stroke_key(
+            &mut window,
+            Key::Space,
+            Some(" "),
+            Modifiers::default(),
+            true,
+        );
+        release_key(&mut window, Key::Space);
+        assert!(
+            window.has("ask-panel"),
+            "plain Enter, repeat Enter, and native Space must not bypass single-question guard (at {elapsed}ms)"
+        );
+    }
 
-    // After 250ms: held Enter repeat STILL must not send.
-    let_pass(&mut window, Duration::from_millis(250));
+    // At 220ms: held Enter repeat STILL must not send.
+    advance_clock(&clock, Duration::from_millis(1));
     stroke_key(&mut window, Key::Enter, None, Modifiers::default(), true);
     assert!(
         window.has("ask-panel"),
         "held Enter repeat must not submit after guard expires"
     );
 
-    // After guard expires, native Space press + release submits once.
+    // After guard expires at 220ms, native Space press + release submits once.
     press_and_release_space(&mut window);
     let answer = window.answer_of(asked);
     assert_eq!(answer["answers"][0]["chosen"], json!(["Google"]));
@@ -4189,8 +4220,8 @@ fn native_space_and_enter_respect_confirmation_guards_and_act_once() {
         w.has("ask-panel") && w.texts().contains("Which tabs need notifications?")
     });
     window.key(Key::Character("j".into()), command_j());
-    // Wait past the 220ms entry guard armed by ⌘J before pressing Space on Q1.
-    let_pass(&mut window, Duration::from_millis(260));
+    // Advance past the 220ms entry guard armed by ⌘J before pressing Space on Q1.
+    advance_clock(&clock, Duration::from_millis(220));
     press_and_release_space(&mut window);
     assert!(
         window.texts().contains("When should notifications fire?"),
@@ -4205,31 +4236,38 @@ fn native_space_and_enter_respect_confirmation_guards_and_act_once() {
     window.shows("ask-row-2");
     assert_eq!(window.focused().as_deref(), Some("ask-send"));
 
-    // Within 220ms of entering Review: plain Enter, repeat Enter, and native Space must NOT send.
-    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
-    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), true);
-    stroke_key(
-        &mut window,
-        Key::Space,
-        Some(" "),
-        Modifiers::default(),
-        false,
-    );
-    stroke_key(
-        &mut window,
-        Key::Space,
-        Some(" "),
-        Modifiers::default(),
-        true,
-    );
-    release_key(&mut window, Key::Space);
-    assert!(
-        window.has("ask-panel"),
-        "plain Enter, repeat Enter, and native Space must not bypass Review guard"
-    );
+    // At 0ms (even after a 300ms real-time pause) and at 219ms of entering Review:
+    // plain Enter, repeat Enter, and native Space must NOT send.
+    std::thread::sleep(Duration::from_millis(300));
+    for elapsed in [0u64, 219] {
+        if elapsed > 0 {
+            advance_clock(&clock, Duration::from_millis(elapsed));
+        }
+        stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+        stroke_key(&mut window, Key::Enter, None, Modifiers::default(), true);
+        stroke_key(
+            &mut window,
+            Key::Space,
+            Some(" "),
+            Modifiers::default(),
+            false,
+        );
+        stroke_key(
+            &mut window,
+            Key::Space,
+            Some(" "),
+            Modifiers::default(),
+            true,
+        );
+        release_key(&mut window, Key::Space);
+        assert!(
+            window.has("ask-panel"),
+            "plain Enter, repeat Enter, and native Space must not bypass Review guard (at {elapsed}ms)"
+        );
+    }
 
-    // After 250ms: native Space press + release submits once.
-    let_pass(&mut window, Duration::from_millis(250));
+    // At 220ms: native Space press + release submits once.
+    advance_clock(&clock, Duration::from_millis(1));
     press_and_release_space(&mut window);
     let answer = window.answer_of(asked);
     assert_eq!(answer["result"], "answered");
@@ -4237,7 +4275,8 @@ fn native_space_and_enter_respect_confirmation_guards_and_act_once() {
 
 #[test]
 fn review_top_tabs_edit_with_backup_cancel_lock_and_return_guard() {
-    let mut window = Window::open();
+    let clock = Arc::new(Mutex::new(Instant::now()));
+    let mut window = Window::open_with_clock(Arc::clone(&clock));
     let caller = window.caller();
     let asked = caller.ask(&[], &three_questions());
     window.shows("inspector-waiting-dot");
@@ -4275,13 +4314,19 @@ fn review_top_tabs_edit_with_backup_cancel_lock_and_return_guard() {
         window.texts()
     );
 
-    // Returning to Review via Cancel must arm Enter/Space guard.
-    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
-    press_and_release_space(&mut window);
-    assert!(
-        window.has("ask-panel"),
-        "Returning to Review via Cancel must guard against immediate Enter/Space"
-    );
+    // Returning to Review via Cancel must arm Enter/Space guard through 219ms.
+    std::thread::sleep(Duration::from_millis(300));
+    for elapsed in [0u64, 219] {
+        if elapsed > 0 {
+            advance_clock(&clock, Duration::from_millis(elapsed));
+        }
+        stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+        press_and_release_space(&mut window);
+        assert!(
+            window.has("ask-panel"),
+            "Returning to Review via Cancel must guard against immediate Enter/Space (at {elapsed}ms)"
+        );
+    }
 
     // Verify own answer is truly cleared (not written as empty) when single-choice option is picked.
     window.press("ask-tab-0");
@@ -4289,13 +4334,19 @@ fn review_top_tabs_edit_with_backup_cancel_lock_and_return_guard() {
     write_own(&mut window, "Draft custom");
     window.press("ask-option-1");
     window.shows("ask-row-2");
-    // Returning to Review via update must also guard against immediate Enter/Space.
-    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
-    press_and_release_space(&mut window);
-    assert!(
-        window.has("ask-panel"),
-        "Returning to Review via update must guard against immediate Enter/Space"
-    );
+    // Returning to Review via update must also guard against immediate Enter/Space through 219ms.
+    std::thread::sleep(Duration::from_millis(300));
+    for elapsed in [0u64, 219] {
+        if elapsed > 0 {
+            advance_clock(&clock, Duration::from_millis(elapsed));
+        }
+        stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+        press_and_release_space(&mut window);
+        assert!(
+            window.has("ask-panel"),
+            "Returning to Review via update must guard against immediate Enter/Space (at {elapsed}ms)"
+        );
+    }
 
     // Re-open Q1 and confirm the own-answer field is actually empty.
     window.press("ask-tab-0");
@@ -4311,8 +4362,27 @@ fn review_top_tabs_edit_with_backup_cancel_lock_and_return_guard() {
     window.press("ask-cancel");
     window.shows("ask-row-2");
 
-    let_pass(&mut window, Duration::from_millis(250));
-    window.press("ask-send");
+    // Re-open Q1 and return via update so the 220ms boundary verifies the
+    // update guard itself (opening Q1 cleared the earlier update guard, and
+    // Cancel above armed a separate Cancel guard).
+    window.press("ask-tab-0");
+    window.shows("ask-cancel");
+    window.press("ask-option-1");
+    window.shows("ask-row-2");
+    for elapsed in [0u64, 219] {
+        if elapsed > 0 {
+            advance_clock(&clock, Duration::from_millis(elapsed));
+        }
+        stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+        press_and_release_space(&mut window);
+        assert!(
+            window.has("ask-panel"),
+            "Returning to Review via update must guard against immediate Enter/Space (at {elapsed}ms)"
+        );
+    }
+
+    advance_clock(&clock, Duration::from_millis(1));
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
     let answer = window.answer_of(asked);
     assert_eq!(
         answer["answers"][0],
@@ -4321,6 +4391,40 @@ fn review_top_tabs_edit_with_backup_cancel_lock_and_return_guard() {
     assert_eq!(
         answer["answers"][1],
         json!({"name": "Timing", "chosen": ["Waiting"], "own": "Keep this note"})
+    );
+
+    // Separate question: verify the Cancel-to-Review guard itself blocks
+    // Enter/Space at 0ms and 219ms and submits once at 220ms.
+    let asked_cancel = caller.ask(&[], &three_questions());
+    window.until("cancel guard Q1", |w| {
+        w.has("ask-panel") && w.texts().contains("Which tabs need notifications?")
+    });
+    window.press("ask-option-0");
+    window.press("ask-option-0");
+    window.press("ask-send");
+    window.press("ask-option-0");
+    window.shows("ask-row-2");
+    window.press("ask-tab-0");
+    window.shows("ask-cancel");
+    window.press("ask-cancel");
+    window.shows("ask-row-2");
+    for elapsed in [0u64, 219] {
+        if elapsed > 0 {
+            advance_clock(&clock, Duration::from_millis(elapsed));
+        }
+        stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+        press_and_release_space(&mut window);
+        assert!(
+            window.has("ask-panel"),
+            "Returning to Review via Cancel must guard against immediate Enter/Space (at {elapsed}ms)"
+        );
+    }
+    advance_clock(&clock, Duration::from_millis(1));
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    let cancel_answer = window.answer_of(asked_cancel);
+    assert_eq!(
+        cancel_answer["answers"][0],
+        json!({"name": "Scope", "chosen": ["Background"], "own": null})
     );
 }
 
@@ -4972,9 +5076,10 @@ fn caller_gone_while_asking_back_or_confirming_stop_shows_left_notice() {
 
 #[test]
 fn cmd_j_back_to_ask_back_input_guards_stray_enter_for_220ms() {
-    let mut window = Window::open();
+    let clock = Arc::new(Mutex::new(Instant::now()));
+    let mut window = Window::open_with_clock(Arc::clone(&clock));
     let caller = window.caller();
-    let asked = caller.ask(&[], &login());
+    let mut asked = caller.ask(&[], &login());
     window.open_questions();
     window.press("ask-first");
     set_text(&mut window, "ask-back-input", "unfinished question");
@@ -4988,16 +5093,39 @@ fn cmd_j_back_to_ask_back_input_guards_stray_enter_for_220ms() {
     window.key(Key::Character("j".into()), command_j());
     assert_eq!(window.focused().as_deref(), Some("ask-back-input"));
 
-    // Immediate stray Enter must NOT send unfinished text.
-    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
-    assert!(
-        window.has("ask-back-input"),
-        "stray Enter right after Cmd+J must not send unfinished ask-back text"
-    );
-    assert_eq!(value_of(&window, "ask-back-input"), "unfinished question");
+    // At 0ms (even after a 300ms real-time pause) and at 219ms: stray Enter
+    // must NOT send unfinished text.
+    std::thread::sleep(Duration::from_millis(300));
+    for elapsed in [0u64, 219] {
+        if elapsed > 0 {
+            advance_clock(&clock, Duration::from_millis(elapsed));
+        }
+        stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+        window.harness.draw();
+        // Sending immediately sets `pending_send` and renders the panel with
+        // `without_interaction(None)` before the socket write or child exit finishes.
+        window
+            .harness
+            .runtime_mut()
+            .activate("ask-back-input")
+            .unwrap_or_else(|err| {
+                panic!(
+                    "stray Enter right after Cmd+J must leave ask-back-input interactive (at {elapsed}ms): {err:?}"
+                )
+            });
+        assert!(
+            window.has("ask-back-input"),
+            "stray Enter right after Cmd+J must not send unfinished ask-back text (at {elapsed}ms)"
+        );
+        assert!(
+            asked.try_wait().unwrap().is_none(),
+            "ask caller must still wait at {elapsed}ms"
+        );
+        assert_eq!(value_of(&window, "ask-back-input"), "unfinished question");
+    }
 
-    // After the guard expires, Enter sends the text once.
-    let_pass(&mut window, Duration::from_millis(260));
+    // At 220ms: Enter sends the text once.
+    advance_clock(&clock, Duration::from_millis(1));
     stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
     assert_eq!(
         window.answer_of(asked),
