@@ -286,6 +286,66 @@ fn has_agy_tasks_footer(footer: &str) -> bool {
     false
 }
 
+/// Returns the background kinds and counts shown in `agy`'s resting footer
+/// (`? for shortcuts ...`), or `None` when the agent is working (`esc to cancel`),
+/// truncated, contains unknown trailing text, is invalid, or has none.
+pub(crate) fn agy_resting_background(screen: &Snapshot) -> Option<Vec<(&'static str, usize)>> {
+    let (_, low, list_low) = agy_edges(screen)?;
+    let footer_start = list_low.unwrap_or(low);
+    let footer = agy_footer(screen, footer_start);
+    let after_rest = footer.strip_prefix(AGY_RESTS)?;
+    if AGY_WORKS.iter().any(|w| footer.contains(w)) {
+        return None;
+    }
+    let parse_counted = |seg: &str| -> Option<(&'static str, usize, &'static str)> {
+        if let Some(num) = seg.strip_suffix("task(s)") {
+            let num = num.trim();
+            if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let n = num.parse::<usize>().ok().filter(|&n| n >= 1)?;
+            return Some(("task", n, "/tasks"));
+        }
+        if let Some(num) = seg.strip_suffix("subagent") {
+            let num = num.trim();
+            if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let n = num.parse::<usize>().ok().filter(|&n| n >= 1)?;
+            return Some(("subagent", n, "/agents"));
+        }
+        None
+    };
+    let segs: Vec<&str> = after_rest.split('·').map(str::trim).collect();
+    let first = segs.iter().position(|s| parse_counted(s).is_some())?;
+    // Reject truncated/stray background tokens before the first valid pair.
+    for seg in &segs[..first] {
+        if seg.contains("task(s)")
+            || seg.contains("subagent")
+            || seg.contains("/tasks")
+            || seg.contains("/agents")
+            || seg.contains("tas")
+            || seg.contains("subag")
+        {
+            return None;
+        }
+    }
+    let mut kinds: Vec<(&'static str, usize)> = Vec::new();
+    let mut i = first;
+    while i < segs.len() {
+        let (kind, count, expected_suffix) = parse_counted(segs[i])?;
+        if segs.get(i + 1).copied() != Some(expected_suffix) {
+            return None;
+        }
+        if kinds.iter().any(|(k, _)| *k == kind) {
+            return None;
+        }
+        kinds.push((kind, count));
+        i += 2;
+    }
+    (!kinds.is_empty()).then_some(kinds)
+}
+
 /// Parses `↑ N more lines` (or `↑ 1 more line`) from the first content row of
 /// `agy`'s box, reading raw cell text so both grey and SGR-dim styling match.
 fn agy_hidden_lines(screen: &Snapshot, row: u16) -> Option<usize> {
@@ -675,6 +735,53 @@ mod tests {
             read_agy(&snapshot_from_vt(80, 30, empty_list.as_bytes())),
             None
         );
+    }
+
+    #[test]
+    fn agy_resting_background_reads_only_resting_complete_footers() {
+        let edge = format!("\x1b[38;2;60;64;67m{}\x1b[m", "─".repeat(80));
+        let t1 = "  ● [19:33:52] cargo test … running";
+        let make = |footer: &str| {
+            let s = format!("hint\r\n{edge}\r\n>\r\n{edge}\r\n{t1}\r\n{edge}\r\n{footer}\x1b[3;3H");
+            snapshot_from_vt(80, 30, s.as_bytes())
+        };
+        assert_eq!(
+            agy_resting_background(&make(
+                "? for shortcuts  auto · … · medium · 1 task(s) · /tasks"
+            )),
+            Some(vec![("task", 1)])
+        );
+        assert_eq!(
+            agy_resting_background(&make(
+                "? for shortcuts  auto · … · medium · 2 task(s) · /tasks"
+            )),
+            Some(vec![("task", 2)])
+        );
+        assert_eq!(
+            agy_resting_background(&make(
+                "? for shortcuts  auto · … · medium · 1 subagent · /agents"
+            )),
+            Some(vec![("subagent", 1)])
+        );
+        assert_eq!(
+            agy_resting_background(&make(
+                "? for shortcuts  auto · 1 task(s) · /tasks · 1 subagent · /agents"
+            )),
+            Some(vec![("task", 1), ("subagent", 1)])
+        );
+        for bad in [
+            "esc to cancel  auto · 1 task(s) · /tasks",
+            "Press up to edit queued messages  auto · 1 task(s) · /tasks",
+            "? for shortcuts  auto · 1 tas",
+            "? for shortcuts  auto · 1 subag",
+            "? for shortcuts  auto · 1 task(s) · /tasks · 1 subag",
+            "? for shortcuts  auto · 1 task(s) · /tasks · extra",
+            "? for shortcuts  auto · 1 task(s) · /tasks · ",
+            "? for shortcuts  auto · 0 task(s) · /tasks",
+            "? for shortcuts",
+        ] {
+            assert_eq!(agy_resting_background(&make(bad)), None, "{bad}");
+        }
     }
 
     #[test]
