@@ -102,6 +102,7 @@ fn apply_opts() -> Options {
         mode: Mode::Apply,
         dry_run: false,
         json: false,
+        verbose: false,
     }
 }
 
@@ -115,6 +116,7 @@ fn cli_parsing_supports_documented_flags_and_rejects_yes_and_conflicts() {
             mode: Mode::Apply,
             dry_run: false,
             json: false,
+            verbose: false,
         }
     );
     assert_eq!(
@@ -131,6 +133,7 @@ fn cli_parsing_supports_documented_flags_and_rejects_yes_and_conflicts() {
             mode: Mode::Apply,
             dry_run: true,
             json: true,
+            verbose: false,
         }
     );
     assert_eq!(
@@ -140,6 +143,7 @@ fn cli_parsing_supports_documented_flags_and_rejects_yes_and_conflicts() {
             mode: Mode::Check,
             dry_run: false,
             json: false,
+            verbose: false,
         }
     );
     assert_eq!(
@@ -149,6 +153,7 @@ fn cli_parsing_supports_documented_flags_and_rejects_yes_and_conflicts() {
             mode: Mode::Undo,
             dry_run: false,
             json: false,
+            verbose: false,
         }
     );
     assert!(parse(&s(&["permission", "--yes"])).is_err());
@@ -270,6 +275,7 @@ fn existing_rules_unknown_fields_and_deny_survive_and_undo_restores_original() {
         mode: Mode::Undo,
         dry_run: false,
         json: false,
+        verbose: false,
     };
     let (ucode, uout, uerr) = run_cmd(&undo, &env, "y\n");
     assert_eq!(ucode, 0, "out={uout}\nerr={uerr}");
@@ -328,6 +334,7 @@ fn undo_removes_only_added_rules_when_user_edited_file_after_apply() {
         mode: Mode::Undo,
         dry_run: false,
         json: false,
+        verbose: false,
     };
     let (code, out, err) = run_cmd(&undo, &env, "y\n");
     assert_eq!(code, 0, "out={out}\nerr={err}");
@@ -363,6 +370,7 @@ fn dry_run_and_check_write_nothing_and_check_exits_1_when_missing() {
         mode: Mode::Check,
         dry_run: false,
         json: false,
+        verbose: false,
     };
     // Works even without a terminal because it is read-only.
     let mut no_tty = env.clone();
@@ -378,6 +386,7 @@ fn dry_run_and_check_write_nothing_and_check_exits_1_when_missing() {
         mode: Mode::Apply,
         dry_run: true,
         json: true,
+        verbose: false,
     };
     let (dcode, dout, derr) = run_cmd(&dry, &no_tty, "");
     assert_eq!(dcode, 0, "err={derr}");
@@ -521,6 +530,7 @@ fn refuses_when_called_by_claude_agy_or_codex_and_writes_nothing() {
                 mode,
                 dry_run: false,
                 json: false,
+                verbose: false,
             };
             let (code, _out, err) = run_cmd(&opts, &env, "y\n");
             assert_eq!(code, 1, "case {label} mode {mode:?} must fail");
@@ -620,18 +630,22 @@ fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
             .iter()
             .any(|r| r.tokens == tokens && r.decision == decision)
     };
+    // #578: wholesale rusterm, cargo (in Codex), git, gh pr, and gh issue were
+    // narrowed to specific subcommands by what can be lost.
     for allow in [
-        &["rusterm"][..],
+        &["rusterm", "msg"][..],
+        &["rusterm", "tab", "list"],
         &["cargo"],
-        &["git"],
-        &["gh", "pr"],
-        &["gh", "issue"],
+        &["git", "diff"],
+        &["gh", "pr", "view"],
+        &["gh", "issue", "view"],
         &["gh", "run", "view"],
         &["gh", "run", "list"],
         &["gh", "run", "watch"],
         &["gh", "search"],
         &["gh", "release", "list"],
         &["gh", "release", "view"],
+        &["gh", "repo", "view"],
         &["./scripts/ci-docs.sh"],
     ] {
         assert!(has(allow, Decision::Allow), "missing allow rule {allow:?}");
@@ -737,7 +751,9 @@ fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
     let codex_home = root.join("codex");
     fs::create_dir_all(&codex_home).unwrap();
 
-    for rule in rules {
+    // #578: Codex rules cover only safe rusterm and read-only gh commands
+    // (no cargo/git/scripts allow rules in Codex). Check only Codex-applicable rules.
+    for rule in rules.iter().filter(|r| r.agents.contains(&Agent::Codex)) {
         let expected = match rule.decision {
             Decision::Allow => "allow",
             Decision::Ask => "prompt",
@@ -767,21 +783,20 @@ fn policy_has_all_required_allow_and_ask_entries_and_codex_execpolicy_agrees() {
     }
 
     // Verify known prefix-matching behavior and ask-beats-allow precedence.
+    // #578: cargo test, cargo +stable publish, git push origin main, and trailing --force
+    // now return None (no rule) in Codex because Codex allows no cargo or git rules.
     for (cmd, expected) in [
-        (&["cargo", "test"][..], Some("allow")),
+        (&["cargo", "test"][..], None),
         (&["cargo", "publish"][..], Some("prompt")),
-        (&["git", "push", "origin", "main"][..], Some("allow")),
+        (&["git", "push", "origin", "main"][..], None),
         (&["git", "push", "--mirror", "origin"][..], Some("prompt")),
         (&["git", "push", "--prune", "origin"][..], Some("prompt")),
         (
             &["git", "push", "--force", "origin", "main"][..],
             Some("prompt"),
         ),
-        (
-            &["git", "push", "origin", "main", "--force"][..],
-            Some("allow"),
-        ),
-        (&["cargo", "+stable", "publish"][..], Some("allow")),
+        (&["git", "push", "origin", "main", "--force"][..], None),
+        (&["cargo", "+stable", "publish"][..], None),
         (&["gh", "run", "view", "1"][..], Some("allow")),
         (&["gh", "run", "list"][..], Some("allow")),
         (&["gh", "run", "watch", "1"][..], Some("allow")),
@@ -1008,6 +1023,7 @@ fn finding_1_concurrent_change_during_confirm_is_not_overwritten_on_apply_or_und
         mode: Mode::Undo,
         dry_run: false,
         json: false,
+        verbose: false,
     };
     let (mut uout, mut uerr) = (Vec::new(), Vec::new());
     let ucode = run(&undo_opts, &env, &mut undo_input, &mut uout, &mut uerr);
@@ -1045,6 +1061,7 @@ fn finding_2_undo_never_restores_backup_and_keeps_it_with_path_printed() {
         mode: Mode::Undo,
         dry_run: false,
         json: false,
+        verbose: false,
     };
     let (code, out, err) = run_cmd(&undo, &env, "y\n");
     assert_eq!(code, 0, "out={out}\nerr={err}");
@@ -1115,6 +1132,7 @@ fn recheck_mode_change_and_manifest_change_during_confirm_stop_write() {
         mode: Mode::Undo,
         dry_run: false,
         json: false,
+        verbose: false,
     };
     let (mut uout, mut uerr) = (Vec::new(), Vec::new());
     let ucode = run(&undo_agy, &env, &mut manifest_input, &mut uout, &mut uerr);
@@ -1135,19 +1153,20 @@ fn recheck_created_file_edited_and_reapplied_is_not_deleted_on_undo() {
     assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
 
     // User adds their own field and deletes one Rusterm rule.
+    // #578: use Bash(git diff *) instead of removed Bash(git *).
     let mut claude = read_json(&claude_path(&env));
     claude["user_key"] = Value::String("keep-me".to_owned());
     claude["permissions"]["allow"]
         .as_array_mut()
         .unwrap()
-        .retain(|v| v.as_str() != Some("Bash(git *)"));
+        .retain(|v| v.as_str() != Some("Bash(git diff *)"));
     fs::write(
         claude_path(&env),
         serde_json::to_string_pretty(&claude).unwrap(),
     )
     .unwrap();
 
-    // Re-apply adds back Bash(git *).
+    // Re-apply adds back Bash(git diff *).
     assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
 
     // Undo must NOT delete the file because user_key remains!
@@ -1156,6 +1175,7 @@ fn recheck_created_file_edited_and_reapplied_is_not_deleted_on_undo() {
         mode: Mode::Undo,
         dry_run: false,
         json: false,
+        verbose: false,
     };
     assert_eq!(run_cmd(&undo, &env, "y\n").0, 0);
     assert!(
@@ -1241,6 +1261,7 @@ fn recheck_undo_checks_stored_path_parents_even_after_codex_home_changes() {
         mode: Mode::Undo,
         dry_run: false,
         json: false,
+        verbose: false,
     };
     let (code, _out, err) = run_cmd(&undo, &env, "y\n");
     assert_eq!(
@@ -1344,9 +1365,10 @@ fn finding_8_reapply_after_removing_one_rule_merges_manifest_for_full_undo() {
     assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
 
     // User adds their own rule and removes one Rusterm-added rule.
+    // #578: use Bash(git diff *) instead of removed Bash(git *).
     let mut claude = read_json(&claude_path(&env));
     let allow = claude["permissions"]["allow"].as_array_mut().unwrap();
-    allow.retain(|v| v.as_str() != Some("Bash(git *)"));
+    allow.retain(|v| v.as_str() != Some("Bash(git diff *)"));
     allow.push(Value::String("Bash(mid-edit *)".to_owned()));
     fs::write(
         claude_path(&env),
@@ -1354,7 +1376,7 @@ fn finding_8_reapply_after_removing_one_rule_merges_manifest_for_full_undo() {
     )
     .unwrap();
 
-    // Re-apply adds back only Bash(git *).
+    // Re-apply adds back only Bash(git diff *).
     assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
 
     // Undo must remove ALL rules Rusterm added across both runs, while keeping pre and mid-edit!
@@ -1363,6 +1385,7 @@ fn finding_8_reapply_after_removing_one_rule_merges_manifest_for_full_undo() {
         mode: Mode::Undo,
         dry_run: false,
         json: false,
+        verbose: false,
     };
     assert_eq!(run_cmd(&undo, &env, "y\n").0, 0);
     let after = strs(&read_json(&claude_path(&env))["permissions"]["allow"]);
@@ -1419,6 +1442,7 @@ fn finding_9_codex_undo_preserves_crlf_and_removes_added_header() {
         mode: Mode::Undo,
         dry_run: false,
         json: false,
+        verbose: false,
     };
     assert_eq!(run_cmd(&undo, &env, "y\n").0, 0);
     let after_undo = fs::read_to_string(codex_path(&env)).unwrap();
@@ -1438,6 +1462,7 @@ fn finding_10_json_write_mode_shows_plan_and_limits_before_prompt_and_undo_inclu
         mode: Mode::Apply,
         dry_run: false,
         json: true,
+        verbose: false,
     };
     // Decline right away: stderr must already have shown the preview and known limits before prompt!
     let (code, _out, err) = run_cmd(&opts, &env, "n\n");
@@ -1453,6 +1478,7 @@ fn finding_10_json_write_mode_shows_plan_and_limits_before_prompt_and_undo_inclu
         mode: Mode::Undo,
         dry_run: true,
         json: false,
+        verbose: false,
     };
     let (uc, uo, _) = run_cmd(&undo_text, &env, "");
     assert_eq!(uc, 0);
@@ -1467,6 +1493,7 @@ fn finding_10_json_write_mode_shows_plan_and_limits_before_prompt_and_undo_inclu
         mode: Mode::Undo,
         dry_run: true,
         json: true,
+        verbose: false,
     };
     let (ujc, ujo, _) = run_cmd(&undo_json, &env, "");
     assert_eq!(ujc, 0);
@@ -1535,6 +1562,7 @@ fn recheck_c_stale_manifest_entry_cleared_on_noop_undo_and_does_not_claim_user_r
         mode: Mode::Undo,
         dry_run: false,
         json: false,
+        verbose: false,
     };
     let (code, out, err) = run_cmd(&undo, &env, "y\n");
     assert_eq!(code, 0, "out={out}\nerr={err}");
@@ -1600,6 +1628,7 @@ fn recheck_c_second_codex_home_keeps_first_manifest_entry() {
         mode: Mode::Undo,
         dry_run: false,
         json: false,
+        verbose: false,
     };
     let (ucode, uout, uerr) = run_cmd(&undo, &env, "y\n");
     assert_eq!(ucode, 0, "out={uout}\nerr={uerr}");
@@ -1625,6 +1654,7 @@ fn recheck_c_codex_undo_works_without_codex_or_with_old_codex() {
         mode: Mode::Undo,
         dry_run: false,
         json: false,
+        verbose: false,
     };
     let (code, out, err) = run_cmd(&undo, &env, "y\n");
     assert_eq!(
@@ -1756,11 +1786,10 @@ fn split_simple_compound(line: &str) -> Option<Vec<String>> {
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'&' && i + 1 < bytes.len() && bytes[i + 1] == b'&' {
-            parts.push(cur.trim().to_owned());
-            cur.clear();
-            i += 2;
-        } else if bytes[i] == b'|' && i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+        if i + 1 < bytes.len()
+            && ((bytes[i] == b'&' && bytes[i + 1] == b'&')
+                || (bytes[i] == b'|' && bytes[i + 1] == b'|'))
+        {
             parts.push(cur.trim().to_owned());
             cur.clear();
             i += 2;
@@ -1981,84 +2010,396 @@ fn command_decision_table_578_covers_40_plus_commands_for_all_three_agents() {
     // "allow" | "ask" | "none"
     let cases: &[(&str, &str, &str, &str, &str)] = &[
         // --- Required forms from issue #578 ---
-        ("git -C . push --force", "none", "none", "none", "not allowed wholesale"),
-        ("rusterm tty -- sh", "ask", "ask", "ask", "starts any program"),
-        ("rusterm tab open --cmd x", "ask", "ask", "ask", "tab open with --cmd"),
-        ("rusterm tab open --cwd x --cmd y", "ask", "ask", "ask", "tab open with --cmd after --cwd"),
-        ("rusterm tab open --cwd x --cmd=y", "ask", "ask", "ask", "tab open with --cmd= form"),
-        ("rusterm tab open --cmd=y", "ask", "ask", "ask", "tab open with leading --cmd="),
-        ("rusterm tab open --cwd /tmp/w --agent claude", "allow", "ask", "ask", "safe tab open in Claude only"),
-        ("rusterm wt new feat --agent claude", "allow", "none", "none", "wt new in Claude only"),
-        ("rusterm tab send 1 hi", "ask", "ask", "ask", "types into another tab"),
-        ("rusterm setup permission", "ask", "ask", "ask", "changes permissions"),
+        (
+            "git -C . push --force",
+            "none",
+            "none",
+            "none",
+            "not allowed wholesale",
+        ),
+        (
+            "rusterm tty -- sh",
+            "ask",
+            "ask",
+            "ask",
+            "starts any program",
+        ),
+        (
+            "rusterm tab open --cmd x",
+            "ask",
+            "ask",
+            "ask",
+            "tab open with --cmd",
+        ),
+        (
+            "rusterm tab open --cwd x --cmd y",
+            "ask",
+            "ask",
+            "ask",
+            "tab open with --cmd after --cwd",
+        ),
+        (
+            "rusterm tab open --cwd x --cmd=y",
+            "ask",
+            "ask",
+            "ask",
+            "tab open with --cmd= form",
+        ),
+        (
+            "rusterm tab open --cmd=y",
+            "ask",
+            "ask",
+            "ask",
+            "tab open with leading --cmd=",
+        ),
+        (
+            "rusterm tab open --cwd /tmp/w --agent claude",
+            "allow",
+            "ask",
+            "ask",
+            "safe tab open in Claude only",
+        ),
+        (
+            "rusterm wt new feat --agent claude",
+            "allow",
+            "none",
+            "none",
+            "wt new in Claude only",
+        ),
+        (
+            "rusterm tab send 1 hi",
+            "ask",
+            "ask",
+            "ask",
+            "types into another tab",
+        ),
+        (
+            "rusterm setup permission",
+            "ask",
+            "ask",
+            "ask",
+            "changes permissions",
+        ),
         ("rusterm update", "ask", "ask", "ask", "installs update"),
         ("rusterm upgrade", "ask", "ask", "ask", "installs upgrade"),
         ("cargo test", "allow", "allow", "none", "no cargo in Codex"),
         ("cargo publish", "ask", "ask", "ask", "asks in all three"),
-        ("cargo +stable publish", "ask", "allow", "none", "NOT CAUGHT on agy (prefix limit)"),
-        ("gh api repos/o/r", "ask", "ask", "ask", "arbitrary GitHub API"),
+        (
+            "cargo +stable publish",
+            "ask",
+            "allow",
+            "none",
+            "NOT CAUGHT on agy (prefix limit)",
+        ),
+        (
+            "gh api repos/o/r",
+            "ask",
+            "ask",
+            "ask",
+            "arbitrary GitHub API",
+        ),
         // --- Safe rusterm commands (all agents) ---
-        ("rusterm msg send 1 hi", "allow", "allow", "allow", "queued message"),
+        (
+            "rusterm msg send 1 hi",
+            "allow",
+            "allow",
+            "allow",
+            "queued message",
+        ),
         ("rusterm ask", "allow", "allow", "allow", "question dialog"),
         ("rusterm help agent", "allow", "allow", "allow", "help text"),
-        ("rusterm inside", "allow", "allow", "allow", "detect managed tab"),
-        ("rusterm agent models", "allow", "allow", "allow", "list models"),
-        ("rusterm tab list --json", "allow", "allow", "allow", "list tabs"),
-        ("rusterm tab status 1 --json", "allow", "allow", "allow", "tab status"),
-        ("rusterm tab read 1 --lines 20", "allow", "allow", "allow", "read tab"),
-        ("rusterm tab wait 1", "allow", "allow", "allow", "wait snapshot"),
-        ("rusterm ws list --json", "allow", "allow", "allow", "list workspaces"),
-        ("rusterm ws discover", "allow", "allow", "allow", "discover workspaces"),
-        ("rusterm profile current --json", "allow", "allow", "allow", "current profile"),
+        (
+            "rusterm inside",
+            "allow",
+            "allow",
+            "allow",
+            "detect managed tab",
+        ),
+        (
+            "rusterm agent models",
+            "allow",
+            "allow",
+            "allow",
+            "list models",
+        ),
+        (
+            "rusterm tab list --json",
+            "allow",
+            "allow",
+            "allow",
+            "list tabs",
+        ),
+        (
+            "rusterm tab status 1 --json",
+            "allow",
+            "allow",
+            "allow",
+            "tab status",
+        ),
+        (
+            "rusterm tab read 1 --lines 20",
+            "allow",
+            "allow",
+            "allow",
+            "read tab",
+        ),
+        (
+            "rusterm tab wait 1",
+            "allow",
+            "allow",
+            "allow",
+            "wait snapshot",
+        ),
+        (
+            "rusterm ws list --json",
+            "allow",
+            "allow",
+            "allow",
+            "list workspaces",
+        ),
+        (
+            "rusterm ws discover",
+            "allow",
+            "allow",
+            "allow",
+            "discover workspaces",
+        ),
+        (
+            "rusterm profile current --json",
+            "allow",
+            "allow",
+            "allow",
+            "current profile",
+        ),
         // --- git reading & writing ---
-        ("git status --short", "allow", "allow", "none", "no git in Codex"),
-        ("git diff origin/main...HEAD", "allow", "allow", "none", "no git in Codex"),
-        ("git diff --output=/tmp/out", "ask", "allow", "none", "NOT CAUGHT on agy (prefix limit)"),
-        ("git diff --ext-diff HEAD", "ask", "allow", "none", "NOT CAUGHT on agy (prefix limit)"),
+        (
+            "git status --short",
+            "allow",
+            "allow",
+            "none",
+            "no git in Codex",
+        ),
+        (
+            "git diff origin/main...HEAD",
+            "allow",
+            "allow",
+            "none",
+            "no git in Codex",
+        ),
+        (
+            "git diff --output=/tmp/out",
+            "ask",
+            "allow",
+            "none",
+            "NOT CAUGHT on agy (prefix limit)",
+        ),
+        (
+            "git diff --ext-diff HEAD",
+            "ask",
+            "allow",
+            "none",
+            "NOT CAUGHT on agy (prefix limit)",
+        ),
         ("git log -n 5", "allow", "allow", "none", "no git in Codex"),
-        ("git log --output=/tmp/out", "ask", "allow", "none", "NOT CAUGHT on agy (prefix limit)"),
+        (
+            "git log --output=/tmp/out",
+            "ask",
+            "allow",
+            "none",
+            "NOT CAUGHT on agy (prefix limit)",
+        ),
         ("git show HEAD", "allow", "allow", "none", "no git in Codex"),
-        ("git grep foo src/", "allow", "none", "none", "left out of agy because of -O"),
-        ("git grep -O sh foo", "ask", "none", "none", "pager exec asks in Claude, absent in agy"),
-        ("git ls-remote origin", "allow", "none", "none", "left out of agy because of --upload-pack"),
-        ("git ls-remote --upload-pack=sh origin", "ask", "none", "none", "exec asks in Claude"),
-        ("git fetch origin", "allow", "allow", "none", "fetch allowed"),
-        ("git fetch --upload-pack=sh origin", "ask", "allow", "none", "NOT CAUGHT on agy (prefix limit)"),
-        ("git branch --show-current", "allow", "allow", "none", "current branch"),
-        ("git worktree list", "allow", "allow", "none", "list worktrees"),
+        (
+            "git grep foo src/",
+            "allow",
+            "none",
+            "none",
+            "left out of agy because of -O",
+        ),
+        (
+            "git grep -O sh foo",
+            "ask",
+            "none",
+            "none",
+            "pager exec asks in Claude, absent in agy",
+        ),
+        (
+            "git ls-remote origin",
+            "allow",
+            "none",
+            "none",
+            "left out of agy because of --upload-pack",
+        ),
+        (
+            "git ls-remote --upload-pack=sh origin",
+            "ask",
+            "none",
+            "none",
+            "exec asks in Claude",
+        ),
+        (
+            "git fetch origin",
+            "allow",
+            "allow",
+            "none",
+            "fetch allowed",
+        ),
+        (
+            "git fetch --upload-pack=sh origin",
+            "ask",
+            "allow",
+            "none",
+            "NOT CAUGHT on agy (prefix limit)",
+        ),
+        (
+            "git branch --show-current",
+            "allow",
+            "allow",
+            "none",
+            "current branch",
+        ),
+        (
+            "git worktree list",
+            "allow",
+            "allow",
+            "none",
+            "list worktrees",
+        ),
         ("git remote -v", "allow", "allow", "none", "list remotes"),
-        ("git remote -v update", "none", "allow", "none", "NOT CAUGHT on agy (prefix limit)"),
+        (
+            "git remote -v update",
+            "none",
+            "allow",
+            "none",
+            "NOT CAUGHT on agy (prefix limit)",
+        ),
         ("git add src/lib.rs", "allow", "allow", "none", "stage file"),
         ("git commit -m msg", "allow", "allow", "none", "commit"),
-        ("git push origin feat", "allow", "allow", "none", "normal push"),
-        ("git push origin feat --force", "ask", "allow", "none", "NOT CAUGHT on agy (prefix limit)"),
-        ("git push --force origin feat", "ask", "ask", "ask", "leading --force"),
-        ("git checkout main", "none", "none", "none", "left out on purpose"),
-        ("git reset --hard HEAD~1", "ask", "ask", "ask", "ask in all three"),
+        (
+            "git push origin feat",
+            "allow",
+            "allow",
+            "none",
+            "normal push",
+        ),
+        (
+            "git push origin feat --force",
+            "ask",
+            "allow",
+            "none",
+            "NOT CAUGHT on agy (prefix limit)",
+        ),
+        (
+            "git push --force origin feat",
+            "ask",
+            "ask",
+            "ask",
+            "leading --force",
+        ),
+        (
+            "git checkout main",
+            "none",
+            "none",
+            "none",
+            "left out on purpose",
+        ),
+        (
+            "git reset --hard HEAD~1",
+            "ask",
+            "ask",
+            "ask",
+            "ask in all three",
+        ),
         // --- gh reading & writing ---
         ("gh pr view 1", "allow", "allow", "allow", "read PR"),
         ("gh pr list", "allow", "allow", "allow", "list PRs"),
         ("gh pr diff 1", "allow", "allow", "allow", "PR diff"),
         ("gh pr checks 1", "allow", "allow", "allow", "PR checks"),
         ("gh pr status", "allow", "allow", "allow", "PR status"),
-        ("gh pr create --draft", "allow", "allow", "none", "PR write not in Codex"),
+        (
+            "gh pr create --draft",
+            "allow",
+            "allow",
+            "none",
+            "PR write not in Codex",
+        ),
         ("gh pr merge 1", "ask", "ask", "ask", "ask in all three"),
         ("gh issue view 1", "allow", "allow", "allow", "read issue"),
-        ("gh issue comment 1 --body hi", "allow", "allow", "none", "issue write not in Codex"),
+        (
+            "gh issue comment 1 --body hi",
+            "allow",
+            "allow",
+            "none",
+            "issue write not in Codex",
+        ),
         ("gh run view 1", "allow", "allow", "allow", "read run"),
         ("gh run cancel 1", "none", "none", "none", "not allowed"),
         ("gh repo view o/r", "allow", "allow", "allow", "read repo"),
-        ("gh release list", "allow", "allow", "allow", "list releases"),
-        ("gh release create v1", "ask", "ask", "ask", "ask in all three"),
+        (
+            "gh release list",
+            "allow",
+            "allow",
+            "allow",
+            "list releases",
+        ),
+        (
+            "gh release create v1",
+            "ask",
+            "ask",
+            "ask",
+            "ask in all three",
+        ),
         // --- Scripts ---
-        ("./scripts/ci-docs.sh", "allow", "allow", "none", "no scripts in Codex"),
-        ("./scripts/bundle-app.sh", "ask", "ask", "ask", "asks in all three"),
+        (
+            "./scripts/ci-docs.sh",
+            "allow",
+            "allow",
+            "none",
+            "no scripts in Codex",
+        ),
+        (
+            "./scripts/bundle-app.sh",
+            "ask",
+            "ask",
+            "ask",
+            "asks in all three",
+        ),
         // --- Compound, redirect, full path, env wrapper ---
-        ("git status && git diff", "allow", "none", "none", "Claude splits &&; agy/Codex no git"),
-        ("rusterm tab list && rusterm tab send 1 hi", "ask", "none", "ask", "ask beats allow in split"),
-        ("gh pr view 1 > /tmp/out", "none", "none", "none", "redirect prevents rule match"),
-        ("/usr/bin/git status", "none", "none", "none", "full path not matched"),
-        ("env git status", "none", "none", "none", "env wrapper not matched"),
+        (
+            "git status && git diff",
+            "allow",
+            "none",
+            "none",
+            "Claude splits &&; agy/Codex no git",
+        ),
+        (
+            "rusterm tab list && rusterm tab send 1 hi",
+            "ask",
+            "none",
+            "ask",
+            "ask beats allow in split",
+        ),
+        (
+            "gh pr view 1 > /tmp/out",
+            "none",
+            "none",
+            "none",
+            "redirect prevents rule match",
+        ),
+        (
+            "/usr/bin/git status",
+            "none",
+            "none",
+            "none",
+            "full path not matched",
+        ),
+        (
+            "env git status",
+            "none",
+            "none",
+            "none",
+            "env wrapper not matched",
+        ),
     ];
     assert!(cases.len() >= 40);
 
@@ -2130,21 +2471,53 @@ fn upgrade_from_546_fixtures_reaches_exact_new_lists_noop_twice_and_undoes_clean
     let (code, out, err) = run_cmd(&apply_opts(), &env, "y\n");
     assert_eq!(code, 0, "out={out}\nerr={err}");
     // Preview must show both additions and removals.
-    assert!(out.contains('-'), "upgrade output must show removals: {out}");
+    assert!(
+        out.contains('-'),
+        "upgrade output must show removals: {out}"
+    );
 
-    // Exact new lists for all three agents.
+    // Exact new rule sets for all three agents (order of kept overlapping rules
+    // is preserved, new rules are appended, and no duplicates exist).
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
     let claude = read_json(&claude_path(&env));
-    assert_eq!(strs(&claude["permissions"]["allow"]), claude_allow_rules());
-    assert_eq!(strs(&claude["permissions"]["ask"]), claude_ask_rules());
+    assert_eq!(
+        sorted(strs(&claude["permissions"]["allow"])),
+        sorted(claude_allow_rules())
+    );
+    assert_eq!(
+        sorted(strs(&claude["permissions"]["ask"])),
+        sorted(claude_ask_rules())
+    );
+    assert_eq!(
+        strs(&claude["permissions"]["allow"]).len(),
+        claude_allow_rules().len()
+    );
 
     let agy = read_json(&agy_path(&env));
-    assert_eq!(strs(&agy["permissions"]["allow"]), agy_allow_rules());
-    assert_eq!(strs(&agy["permissions"]["ask"]), agy_ask_rules());
-
     assert_eq!(
-        fs::read_to_string(codex_path(&env)).unwrap(),
-        codex_rules_text()
+        sorted(strs(&agy["permissions"]["allow"])),
+        sorted(agy_allow_rules())
     );
+    assert_eq!(
+        sorted(strs(&agy["permissions"]["ask"])),
+        sorted(agy_ask_rules())
+    );
+
+    let codex_after: Vec<String> = fs::read_to_string(codex_path(&env))
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with("prefix_rule("))
+        .map(str::to_owned)
+        .collect();
+    let codex_want: Vec<String> = codex_rules_text()
+        .lines()
+        .filter(|l| l.starts_with("prefix_rule("))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(sorted(codex_after), sorted(codex_want));
 
     // Manifest has version >= 2.
     let manifest = read_json(&env.home.join(".rusterm/setup-permission.json"));
@@ -2163,6 +2536,7 @@ fn upgrade_from_546_fixtures_reaches_exact_new_lists_noop_twice_and_undoes_clean
         mode: Mode::Undo,
         dry_run: false,
         json: false,
+        verbose: false,
     };
     let (ucode, uout, uerr) = run_cmd(&undo, &env, "y\n");
     assert_eq!(ucode, 0, "out={uout}\nerr={uerr}");
@@ -2234,6 +2608,7 @@ fn upgrade_preserves_own_old_rule_added_later_removed_rule_and_deny_ask() {
         mode: Mode::Undo,
         dry_run: false,
         json: false,
+        verbose: false,
     };
     let (ucode, uout, uerr) = run_cmd(&undo, &env, "y\n");
     assert_eq!(ucode, 0, "out={uout}\nerr={uerr}");
@@ -2259,12 +2634,27 @@ fn upgrade_error_in_second_file_keeps_other_files_and_record_consistent() {
     assert_eq!(code, 1, "failed second file must exit 1; err={err}");
     assert_eq!(fs::read_to_string(agy_path(&env)).unwrap(), bad_agy);
 
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
     let claude = read_json(&claude_path(&env));
-    assert_eq!(strs(&claude["permissions"]["allow"]), claude_allow_rules());
     assert_eq!(
-        fs::read_to_string(codex_path(&env)).unwrap(),
-        codex_rules_text()
+        sorted(strs(&claude["permissions"]["allow"])),
+        sorted(claude_allow_rules())
     );
+    let codex_after: Vec<String> = fs::read_to_string(codex_path(&env))
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with("prefix_rule("))
+        .map(str::to_owned)
+        .collect();
+    let codex_want: Vec<String> = codex_rules_text()
+        .lines()
+        .filter(|l| l.starts_with("prefix_rule("))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(sorted(codex_after), sorted(codex_want));
 
     // Manifest still records agy's old entries untouched while claude & codex are updated.
     let manifest = read_json(&env.home.join(".rusterm/setup-permission.json"));
@@ -2286,11 +2676,7 @@ fn check_reports_plain_words_wider_rules_json_verbose_and_exit_codes_without_wri
     let env = make_env(&root, &["claude", "agy", "codex"]);
 
     // 1. Missing -> exit 1, writes nothing.
-    let check_opts = parse(&[
-        "permission".to_owned(),
-        "--check".to_owned(),
-    ])
-    .unwrap();
+    let check_opts = parse(&["permission".to_owned(), "--check".to_owned()]).unwrap();
     let (code_missing, out_missing, _err) = run_cmd(&check_opts, &env, "");
     assert_eq!(code_missing, 1);
     assert!(
@@ -2381,4 +2767,71 @@ fn check_reports_plain_words_wider_rules_json_verbose_and_exit_codes_without_wri
         .iter()
         .any(|r| r.as_str() == Some("Bash(gh *)")));
     assert_eq!(fs::read_to_string(claude_path(&env)).unwrap(), before_bytes);
+}
+
+#[test]
+fn upgrade_with_two_codex_homes_upgrades_and_undoes_both() {
+    let root = fresh_root("upgrade-two-codex");
+    let mut env = load_546_home(&root);
+    let codex_a = env.codex_home.clone();
+    let codex_b = root.join("codex-b");
+
+    // Copy the #546 fixture into a second CODEX_HOME and record it in the unversioned manifest.
+    fs::create_dir_all(codex_b.join("rules")).unwrap();
+    let fx = fixture_dir_546();
+    fs::copy(
+        fx.join("codex_rusterm.rules"),
+        codex_b.join("rules/rusterm.rules"),
+    )
+    .unwrap();
+    let manifest_path = env.home.join(".rusterm/setup-permission.json");
+    let mut manifest = read_json(&manifest_path);
+    let mut entry_b = manifest["entries"]["codex"].clone();
+    let path_b = codex_b.join("rules/rusterm.rules");
+    entry_b["path"] = Value::String(path_b.to_string_lossy().into_owned());
+    entry_b["base_dir"] = Value::String(codex_b.to_string_lossy().into_owned());
+    let key_b = format!("codex:{}", path_b.to_string_lossy());
+    manifest["entries"][key_b] = entry_b;
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // Upgrade codex_a then codex_b.
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+    env.codex_home = codex_b.clone();
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    let codex_want: Vec<String> = codex_rules_text()
+        .lines()
+        .filter(|l| l.starts_with("prefix_rule("))
+        .map(str::to_owned)
+        .collect();
+    for dir in [&codex_a, &codex_b] {
+        let got: Vec<String> = fs::read_to_string(dir.join("rules/rusterm.rules"))
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("prefix_rule("))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(sorted(got), sorted(codex_want.clone()));
+    }
+
+    // Undo removes both files and clears manifest.
+    let undo = Options {
+        agent: None,
+        mode: Mode::Undo,
+        dry_run: false,
+        json: false,
+        verbose: false,
+    };
+    assert_eq!(run_cmd(&undo, &env, "y\n").0, 0);
+    assert!(!codex_a.join("rules/rusterm.rules").exists());
+    assert!(!codex_b.join("rules/rusterm.rules").exists());
+    assert!(!manifest_path.exists());
 }

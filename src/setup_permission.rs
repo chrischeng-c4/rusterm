@@ -56,21 +56,37 @@ const CODEX_ENV_VARS: &[&str] = &[
 
 const AGENT_BINARIES: &[&str] = &["claude", "agy", "antigravity", "codex"];
 
+/// Policy version stored in `setup-permission.json`.
+/// Records without `version` are treated as version `1` (#546).
+pub const POLICY_VERSION: u32 = 2;
+
 /// Known limits stated in both human and JSON output (`docs/setup-permission.md`).
 pub const KNOWN_LIMITS: &[&str] = &[
-    "An allowed command of Codex runs outside of its sandbox.",
-    "agy and Codex compare the start of a command, so trailing flags (`git push origin x --force`), single-tag pushes (`refs/tags/...`, `tag ...`), `--force-with-lease=<value>`, and `cargo +<toolchain> publish` are not caught there.",
     concat!(
-        "`",
+        "An allowed command of Codex runs outside of its sandbox; Codex therefore allows only safe ",
         crate::names::cli!(),
-        " tty` and `",
+        " commands and read-only gh commands (no git, cargo, scripts, or gh writes)."
+    ),
+    "agy compares only the start of a command, so trailing flags (`git push origin x --force`), single-tag pushes (`refs/tags/...`, `tag ...`), `--force-with-lease=<value>`, `cargo +<toolchain> publish`, `git diff`/`log`/`show` `--output` and `--ext-diff`, `git fetch --upload-pack`, `git push --exec`/`--receive-pack`, and `git remote -v update` are not caught there.",
+    concat!(
+        "Joined commands with redirects, full paths, or wrappers like `env git ...` do not match rules; keep ",
         crate::names::cli!(),
-        " tab open --cmd` can start any program, so an allowed `",
-        crate::names::cli!(),
-        "` goes around the list. They stay allowed in the first version."
+        ", gh, and git push as plain standalone commands."
     ),
     "The rules guard against mistakes. They are not a security boundary.",
     "Tabs of agy and Codex have to be started again.",
+];
+
+const ALL_AGENTS: &[Agent] = &[Agent::Claude, Agent::Agy, Agent::Codex];
+const CLAUDE_AGY: &[Agent] = &[Agent::Claude, Agent::Agy];
+const AGY_CODEX: &[Agent] = &[Agent::Agy, Agent::Codex];
+const CLAUDE_ONLY: &[Agent] = &[Agent::Claude];
+
+/// Shells, interpreters, and command wrappers that must never appear in the policy
+/// and count as wider rules when added by a user.
+const FORBIDDEN_PROGRAMS: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "dash", "python", "python3", "node", "ruby", "perl", "xargs",
+    "find", "env", "exec", "sudo", "eval",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,142 +99,945 @@ pub enum Decision {
 pub struct Rule {
     pub tokens: &'static [&'static str],
     pub decision: Decision,
+    /// Agents this rule applies to.
+    pub agents: &'static [Agent],
+    /// Plain-word description shown in `--check` (single source with the rule).
+    pub summary: &'static str,
+    /// Emit exact `Bash(<joined>)` in Claude Code.
+    pub claude_exact: bool,
+    /// Emit `Bash(<joined> *)` in Claude Code.
+    pub claude_glob: bool,
     /// Extra Claude Code glob patterns matching flags after positional args.
     /// `agy` and Codex only compare command prefixes.
     pub claude_extra: &'static [&'static str],
     pub reason: &'static str,
 }
 
-/// Single canonical permission policy shared across Claude Code, `agy`, and Codex.
+/// Single canonical permission policy across Claude Code, `agy`, and Codex (#578).
 const POLICY: &[Rule] = &[
-    // --- Allow while iterating ---
+    // --- Allowed, all agents (safe rusterm + read-only gh) ---
     Rule {
-        tokens: &[CLI],
+        tokens: &[CLI, "msg"],
         decision: Decision::Allow,
-        claude_extra: &[],
-        reason: concat!(
-            crate::names::app!(),
-            " CLI (ask rules override update/upgrade)"
+        agents: ALL_AGENTS,
+        summary: concat!(
+            crate::names::cli!(),
+            " messages (send, queue, next, history, withdraw)"
         ),
+        claude_exact: false,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Send and manage queued messages between tabs",
     },
     Rule {
-        tokens: &["cargo"],
+        tokens: &[CLI, "ask"],
         decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: concat!(crate::names::cli!(), " ask dialog"),
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
-        reason: "All Cargo subcommands except publish (ask rules override publish)",
+        reason: "Ask the user a question below the terminal",
     },
     Rule {
-        tokens: &["git"],
+        tokens: &[CLI, "help"],
         decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: concat!(crate::names::cli!(), " help"),
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
-        reason: "Git commands including normal push (ask rules override tags, force push, mirror, prune, delete)",
+        reason: "Read CLI help",
     },
     Rule {
-        tokens: &["gh", "pr"],
+        tokens: &[CLI, "inside"],
         decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: concat!(crate::names::cli!(), " tab detection (inside)"),
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
-        reason: "GitHub pull request commands (ask rules override merge and close)",
+        reason: "Check whether running inside a managed tab",
     },
     Rule {
-        tokens: &["gh", "issue"],
+        tokens: &[CLI, "agent", "models"],
         decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "list agent models",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
-        reason: "GitHub issue commands (ask rules override close/delete)",
+        reason: "List available agent models",
+    },
+    Rule {
+        tokens: &[CLI, "tab", "list"],
+        decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read tab list, status, output, and wait snapshots",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "List tabs",
+    },
+    Rule {
+        tokens: &[CLI, "tab", "status"],
+        decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read tab list, status, output, and wait snapshots",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Read tab status",
+    },
+    Rule {
+        tokens: &[CLI, "tab", "read"],
+        decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read tab list, status, output, and wait snapshots",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Read tab terminal output",
+    },
+    Rule {
+        tokens: &[CLI, "tab", "wait"],
+        decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read tab list, status, output, and wait snapshots",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Wait/snapshot tab state",
+    },
+    Rule {
+        tokens: &[CLI, "ws", "list"],
+        decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "list and discover workspaces",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "List workspaces",
+    },
+    Rule {
+        tokens: &[CLI, "ws", "discover"],
+        decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "list and discover workspaces",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Discover workspaces",
+    },
+    Rule {
+        tokens: &[CLI, "profile", "current"],
+        decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read current profile",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Read current profile",
+    },
+    Rule {
+        tokens: &["gh", "pr", "view"],
+        decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read GitHub pull requests, issues, runs, releases, repo, and search",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "View a pull request",
+    },
+    Rule {
+        tokens: &["gh", "pr", "list"],
+        decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read GitHub pull requests, issues, runs, releases, repo, and search",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "List pull requests",
+    },
+    Rule {
+        tokens: &["gh", "pr", "diff"],
+        decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read GitHub pull requests, issues, runs, releases, repo, and search",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "View a pull request diff",
+    },
+    Rule {
+        tokens: &["gh", "pr", "checks"],
+        decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read GitHub pull requests, issues, runs, releases, repo, and search",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Read pull request checks",
+    },
+    Rule {
+        tokens: &["gh", "pr", "status"],
+        decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read GitHub pull requests, issues, runs, releases, repo, and search",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Read pull request status",
+    },
+    Rule {
+        tokens: &["gh", "issue", "view"],
+        decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read GitHub pull requests, issues, runs, releases, repo, and search",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "View an issue",
+    },
+    Rule {
+        tokens: &["gh", "issue", "list"],
+        decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read GitHub pull requests, issues, runs, releases, repo, and search",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "List issues",
+    },
+    Rule {
+        tokens: &["gh", "issue", "status"],
+        decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read GitHub pull requests, issues, runs, releases, repo, and search",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Read issue status",
     },
     Rule {
         tokens: &["gh", "run", "view"],
         decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read GitHub pull requests, issues, runs, releases, repo, and search",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "View a GitHub Actions run",
     },
     Rule {
         tokens: &["gh", "run", "list"],
         decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read GitHub pull requests, issues, runs, releases, repo, and search",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "List GitHub Actions runs",
     },
     Rule {
         tokens: &["gh", "run", "watch"],
         decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read GitHub pull requests, issues, runs, releases, repo, and search",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Watch a GitHub Actions run",
     },
     Rule {
         tokens: &["gh", "search"],
         decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read GitHub pull requests, issues, runs, releases, repo, and search",
+        claude_exact: false,
+        claude_glob: true,
         claude_extra: &[],
-        reason: "GitHub search",
+        reason: "Search GitHub",
     },
     Rule {
         tokens: &["gh", "release", "list"],
         decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read GitHub pull requests, issues, runs, releases, repo, and search",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "List GitHub releases",
     },
     Rule {
         tokens: &["gh", "release", "view"],
         decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read GitHub pull requests, issues, runs, releases, repo, and search",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "View a GitHub release",
     },
     Rule {
+        tokens: &["gh", "repo", "view"],
+        decision: Decision::Allow,
+        agents: ALL_AGENTS,
+        summary: "read GitHub pull requests, issues, runs, releases, repo, and search",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "View a GitHub repository",
+    },
+    // --- Allowed, Claude Code and agy only (NOT Codex) ---
+    Rule {
+        tokens: &["git", "status"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "read git history, diffs, status, refs, and worktrees",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Show working tree status",
+    },
+    Rule {
+        tokens: &["git", "diff"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "read git history, diffs, status, refs, and worktrees",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Show git diffs",
+    },
+    Rule {
+        tokens: &["git", "log"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "read git history, diffs, status, refs, and worktrees",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Show commit logs",
+    },
+    Rule {
+        tokens: &["git", "show"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "read git history, diffs, status, refs, and worktrees",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Show git objects",
+    },
+    Rule {
+        tokens: &["git", "rev-parse"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "read git history, diffs, status, refs, and worktrees",
+        claude_exact: false,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Resolve git revisions and paths",
+    },
+    Rule {
+        tokens: &["git", "ls-files"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "read git history, diffs, status, refs, and worktrees",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "List tracked files",
+    },
+    Rule {
+        tokens: &["git", "ls-tree"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "read git history, diffs, status, refs, and worktrees",
+        claude_exact: false,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "List tree contents",
+    },
+    // Left out of agy because `-O` / `--open-files-in-pager` runs arbitrary programs.
+    Rule {
+        tokens: &["git", "grep"],
+        decision: Decision::Allow,
+        agents: CLAUDE_ONLY,
+        summary: "read git history, diffs, status, refs, and worktrees",
+        claude_exact: false,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Search tracked files (Claude asks for -O/--open-files-in-pager/--textconv)",
+    },
+    // Left out of agy because `--upload-pack` runs arbitrary programs.
+    Rule {
+        tokens: &["git", "ls-remote"],
+        decision: Decision::Allow,
+        agents: CLAUDE_ONLY,
+        summary: "read git history, diffs, status, refs, and worktrees",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "List remote refs (Claude asks for --upload-pack)",
+    },
+    Rule {
+        tokens: &["git", "blame"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "read git history, diffs, status, refs, and worktrees",
+        claude_exact: false,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Show line blame",
+    },
+    Rule {
+        tokens: &["git", "merge-base"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "read git history, diffs, status, refs, and worktrees",
+        claude_exact: false,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Find common ancestors",
+    },
+    Rule {
+        tokens: &["git", "describe"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "read git history, diffs, status, refs, and worktrees",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Describe commits relative to tags",
+    },
+    Rule {
+        tokens: &["git", "cat-file"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "read git history, diffs, status, refs, and worktrees",
+        claude_exact: false,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Inspect git objects",
+    },
+    Rule {
+        tokens: &["git", "shortlog"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "read git history, diffs, status, refs, and worktrees",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Summarize git log",
+    },
+    Rule {
+        tokens: &["git", "branch", "--show-current"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "read git history, diffs, status, refs, and worktrees",
+        claude_exact: true,
+        claude_glob: false,
+        claude_extra: &[],
+        reason: "Show current branch name",
+    },
+    Rule {
+        tokens: &["git", "worktree", "list"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "read git history, diffs, status, refs, and worktrees",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "List git worktrees",
+    },
+    Rule {
+        tokens: &["git", "remote", "-v"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "read git history, diffs, status, refs, and worktrees",
+        claude_exact: true,
+        claude_glob: false,
+        claude_extra: &[],
+        reason: "List git remotes",
+    },
+    Rule {
+        tokens: &["git", "add"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "stage, commit, fetch, and normal git push",
+        claude_exact: false,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Stage files",
+    },
+    Rule {
+        tokens: &["git", "commit"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "stage, commit, fetch, and normal git push",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Create a commit",
+    },
+    Rule {
+        tokens: &["git", "fetch"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "stage, commit, fetch, and normal git push",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Fetch remote refs",
+    },
+    Rule {
+        tokens: &["git", "push"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "stage, commit, fetch, and normal git push",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Normal push (ask rules override tags, force push, mirror, prune, delete)",
+    },
+    Rule {
+        tokens: &["gh", "pr", "create"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "create, edit, comment on, and ready pull requests and issues",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Create a pull request",
+    },
+    Rule {
+        tokens: &["gh", "pr", "edit"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "create, edit, comment on, and ready pull requests and issues",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Edit a pull request",
+    },
+    Rule {
+        tokens: &["gh", "pr", "comment"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "create, edit, comment on, and ready pull requests and issues",
+        claude_exact: false,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Comment on a pull request",
+    },
+    Rule {
+        tokens: &["gh", "pr", "ready"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "create, edit, comment on, and ready pull requests and issues",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Mark a pull request ready for review",
+    },
+    Rule {
+        tokens: &["gh", "issue", "comment"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "create, edit, comment on, and ready pull requests and issues",
+        claude_exact: false,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Comment on an issue",
+    },
+    Rule {
+        tokens: &["gh", "issue", "create"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "create, edit, comment on, and ready pull requests and issues",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Create an issue",
+    },
+    Rule {
+        tokens: &["gh", "issue", "edit"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "create, edit, comment on, and ready pull requests and issues",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Edit an issue",
+    },
+    Rule {
         tokens: &["./scripts/ci-docs.sh"],
         decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "repository check scripts (./scripts/ci-*, check-*, release-check, test-part)",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Repository docs check script",
     },
     Rule {
         tokens: &["./scripts/ci-files.sh"],
         decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "repository check scripts (./scripts/ci-*, check-*, release-check, test-part)",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Repository file classification check script",
     },
     Rule {
         tokens: &["./scripts/ci-gate.sh"],
         decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "repository check scripts (./scripts/ci-*, check-*, release-check, test-part)",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Repository CI gate script",
     },
     Rule {
         tokens: &["./scripts/ci-names.sh"],
         decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "repository check scripts (./scripts/ci-*, check-*, release-check, test-part)",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Repository naming check script",
     },
     Rule {
         tokens: &["./scripts/check-app.sh"],
         decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "repository check scripts (./scripts/ci-*, check-*, release-check, test-part)",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Repository app check script",
     },
     Rule {
         tokens: &["./scripts/check-dmg.sh"],
         decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "repository check scripts (./scripts/ci-*, check-*, release-check, test-part)",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Repository DMG check script",
     },
     Rule {
         tokens: &["./scripts/release-check.sh"],
         decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "repository check scripts (./scripts/ci-*, check-*, release-check, test-part)",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Repository release check script",
     },
     Rule {
         tokens: &["./scripts/test-part.sh"],
         decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "repository check scripts (./scripts/ci-*, check-*, release-check, test-part)",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Repository test runner script",
     },
-    // --- Ask first (beats allow in all three agents) ---
+    Rule {
+        tokens: &["cargo"],
+        decision: Decision::Allow,
+        agents: CLAUDE_AGY,
+        summary: "cargo commands except publish",
+        claude_exact: false,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "All Cargo subcommands except publish (ask rules override publish)",
+    },
+    // --- Allowed, Claude Code only ---
+    Rule {
+        tokens: &[CLI, "wt", "new"],
+        decision: Decision::Allow,
+        agents: CLAUDE_ONLY,
+        summary: "open worktrees and tabs without --cmd",
+        claude_exact: false,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Create a worktree and open a tab",
+    },
+    Rule {
+        tokens: &[CLI, "tab", "open"],
+        decision: Decision::Allow,
+        agents: CLAUDE_ONLY,
+        summary: "open worktrees and tabs without --cmd",
+        claude_exact: false,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Open a tab (ask rules override --cmd)",
+    },
+    // --- Ask first, all agents (beats allow in all three agents) ---
+    Rule {
+        tokens: &[CLI, "tty"],
+        decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: concat!(
+            crate::names::cli!(),
+            " tty, tab send, setup, update, and upgrade"
+        ),
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Starting an arbitrary foreground command in a tab",
+    },
+    Rule {
+        tokens: &[CLI, "tab", "send"],
+        decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: concat!(
+            crate::names::cli!(),
+            " tty, tab send, setup, update, and upgrade"
+        ),
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Typing directly into another tab",
+    },
+    Rule {
+        tokens: &[CLI, "setup"],
+        decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: concat!(
+            crate::names::cli!(),
+            " tty, tab send, setup, update, and upgrade"
+        ),
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: concat!("Changing ", crate::names::app!(), " setup or permissions"),
+    },
+    Rule {
+        tokens: &["gh", "api"],
+        decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "raw GitHub API calls (gh api)",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[],
+        reason: "Arbitrary GitHub API requests",
+    },
+    // --- Ask first, agy and Codex only (prefix match cannot catch --cmd) ---
+    Rule {
+        tokens: &[CLI, "tab", "open"],
+        decision: Decision::Ask,
+        agents: AGY_CODEX,
+        summary: concat!(crate::names::cli!(), " tab open (may carry --cmd)"),
+        claude_exact: false,
+        claude_glob: false,
+        claude_extra: &[],
+        reason: "Opening a tab may pass --cmd to run any command",
+    },
+    // --- Ask first, Claude Code only (flag forms inside allowed commands) ---
+    Rule {
+        tokens: &[CLI, "tab", "open", "--cmd"],
+        decision: Decision::Ask,
+        agents: CLAUDE_ONLY,
+        summary: concat!(crate::names::cli!(), " tab open with --cmd"),
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[
+            concat!(crate::names::cli!(), " tab open --cmd=*"),
+            concat!(crate::names::cli!(), " tab open * --cmd"),
+            concat!(crate::names::cli!(), " tab open * --cmd *"),
+            concat!(crate::names::cli!(), " tab open * --cmd=*"),
+        ],
+        reason: "Opening a tab with --cmd runs an arbitrary command",
+    },
+    Rule {
+        tokens: &["git", "grep", "-O"],
+        decision: Decision::Ask,
+        agents: CLAUDE_ONLY,
+        summary: "git commands with flags that write files or run programs",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[
+            "git grep -O*",
+            "git grep * -O",
+            "git grep * -O*",
+            "git grep --open-files-in-pager",
+            "git grep --open-files-in-pager *",
+            "git grep --open-files-in-pager=*",
+            "git grep * --open-files-in-pager",
+            "git grep * --open-files-in-pager=*",
+            "git grep --textconv",
+            "git grep --textconv *",
+            "git grep * --textconv",
+            "git grep * --textconv *",
+        ],
+        reason: "git grep with -O/--open-files-in-pager/--textconv can execute commands",
+    },
+    Rule {
+        tokens: &["git", "diff", "--output"],
+        decision: Decision::Ask,
+        agents: CLAUDE_ONLY,
+        summary: "git commands with flags that write files or run programs",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[
+            "git diff --output=*",
+            "git diff * --output",
+            "git diff * --output *",
+            "git diff * --output=*",
+            "git diff --ext-diff",
+            "git diff --ext-diff *",
+            "git diff * --ext-diff",
+            "git diff * --ext-diff *",
+            "git diff --textconv",
+            "git diff --textconv *",
+            "git diff * --textconv",
+            "git diff * --textconv *",
+        ],
+        reason: "git diff with --output/--ext-diff/--textconv can write files or run commands",
+    },
+    Rule {
+        tokens: &["git", "log", "--output"],
+        decision: Decision::Ask,
+        agents: CLAUDE_ONLY,
+        summary: "git commands with flags that write files or run programs",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[
+            "git log --output=*",
+            "git log * --output",
+            "git log * --output *",
+            "git log * --output=*",
+            "git log --ext-diff",
+            "git log --ext-diff *",
+            "git log * --ext-diff",
+            "git log * --ext-diff *",
+            "git log --textconv",
+            "git log --textconv *",
+            "git log * --textconv",
+            "git log * --textconv *",
+        ],
+        reason: "git log with --output/--ext-diff/--textconv can write files or run commands",
+    },
+    Rule {
+        tokens: &["git", "show", "--output"],
+        decision: Decision::Ask,
+        agents: CLAUDE_ONLY,
+        summary: "git commands with flags that write files or run programs",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[
+            "git show --output=*",
+            "git show * --output",
+            "git show * --output *",
+            "git show * --output=*",
+            "git show --ext-diff",
+            "git show --ext-diff *",
+            "git show * --ext-diff",
+            "git show * --ext-diff *",
+            "git show --textconv",
+            "git show --textconv *",
+            "git show * --textconv",
+            "git show * --textconv *",
+        ],
+        reason: "git show with --output/--ext-diff/--textconv can write files or run commands",
+    },
+    Rule {
+        tokens: &["git", "ls-remote", "--upload-pack"],
+        decision: Decision::Ask,
+        agents: CLAUDE_ONLY,
+        summary: "git commands with flags that write files or run programs",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[
+            "git ls-remote --upload-pack=*",
+            "git ls-remote * --upload-pack",
+            "git ls-remote * --upload-pack *",
+            "git ls-remote * --upload-pack=*",
+        ],
+        reason: "git ls-remote --upload-pack can execute arbitrary programs",
+    },
+    Rule {
+        tokens: &["git", "fetch", "--upload-pack"],
+        decision: Decision::Ask,
+        agents: CLAUDE_ONLY,
+        summary: "git commands with flags that write files or run programs",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[
+            "git fetch --upload-pack=*",
+            "git fetch * --upload-pack",
+            "git fetch * --upload-pack *",
+            "git fetch * --upload-pack=*",
+        ],
+        reason: "git fetch --upload-pack can execute arbitrary programs",
+    },
+    Rule {
+        tokens: &["git", "push", "--exec"],
+        decision: Decision::Ask,
+        agents: CLAUDE_ONLY,
+        summary: "git commands with flags that write files or run programs",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[
+            "git push --exec=*",
+            "git push * --exec",
+            "git push * --exec *",
+            "git push * --exec=*",
+            "git push --receive-pack",
+            "git push --receive-pack *",
+            "git push --receive-pack=*",
+            "git push * --receive-pack",
+            "git push * --receive-pack *",
+            "git push * --receive-pack=*",
+        ],
+        reason: "git push --exec/--receive-pack can execute arbitrary programs",
+    },
+    Rule {
+        tokens: &["git", "cat-file", "--textconv"],
+        decision: Decision::Ask,
+        agents: CLAUDE_ONLY,
+        summary: "git commands with flags that write files or run programs",
+        claude_exact: true,
+        claude_glob: true,
+        claude_extra: &[
+            "git cat-file * --textconv",
+            "git cat-file * --textconv *",
+            "git cat-file --filters",
+            "git cat-file --filters *",
+            "git cat-file * --filters",
+            "git cat-file * --filters *",
+        ],
+        reason: "git cat-file --textconv/--filters can execute filter programs",
+    },
+    // --- Existing #546 ask rules (all agents) ---
     Rule {
         tokens: &["git", "tag"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "git tags and tag pushes",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Creating, deleting, or editing git tags",
     },
     Rule {
         tokens: &["git", "push", "--tags"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "git tags and tag pushes",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[
             "git push * --tags",
             "git push * --tags *",
@@ -230,126 +1049,216 @@ const POLICY: &[Rule] = &[
     Rule {
         tokens: &["git", "push", "--follow-tags"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "git tags and tag pushes",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &["git push * --follow-tags", "git push * --follow-tags *"],
         reason: "Pushing commits with tags",
     },
     Rule {
         tokens: &["gh", "release", "create"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "creating, editing, or deleting releases and DMG/draft scripts",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Creating a GitHub release",
     },
     Rule {
         tokens: &["gh", "release", "edit"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "creating, editing, or deleting releases and DMG/draft scripts",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Editing a GitHub release",
     },
     Rule {
         tokens: &["gh", "release", "delete"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "creating, editing, or deleting releases and DMG/draft scripts",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Deleting a GitHub release",
     },
     Rule {
         tokens: &["gh", "release", "upload"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "creating, editing, or deleting releases and DMG/draft scripts",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Uploading release assets",
     },
     Rule {
         tokens: &["gh", "release", "delete-asset"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "creating, editing, or deleting releases and DMG/draft scripts",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Deleting release assets",
     },
     Rule {
         tokens: &["./scripts/draft-release.sh"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "creating, editing, or deleting releases and DMG/draft scripts",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Creating a draft release",
     },
     Rule {
         tokens: &["./scripts/package-dmg.sh"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "creating, editing, or deleting releases and DMG/draft scripts",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Packaging a release DMG",
     },
     Rule {
         tokens: &["gh", "workflow", "run"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "triggering GitHub Actions workflows",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Triggering a GitHub Actions workflow",
     },
     Rule {
         tokens: &["cargo", "publish"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "publishing crates (cargo publish)",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &["cargo +* publish", "cargo +* publish *"],
         reason: "Publishing a crate",
     },
     Rule {
         tokens: &[CLI, "update"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: concat!(
+            crate::names::cli!(),
+            " tty, tab send, setup, update, and upgrade"
+        ),
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: concat!("Installing a ", crate::names::app!(), " update"),
     },
     Rule {
         tokens: &[CLI, "upgrade"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: concat!(
+            crate::names::cli!(),
+            " tty, tab send, setup, update, and upgrade"
+        ),
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: concat!("Installing a ", crate::names::app!(), " upgrade"),
     },
     Rule {
         tokens: &["./scripts/bundle-app.sh"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "installing the app bundle or creating signing identities",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Building and installing the app bundle",
     },
     Rule {
         tokens: &["scripts/bundle-app.sh"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "installing the app bundle or creating signing identities",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Building and installing the app bundle",
     },
     Rule {
         tokens: &["./scripts/create-signing-identity.sh"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "installing the app bundle or creating signing identities",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Creating a code-signing identity",
     },
     Rule {
         tokens: &["gh", "pr", "merge"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "merging or closing pull requests and closing or deleting issues",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Merging a pull request",
     },
     Rule {
         tokens: &["gh", "pr", "close"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "merging or closing pull requests and closing or deleting issues",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Closing a pull request",
     },
     Rule {
         tokens: &["git", "reset", "--hard"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "destructive local cleanup (reset --hard, clean, branch -D, stash clear)",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &["git reset * --hard", "git reset * --hard *"],
         reason: "Discarding local commits and working tree changes",
     },
     Rule {
         tokens: &["git", "clean"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "destructive local cleanup (reset --hard, clean, branch -D, stash clear)",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Removing untracked files",
     },
     Rule {
         tokens: &["git", "branch", "-D"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "destructive local cleanup (reset --hard, clean, branch -D, stash clear)",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &["git branch * -D", "git branch * -D *"],
         reason: "Force-deleting a local branch",
     },
     Rule {
         tokens: &["git", "branch", "--delete", "--force"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "destructive local cleanup (reset --hard, clean, branch -D, stash clear)",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[
             "git branch * --delete * --force",
             "git branch * --delete * --force *",
@@ -359,6 +1268,10 @@ const POLICY: &[Rule] = &[
     Rule {
         tokens: &["git", "branch", "--force", "--delete"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "destructive local cleanup (reset --hard, clean, branch -D, stash clear)",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[
             "git branch * --force * --delete",
             "git branch * --force * --delete *",
@@ -368,42 +1281,70 @@ const POLICY: &[Rule] = &[
     Rule {
         tokens: &["git", "stash", "clear"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "destructive local cleanup (reset --hard, clean, branch -D, stash clear)",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Clearing all git stashes",
     },
     Rule {
         tokens: &["gh", "issue", "close"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "merging or closing pull requests and closing or deleting issues",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Closing an issue",
     },
     Rule {
         tokens: &["gh", "issue", "delete"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "merging or closing pull requests and closing or deleting issues",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[],
         reason: "Deleting an issue",
     },
     Rule {
         tokens: &["git", "push", "--mirror"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "force push, mirror, prune, and remote branch deletion",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &["git push * --mirror", "git push * --mirror *"],
         reason: "Mirror-pushing all refs including tags and deletions",
     },
     Rule {
         tokens: &["git", "push", "--prune"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "force push, mirror, prune, and remote branch deletion",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &["git push * --prune", "git push * --prune *"],
         reason: "Pruning remote branches on push",
     },
     Rule {
         tokens: &["git", "push", "--force"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "force push, mirror, prune, and remote branch deletion",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &["git push * --force", "git push * --force *"],
         reason: "Force-pushing a branch",
     },
     Rule {
         tokens: &["git", "push", "--force-with-lease"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "force push, mirror, prune, and remote branch deletion",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[
             "git push * --force-with-lease",
             "git push * --force-with-lease *",
@@ -416,6 +1357,10 @@ const POLICY: &[Rule] = &[
     Rule {
         tokens: &["git", "push", "--force-if-includes"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "force push, mirror, prune, and remote branch deletion",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &[
             "git push * --force-if-includes",
             "git push * --force-if-includes *",
@@ -425,18 +1370,30 @@ const POLICY: &[Rule] = &[
     Rule {
         tokens: &["git", "push", "-f"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "force push, mirror, prune, and remote branch deletion",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &["git push * -f", "git push * -f *"],
         reason: "Force-pushing a branch",
     },
     Rule {
         tokens: &["git", "push", "--delete"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "force push, mirror, prune, and remote branch deletion",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &["git push * --delete", "git push * --delete *"],
         reason: "Deleting a remote branch",
     },
     Rule {
         tokens: &["git", "push", "-d"],
         decision: Decision::Ask,
+        agents: ALL_AGENTS,
+        summary: "force push, mirror, prune, and remote branch deletion",
+        claude_exact: true,
+        claude_glob: true,
         claude_extra: &["git push * -d", "git push * -d *"],
         reason: "Deleting a remote branch",
     },
@@ -532,6 +1489,7 @@ pub struct Options {
     pub mode: Mode,
     pub dry_run: bool,
     pub json: bool,
+    pub verbose: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -556,6 +1514,9 @@ pub struct Env {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Manifest {
+    /// Policy version. Missing (`None`) means version `1` (#546).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<u32>,
     #[serde(default)]
     entries: BTreeMap<String, ManifestEntry>,
 }
@@ -617,7 +1578,40 @@ fn manifest_keys_for_agent(manifest: &Manifest, agent: Agent) -> Vec<String> {
         .collect()
 }
 
-fn merge_manifest_entry(existing: Option<&ManifestEntry>, fresh: ManifestEntry) -> ManifestEntry {
+fn find_manifest_entry<'a>(
+    manifest: &'a Manifest,
+    agent: Agent,
+    path: &Path,
+) -> Option<&'a ManifestEntry> {
+    let path_str = path.to_string_lossy();
+    let prefix = format!("{}:", agent.as_str());
+    manifest
+        .entries
+        .iter()
+        .find(|(k, e)| {
+            (k.as_str() == agent.as_str() || k.starts_with(&prefix)) && e.path == path_str
+        })
+        .map(|(_, e)| e)
+}
+
+fn retain_not_in(dst: &mut Vec<String>, drop_a: &[String], drop_b: &[String]) {
+    dst.retain(|item| !drop_a.contains(item) && !drop_b.contains(item));
+}
+
+struct ManifestRemovals<'a> {
+    allow: &'a [String],
+    ask: &'a [String],
+    lines: &'a [String],
+    dropped_allow: &'a [String],
+    dropped_ask: &'a [String],
+    dropped_lines: &'a [String],
+}
+
+fn merge_manifest_entry(
+    existing: Option<&ManifestEntry>,
+    fresh: ManifestEntry,
+    removals: ManifestRemovals<'_>,
+) -> ManifestEntry {
     let Some(prev) = existing else {
         return fresh;
     };
@@ -628,6 +1622,17 @@ fn merge_manifest_entry(existing: Option<&ManifestEntry>, fresh: ManifestEntry) 
     merged.base_dir = prev.base_dir.clone().or(fresh.base_dir);
     merged.backup_path = prev.backup_path.clone().or(fresh.backup_path);
     merged.added_header |= fresh.added_header;
+    retain_not_in(
+        &mut merged.added_allow,
+        removals.allow,
+        removals.dropped_allow,
+    );
+    retain_not_in(&mut merged.added_ask, removals.ask, removals.dropped_ask);
+    retain_not_in(
+        &mut merged.added_lines,
+        removals.lines,
+        removals.dropped_lines,
+    );
     merge_vec_unique(&mut merged.added_allow, &fresh.added_allow);
     merge_vec_unique(&mut merged.added_ask, &fresh.added_ask);
     merge_vec_unique(&mut merged.added_lines, &fresh.added_lines);
@@ -642,7 +1647,7 @@ pub fn usage() -> &'static str {
         " setup permission [--agent claude|agy|codex] [--dry-run] [--json]\n",
         "  ",
         crate::names::cli!(),
-        " setup permission --check [--agent claude|agy|codex] [--json]\n",
+        " setup permission --check [--agent claude|agy|codex] [--verbose] [--json]\n",
         "  ",
         crate::names::cli!(),
         " setup permission --undo [--agent claude|agy|codex] [--dry-run] [--json]\n\n",
@@ -662,15 +1667,125 @@ fn push_unique(out: &mut Vec<String>, item: String) {
     }
 }
 
+fn plain_word_summaries(agent: Agent, decision: Decision) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for rule in POLICY
+        .iter()
+        .filter(|r| r.decision == decision && r.agents.contains(&agent))
+    {
+        if !out.contains(&rule.summary) {
+            out.push(rule.summary);
+        }
+    }
+    out
+}
+
+fn extract_allow_rule_tokens(agent: Agent, raw: &str) -> Option<Vec<String>> {
+    match agent {
+        Agent::Claude => {
+            let inner = raw.strip_prefix("Bash(")?.strip_suffix(')')?.trim();
+            if inner.is_empty() || inner == "*" {
+                return Some(Vec::new());
+            }
+            let stripped = inner
+                .strip_suffix(" *")
+                .or_else(|| inner.strip_suffix(":*"))
+                .unwrap_or(inner)
+                .trim();
+            if stripped.is_empty() || stripped == "*" {
+                return Some(Vec::new());
+            }
+            Some(
+                stripped
+                    .split_whitespace()
+                    .take_while(|t| *t != "*")
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        }
+        Agent::Agy => {
+            let inner = raw.strip_prefix("command(")?.strip_suffix(')')?.trim();
+            if inner.is_empty() || inner == "*" {
+                return Some(Vec::new());
+            }
+            Some(inner.split_whitespace().map(str::to_owned).collect())
+        }
+        Agent::Codex => {
+            let trimmed = raw.trim();
+            if !trimmed.starts_with("prefix_rule(") || !trimmed.contains("decision = \"allow\"") {
+                return None;
+            }
+            let start = trimmed.find("pattern = [")? + "pattern = [".len();
+            let end = trimmed[start..].find(']')? + start;
+            let json_arr = format!("[{}]", &trimmed[start..end]);
+            serde_json::from_str::<Vec<String>>(&json_arr).ok()
+        }
+    }
+}
+
+fn is_prefix_of(prefix: &[&str], full: &[&str]) -> bool {
+    prefix.len() <= full.len() && full[..prefix.len()] == *prefix
+}
+
+fn is_strict_prefix_of(prefix: &[&str], full: &[&str]) -> bool {
+    prefix.len() < full.len() && full[..prefix.len()] == *prefix
+}
+
+/// Returns true when a user-owned allow rule matches something that the policy
+/// asks for or leaves out as a whole (for example a whole `gh`, `git`, `rusterm`,
+/// `cargo` in Codex, or a shell/interpreter/wrapper).
+fn is_wider_allow_rule(
+    agent: Agent,
+    raw: &str,
+    current_allow: &BTreeSet<String>,
+    recorded_allow: &BTreeSet<String>,
+) -> bool {
+    let trimmed = raw.trim();
+    if current_allow.contains(trimmed) || recorded_allow.contains(trimmed) {
+        return false;
+    }
+    let Some(tokens_owned) = extract_allow_rule_tokens(agent, trimmed) else {
+        return false;
+    };
+    if tokens_owned.is_empty() {
+        return true;
+    }
+    let tokens: Vec<&str> = tokens_owned.iter().map(String::as_str).collect();
+    if FORBIDDEN_PROGRAMS.contains(&tokens[0]) {
+        return true;
+    }
+    for rule in POLICY {
+        if rule.agents.contains(&agent) {
+            if rule.decision == Decision::Ask && is_prefix_of(&tokens, rule.tokens) {
+                return true;
+            }
+            if is_strict_prefix_of(&tokens, rule.tokens) {
+                return true;
+            }
+        } else {
+            // A rule allowed for other agents or asked for other agents (e.g.
+            // `cargo` in Codex, `git` in Codex, `git grep` in agy).
+            if is_prefix_of(&tokens, rule.tokens) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn claude_rules_for(decision: Decision) -> Vec<String> {
     let mut out = Vec::new();
-    for rule in POLICY.iter().filter(|r| r.decision == decision) {
+    for rule in POLICY
+        .iter()
+        .filter(|r| r.decision == decision && r.agents.contains(&Agent::Claude))
+    {
         let joined = rule.tokens.join(" ");
-        let is_script = rule.tokens.len() == 1 && rule.tokens[0].ends_with(".sh");
-        if decision == Decision::Ask || is_script {
+        if rule.claude_exact {
             push_unique(&mut out, format!("Bash({joined})"));
         }
-        push_unique(&mut out, format!("Bash({joined} *)"));
+        if rule.claude_glob {
+            push_unique(&mut out, format!("Bash({joined} *)"));
+        }
         for extra in rule.claude_extra {
             push_unique(&mut out, format!("Bash({extra})"));
         }
@@ -688,7 +1803,10 @@ pub fn claude_ask_rules() -> Vec<String> {
 
 fn agy_rules_for(decision: Decision) -> Vec<String> {
     let mut out = Vec::new();
-    for rule in POLICY.iter().filter(|r| r.decision == decision) {
+    for rule in POLICY
+        .iter()
+        .filter(|r| r.decision == decision && r.agents.contains(&Agent::Agy))
+    {
         push_unique(&mut out, format!("command({})", rule.tokens.join(" ")));
     }
     out
@@ -721,7 +1839,11 @@ fn codex_rule_line(rule: &Rule) -> String {
 }
 
 fn codex_policy_lines() -> Vec<String> {
-    POLICY.iter().map(codex_rule_line).collect()
+    POLICY
+        .iter()
+        .filter(|r| r.agents.contains(&Agent::Codex))
+        .map(codex_rule_line)
+        .collect()
 }
 
 pub fn codex_rules_text() -> String {
@@ -799,6 +1921,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let mut undo = false;
     let mut dry_run = false;
     let mut json = false;
+    let mut verbose = false;
     let mut i = 1;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -823,6 +1946,10 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--json" => {
                 json = true;
+                i += 1;
+            }
+            "--verbose" => {
+                verbose = true;
                 i += 1;
             }
             "--agent" => {
@@ -872,6 +1999,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         mode,
         dry_run,
         json,
+        verbose,
     })
 }
 
@@ -1423,6 +2551,11 @@ struct JsonPlan {
     new_bytes: Vec<u8>,
     added_allow: Vec<String>,
     added_ask: Vec<String>,
+    removed_allow: Vec<String>,
+    removed_ask: Vec<String>,
+    dropped_allow: Vec<String>,
+    dropped_ask: Vec<String>,
+    wider_rules: Vec<String>,
     created_permissions_obj: bool,
     created_allow_arr: bool,
     created_ask_arr: bool,
@@ -1433,6 +2566,7 @@ fn plan_json_apply(
     env: &Env,
     allow_want: &[String],
     ask_want: &[String],
+    recorded: Option<&ManifestEntry>,
     writable: bool,
 ) -> Result<JsonPlan, String> {
     let base_dir = agent.base_dir(env);
@@ -1477,17 +2611,50 @@ fn plan_json_apply(
         .and_then(Value::as_object_mut)
         .ok_or_else(|| format!("{}: permissions must be a JSON object", path.display()))?;
 
-    let existing_allow: BTreeSet<String> = validate_string_array(perms, "allow", &path)?
+    let existing_allow_vec: Vec<String> = validate_string_array(perms, "allow", &path)?
         .unwrap_or_default()
         .into_iter()
         .map(str::to_owned)
         .collect();
+    let existing_allow: BTreeSet<String> = existing_allow_vec.iter().cloned().collect();
     let existing_ask: BTreeSet<String> = validate_string_array(perms, "ask", &path)?
         .unwrap_or_default()
         .into_iter()
         .map(str::to_owned)
         .collect();
     let _ = validate_string_array(perms, "deny", &path)?;
+
+    let allow_want_set: BTreeSet<&str> = allow_want.iter().map(String::as_str).collect();
+    let ask_want_set: BTreeSet<&str> = ask_want.iter().map(String::as_str).collect();
+    let recorded_allow_set: BTreeSet<String> = recorded
+        .map(|e| e.added_allow.iter().cloned().collect())
+        .unwrap_or_default();
+
+    // Old Rusterm-added rules that are no longer in the current policy.
+    let mut removed_allow = Vec::new();
+    let mut dropped_allow = Vec::new();
+    let mut removed_ask = Vec::new();
+    let mut dropped_ask = Vec::new();
+    if let Some(entry) = recorded {
+        for r in &entry.added_allow {
+            if !allow_want_set.contains(r.as_str()) {
+                if existing_allow.contains(r) {
+                    push_unique(&mut removed_allow, r.clone());
+                } else {
+                    push_unique(&mut dropped_allow, r.clone());
+                }
+            }
+        }
+        for r in &entry.added_ask {
+            if !ask_want_set.contains(r.as_str()) {
+                if existing_ask.contains(r) {
+                    push_unique(&mut removed_ask, r.clone());
+                } else {
+                    push_unique(&mut dropped_ask, r.clone());
+                }
+            }
+        }
+    }
 
     let added_allow: Vec<String> = allow_want
         .iter()
@@ -1500,9 +2667,22 @@ fn plan_json_apply(
         .cloned()
         .collect();
 
+    let allow_want_owned: BTreeSet<String> = allow_want.iter().cloned().collect();
+    let wider_rules: Vec<String> = existing_allow_vec
+        .iter()
+        .filter(|r| is_wider_allow_rule(agent, r, &allow_want_owned, &recorded_allow_set))
+        .cloned()
+        .collect();
+
     let created_allow_arr = !perms.contains_key("allow");
     let created_ask_arr = !perms.contains_key("ask");
 
+    if !removed_allow.is_empty() {
+        let rm_set: BTreeSet<&str> = removed_allow.iter().map(String::as_str).collect();
+        if let Some(arr) = perms.get_mut("allow").and_then(Value::as_array_mut) {
+            arr.retain(|v| v.as_str().is_none_or(|s| !rm_set.contains(s)));
+        }
+    }
     if !added_allow.is_empty() {
         let arr = perms
             .entry("allow".to_owned())
@@ -1511,6 +2691,12 @@ fn plan_json_apply(
             .ok_or_else(|| format!("{}: permissions.allow must be an array", path.display()))?;
         for rule in &added_allow {
             arr.push(Value::String(rule.clone()));
+        }
+    }
+    if !removed_ask.is_empty() {
+        let rm_set: BTreeSet<&str> = removed_ask.iter().map(String::as_str).collect();
+        if let Some(arr) = perms.get_mut("ask").and_then(Value::as_array_mut) {
+            arr.retain(|v| v.as_str().is_none_or(|s| !rm_set.contains(s)));
         }
     }
     if !added_ask.is_empty() {
@@ -1527,7 +2713,11 @@ fn plan_json_apply(
     let mut new_bytes = serde_json::to_vec_pretty(&Value::Object(root))
         .map_err(|err| format!("cannot format JSON for {}: {err}", path.display()))?;
     new_bytes.push(b'\n');
-    if !added_allow.is_empty() || !added_ask.is_empty() {
+    if !added_allow.is_empty()
+        || !added_ask.is_empty()
+        || !removed_allow.is_empty()
+        || !removed_ask.is_empty()
+    {
         check_output_size(&new_bytes, &path)?;
     }
 
@@ -1542,6 +2732,11 @@ fn plan_json_apply(
         new_bytes,
         added_allow,
         added_ask,
+        removed_allow,
+        removed_ask,
+        dropped_allow,
+        dropped_ask,
+        wider_rules,
         created_permissions_obj,
         created_allow_arr,
         created_ask_arr,
@@ -1557,10 +2752,17 @@ struct CodexPlan {
     mode: u32,
     new_bytes: Vec<u8>,
     added_lines: Vec<String>,
+    removed_lines: Vec<String>,
+    dropped_lines: Vec<String>,
+    wider_rules: Vec<String>,
     added_header: bool,
 }
 
-fn plan_codex_apply(env: &Env, writable: bool) -> Result<CodexPlan, String> {
+fn plan_codex_apply(
+    env: &Env,
+    recorded: Option<&ManifestEntry>,
+    writable: bool,
+) -> Result<CodexPlan, String> {
     let base_dir = Agent::Codex.base_dir(env);
     let path = Agent::Codex.config_path(env);
     check_no_symlinks_under(&base_dir, &path)?;
@@ -1602,9 +2804,47 @@ fn plan_codex_apply(env: &Env, writable: bool) -> Result<CodexPlan, String> {
 
     let existing_lines: BTreeSet<&str> = existing_text.lines().map(str::trim).collect();
     let want_lines = codex_policy_lines();
+    let want_set: BTreeSet<&str> = want_lines.iter().map(String::as_str).collect();
+    let recorded_allow_set: BTreeSet<String> = recorded
+        .map(|e| {
+            e.added_lines
+                .iter()
+                .filter(|l| l.contains("decision = \"allow\""))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut removed_lines = Vec::new();
+    let mut dropped_lines = Vec::new();
+    if let Some(entry) = recorded {
+        for l in &entry.added_lines {
+            if !want_set.contains(l.as_str()) {
+                if existing_lines.contains(l.as_str()) {
+                    push_unique(&mut removed_lines, l.clone());
+                } else {
+                    push_unique(&mut dropped_lines, l.clone());
+                }
+            }
+        }
+    }
+
     let added_lines: Vec<String> = want_lines
-        .into_iter()
+        .iter()
         .filter(|line| !existing_lines.contains(line.as_str()))
+        .cloned()
+        .collect();
+
+    let allow_want_owned: BTreeSet<String> = want_lines
+        .iter()
+        .filter(|l| l.contains("decision = \"allow\""))
+        .cloned()
+        .collect();
+    let wider_rules: Vec<String> = existing_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| is_wider_allow_rule(Agent::Codex, l, &allow_want_owned, &recorded_allow_set))
+        .map(str::to_owned)
         .collect();
 
     let eol = if existing_text.contains("\r\n") {
@@ -1612,7 +2852,15 @@ fn plan_codex_apply(env: &Env, writable: bool) -> Result<CodexPlan, String> {
     } else {
         "\n"
     };
-    let mut new_text = existing_text;
+    let mut new_text = if removed_lines.is_empty() {
+        existing_text
+    } else {
+        let rm_set: BTreeSet<&str> = removed_lines.iter().map(String::as_str).collect();
+        existing_text
+            .split_inclusive('\n')
+            .filter(|chunk| !rm_set.contains(chunk.trim()))
+            .collect()
+    };
     let mut added_header = false;
     if !added_lines.is_empty() {
         if !new_text.is_empty() && !new_text.ends_with('\n') {
@@ -1629,7 +2877,7 @@ fn plan_codex_apply(env: &Env, writable: bool) -> Result<CodexPlan, String> {
         }
     }
     let new_bytes = new_text.into_bytes();
-    if !added_lines.is_empty() {
+    if !added_lines.is_empty() || !removed_lines.is_empty() {
         check_output_size(&new_bytes, &path)?;
         validate_codex_bytes(&new_bytes, &env.path, "new Codex rules")?;
     }
@@ -1643,6 +2891,9 @@ fn plan_codex_apply(env: &Env, writable: bool) -> Result<CodexPlan, String> {
         mode,
         new_bytes,
         added_lines,
+        removed_lines,
+        dropped_lines,
+        wider_rules,
         added_header,
     })
 }
@@ -1660,6 +2911,7 @@ enum ApplyItem {
     UpToDate {
         agent: Agent,
         path: PathBuf,
+        wider_rules: Vec<String>,
     },
     Json(JsonPlan),
     Codex(CodexPlan),
@@ -1830,6 +3082,57 @@ pub fn run<R: BufRead, W: Write, E: Write>(
     }
 }
 
+fn print_check_sections<W: Write>(
+    out: &mut W,
+    agent: Agent,
+    wider_rules: &[String],
+    verbose: bool,
+) {
+    let allow_words = plain_word_summaries(agent, Decision::Allow);
+    let ask_words = plain_word_summaries(agent, Decision::Ask);
+    let _ = writeln!(out, "  without asking: {}", allow_words.join("; "));
+    let _ = writeln!(out, "  asks first: {}", ask_words.join("; "));
+    let _ = writeln!(out, "  own rules that allow more: {}", wider_rules.len());
+    if verbose {
+        for rule in wider_rules {
+            let _ = writeln!(out, "    - {rule}");
+        }
+    }
+}
+
+fn format_delta_counts(
+    added_allow: usize,
+    removed_allow: usize,
+    added_ask: usize,
+    removed_ask: usize,
+) -> String {
+    let mut parts = Vec::new();
+    if added_allow > 0 {
+        parts.push(format!("+{added_allow} allow"));
+    }
+    if removed_allow > 0 {
+        parts.push(format!("-{removed_allow} allow"));
+    }
+    if added_ask > 0 {
+        parts.push(format!("+{added_ask} ask"));
+    }
+    if removed_ask > 0 {
+        parts.push(format!("-{removed_ask} ask"));
+    }
+    parts.join(", ")
+}
+
+fn format_codex_delta_counts(added: usize, removed: usize) -> String {
+    let mut parts = Vec::new();
+    if added > 0 {
+        parts.push(format!("+{added} rule(s)"));
+    }
+    if removed > 0 {
+        parts.push(format!("-{removed} rule(s)"));
+    }
+    parts.join(", ")
+}
+
 fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
     options: &Options,
     env: &Env,
@@ -1843,6 +3146,12 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
     let mut has_error = false;
     let mut has_changes = false;
 
+    // Read manifest once (read-only) so planning can identify old Rusterm-added
+    // rules to remove and avoid flagging them as user-owned wider rules.
+    let prior_manifest = load_manifest_with_snapshot(env, false)
+        .map(|(m, _, _)| m)
+        .unwrap_or_default();
+
     for agent in selected_agents(options) {
         if !agent_installed(agent, &env.path) {
             items.push(ApplyItem::Skipped {
@@ -1852,43 +3161,60 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
             continue;
         }
         let path = agent.config_path(env);
+        let recorded = find_manifest_entry(&prior_manifest, agent, &path);
         let planned = match agent {
             Agent::Claude => plan_json_apply(
                 agent,
                 env,
                 &claude_allow_rules(),
                 &claude_ask_rules(),
+                recorded,
                 writable,
             )
             .map(|p| {
-                if p.added_allow.is_empty() && p.added_ask.is_empty() {
+                if p.added_allow.is_empty()
+                    && p.added_ask.is_empty()
+                    && p.removed_allow.is_empty()
+                    && p.removed_ask.is_empty()
+                {
                     ApplyItem::UpToDate {
                         agent,
                         path: p.path,
+                        wider_rules: p.wider_rules,
                     }
                 } else {
                     ApplyItem::Json(p)
                 }
             }),
-            Agent::Agy => {
-                plan_json_apply(agent, env, &agy_allow_rules(), &agy_ask_rules(), writable).map(
-                    |p| {
-                        if p.added_allow.is_empty() && p.added_ask.is_empty() {
-                            ApplyItem::UpToDate {
-                                agent,
-                                path: p.path,
-                            }
-                        } else {
-                            ApplyItem::Json(p)
-                        }
-                    },
-                )
-            }
-            Agent::Codex => plan_codex_apply(env, writable).map(|p| {
-                if p.added_lines.is_empty() {
+            Agent::Agy => plan_json_apply(
+                agent,
+                env,
+                &agy_allow_rules(),
+                &agy_ask_rules(),
+                recorded,
+                writable,
+            )
+            .map(|p| {
+                if p.added_allow.is_empty()
+                    && p.added_ask.is_empty()
+                    && p.removed_allow.is_empty()
+                    && p.removed_ask.is_empty()
+                {
                     ApplyItem::UpToDate {
                         agent,
                         path: p.path,
+                        wider_rules: p.wider_rules,
+                    }
+                } else {
+                    ApplyItem::Json(p)
+                }
+            }),
+            Agent::Codex => plan_codex_apply(env, recorded, writable).map(|p| {
+                if p.added_lines.is_empty() && p.removed_lines.is_empty() {
+                    ApplyItem::UpToDate {
+                        agent,
+                        path: p.path,
+                        wider_rules: p.wider_rules,
                     }
                 } else {
                     ApplyItem::Codex(p)
@@ -1918,33 +3244,83 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
                 ApplyItem::Failed { agent, path, error } => {
                     let _ = writeln!(stderr, "{}: {} ({error})", agent.as_str(), path.display());
                 }
-                ApplyItem::UpToDate { agent, path } => {
+                ApplyItem::UpToDate {
+                    agent,
+                    path,
+                    wider_rules,
+                } => {
                     let _ = writeln!(
                         stdout,
                         "{}: up to date ({})",
                         agent.as_str(),
                         path.display()
                     );
+                    if is_check {
+                        print_check_sections(stdout, *agent, wider_rules, options.verbose);
+                    }
                 }
                 ApplyItem::Json(p) => {
                     let verb = if p.existed { "update" } else { "create" };
+                    let delta = format_delta_counts(
+                        p.added_allow.len(),
+                        p.removed_allow.len(),
+                        p.added_ask.len(),
+                        p.removed_ask.len(),
+                    );
+                    let old_note = if !p.removed_allow.is_empty() || !p.removed_ask.is_empty() {
+                        "; old rules from earlier policy"
+                    } else {
+                        ""
+                    };
                     let _ = writeln!(
                         stdout,
-                        "{}: will {verb} {} (+{} allow, +{} ask)",
+                        "{}: will {verb} {} ({delta}{old_note})",
                         p.agent.as_str(),
                         p.path.display(),
-                        p.added_allow.len(),
-                        p.added_ask.len()
                     );
+                    if is_check {
+                        print_check_sections(stdout, p.agent, &p.wider_rules, options.verbose);
+                    }
+                    if options.verbose {
+                        for r in &p.removed_allow {
+                            let _ = writeln!(stdout, "    - old allow: {r}");
+                        }
+                        for r in &p.removed_ask {
+                            let _ = writeln!(stdout, "    - old ask: {r}");
+                        }
+                        for r in &p.added_allow {
+                            let _ = writeln!(stdout, "    + allow: {r}");
+                        }
+                        for r in &p.added_ask {
+                            let _ = writeln!(stdout, "    + ask: {r}");
+                        }
+                    }
                 }
                 ApplyItem::Codex(p) => {
                     let verb = if p.existed { "update" } else { "create" };
+                    let delta =
+                        format_codex_delta_counts(p.added_lines.len(), p.removed_lines.len());
+                    let old_note = if !p.removed_lines.is_empty() {
+                        "; old rules from earlier policy"
+                    } else {
+                        ""
+                    };
                     let _ = writeln!(
                         stdout,
-                        "codex: will {verb} {} (+{} rule(s))",
+                        "codex: will {verb} {} ({delta}{old_note})",
                         p.path.display(),
-                        p.added_lines.len()
                     );
+                    if is_check {
+                        print_check_sections(stdout, Agent::Codex, &p.wider_rules, options.verbose);
+                    }
+                    if options.verbose {
+                        for r in &p.removed_lines {
+                            let _ = writeln!(stdout, "    - old rule: {r}");
+                        }
+                        for r in &p.added_lines {
+                            let _ = writeln!(stdout, "    + rule: {r}");
+                        }
+                    }
                 }
             }
         }
@@ -2029,60 +3405,85 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
 
     let mut write_error = has_error;
     for item in &items {
-        let (agent, base_dir, path, existed, original_bytes, snapshot, mode, new_bytes, fresh) =
-            match item {
-                ApplyItem::Json(p) => (
-                    p.agent,
-                    &p.base_dir,
-                    &p.path,
-                    p.existed,
-                    &p.original_bytes,
-                    &p.snapshot,
-                    p.mode,
-                    &p.new_bytes,
-                    ManifestEntry {
-                        path: p.path.to_string_lossy().into_owned(),
-                        base_dir: Some(p.base_dir.to_string_lossy().into_owned()),
-                        existed: p.existed,
-                        backup_path: None,
-                        added_allow: p.added_allow.clone(),
-                        added_ask: p.added_ask.clone(),
-                        added_lines: Vec::new(),
-                        added_header: false,
-                        created_permissions_obj: p.created_permissions_obj,
-                        created_allow_arr: p.created_allow_arr,
-                        created_ask_arr: p.created_ask_arr,
-                    },
-                ),
-                ApplyItem::Codex(p) => (
-                    Agent::Codex,
-                    &p.base_dir,
-                    &p.path,
-                    p.existed,
-                    &p.original_bytes,
-                    &p.snapshot,
-                    p.mode,
-                    &p.new_bytes,
-                    ManifestEntry {
-                        path: p.path.to_string_lossy().into_owned(),
-                        base_dir: Some(p.base_dir.to_string_lossy().into_owned()),
-                        existed: p.existed,
-                        backup_path: None,
-                        added_allow: Vec::new(),
-                        added_ask: Vec::new(),
-                        added_lines: p.added_lines.clone(),
-                        added_header: p.added_header,
-                        created_permissions_obj: false,
-                        created_allow_arr: false,
-                        created_ask_arr: false,
-                    },
-                ),
-                ApplyItem::Skipped { .. }
-                | ApplyItem::Failed { .. }
-                | ApplyItem::UpToDate { .. } => {
-                    continue;
-                }
-            };
+        let (
+            agent,
+            base_dir,
+            path,
+            existed,
+            original_bytes,
+            snapshot,
+            mode,
+            new_bytes,
+            fresh,
+            rm_allow,
+            rm_ask,
+            rm_lines,
+            dr_allow,
+            dr_ask,
+            dr_lines,
+        ) = match item {
+            ApplyItem::Json(p) => (
+                p.agent,
+                &p.base_dir,
+                &p.path,
+                p.existed,
+                &p.original_bytes,
+                &p.snapshot,
+                p.mode,
+                &p.new_bytes,
+                ManifestEntry {
+                    path: p.path.to_string_lossy().into_owned(),
+                    base_dir: Some(p.base_dir.to_string_lossy().into_owned()),
+                    existed: p.existed,
+                    backup_path: None,
+                    added_allow: p.added_allow.clone(),
+                    added_ask: p.added_ask.clone(),
+                    added_lines: Vec::new(),
+                    added_header: false,
+                    created_permissions_obj: p.created_permissions_obj,
+                    created_allow_arr: p.created_allow_arr,
+                    created_ask_arr: p.created_ask_arr,
+                },
+                p.removed_allow.as_slice(),
+                p.removed_ask.as_slice(),
+                &[][..],
+                p.dropped_allow.as_slice(),
+                p.dropped_ask.as_slice(),
+                &[][..],
+            ),
+            ApplyItem::Codex(p) => (
+                Agent::Codex,
+                &p.base_dir,
+                &p.path,
+                p.existed,
+                &p.original_bytes,
+                &p.snapshot,
+                p.mode,
+                &p.new_bytes,
+                ManifestEntry {
+                    path: p.path.to_string_lossy().into_owned(),
+                    base_dir: Some(p.base_dir.to_string_lossy().into_owned()),
+                    existed: p.existed,
+                    backup_path: None,
+                    added_allow: Vec::new(),
+                    added_ask: Vec::new(),
+                    added_lines: p.added_lines.clone(),
+                    added_header: p.added_header,
+                    created_permissions_obj: false,
+                    created_allow_arr: false,
+                    created_ask_arr: false,
+                },
+                &[][..],
+                &[][..],
+                p.removed_lines.as_slice(),
+                &[][..],
+                &[][..],
+                p.dropped_lines.as_slice(),
+            ),
+            ApplyItem::Skipped { .. } | ApplyItem::Failed { .. } | ApplyItem::UpToDate { .. } => {
+                continue;
+            }
+        };
 
         if let Err(err) =
             check_no_symlinks_under(base_dir, path).and_then(|()| verify_snapshot(path, snapshot))
@@ -2109,10 +3510,25 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
         entry.backup_path = backup_path;
         let key = manifest_entry_key(&manifest, agent, path);
         let prev = manifest.entries.get(&key).cloned();
-        manifest
-            .entries
-            .insert(key.clone(), merge_manifest_entry(prev.as_ref(), entry));
+        let prev_version = manifest.version;
+        manifest.version = Some(POLICY_VERSION);
+        manifest.entries.insert(
+            key.clone(),
+            merge_manifest_entry(
+                prev.as_ref(),
+                entry,
+                ManifestRemovals {
+                    allow: rm_allow,
+                    ask: rm_ask,
+                    lines: rm_lines,
+                    dropped_allow: dr_allow,
+                    dropped_ask: dr_ask,
+                    dropped_lines: dr_lines,
+                },
+            ),
+        );
         if let Err(err) = save_manifest_checked(env, &manifest, &mut manifest_snap, manifest_mode) {
+            manifest.version = prev_version;
             match prev {
                 Some(old) => {
                     manifest.entries.insert(key, old);
@@ -2133,6 +3549,7 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
         {
             // Settings file was not changed; restore previous manifest entry so we
             // do not claim rules that were never added.
+            manifest.version = prev_version;
             match prev {
                 Some(old) => {
                     manifest.entries.insert(key, old);
@@ -2178,10 +3595,18 @@ fn json_apply_report(mode: &str, items: &[ApplyItem], applied: bool, has_error: 
                 "status": "error",
                 "error": error,
             }),
-            ApplyItem::UpToDate { agent, path } => json!({
+            ApplyItem::UpToDate {
+                agent,
+                path,
+                wider_rules,
+            } => json!({
                 "agent": agent.as_str(),
                 "path": path.to_string_lossy(),
                 "status": "up_to_date",
+                "allowed_summary": plain_word_summaries(*agent, Decision::Allow),
+                "ask_summary": plain_word_summaries(*agent, Decision::Ask),
+                "wider_count": wider_rules.len(),
+                "wider_rules": wider_rules,
             }),
             ApplyItem::Json(p) => json!({
                 "agent": p.agent.as_str(),
@@ -2189,17 +3614,29 @@ fn json_apply_report(mode: &str, items: &[ApplyItem], applied: bool, has_error: 
                 "status": if p.existed { "update" } else { "create" },
                 "added_allow": p.added_allow,
                 "added_ask": p.added_ask,
+                "removed_allow": p.removed_allow,
+                "removed_ask": p.removed_ask,
+                "allowed_summary": plain_word_summaries(p.agent, Decision::Allow),
+                "ask_summary": plain_word_summaries(p.agent, Decision::Ask),
+                "wider_count": p.wider_rules.len(),
+                "wider_rules": p.wider_rules,
             }),
             ApplyItem::Codex(p) => json!({
                 "agent": "codex",
                 "path": p.path.to_string_lossy(),
                 "status": if p.existed { "update" } else { "create" },
                 "added_rules": p.added_lines,
+                "removed_rules": p.removed_lines,
+                "allowed_summary": plain_word_summaries(Agent::Codex, Decision::Allow),
+                "ask_summary": plain_word_summaries(Agent::Codex, Decision::Ask),
+                "wider_count": p.wider_rules.len(),
+                "wider_rules": p.wider_rules,
             }),
         })
         .collect();
     json!({
         "mode": mode,
+        "policy_version": POLICY_VERSION,
         "applied": applied,
         "ok": !has_error,
         "agents": entries,
@@ -2664,18 +4101,24 @@ mod tests {
         let ask = claude_ask_rules();
         assert!(allow.contains(&"Bash(./scripts/ci-docs.sh)".to_owned()));
         assert!(allow.contains(&"Bash(./scripts/ci-docs.sh *)".to_owned()));
-        assert!(allow.contains(&"Bash(git *)".to_owned()));
+        // #578: git is narrowed to reading commands + add/commit/fetch/push.
+        assert!(!allow.contains(&"Bash(git *)".to_owned()));
+        assert!(allow.contains(&"Bash(git diff *)".to_owned()));
         assert!(ask.contains(&"Bash(git tag)".to_owned()));
         assert!(ask.contains(&"Bash(git push * --force)".to_owned()));
         assert!(ask.contains(&"Bash(git push * --force *)".to_owned()));
         assert!(ask.contains(&"Bash(git push * --delete)".to_owned()));
+        assert!(ask.contains(&"Bash(rusterm tab open * --cmd=*)".to_owned()));
     }
 
     #[test]
     fn codex_rules_format_is_valid_prefix_rule_lines() {
         let text = codex_rules_text();
         assert!(text.starts_with(CODEX_HEADER));
-        assert!(text.contains("prefix_rule(pattern = [\"cargo\"], decision = \"allow\")"));
+        // #578: Codex allows only safe rusterm and read-only gh commands (no cargo allow).
+        assert!(!text.contains("prefix_rule(pattern = [\"cargo\"], decision = \"allow\")"));
+        assert!(text
+            .contains("prefix_rule(pattern = [\"gh\", \"pr\", \"view\"], decision = \"allow\")"));
         assert!(
             text.contains("prefix_rule(pattern = [\"cargo\", \"publish\"], decision = \"prompt\"")
         );
@@ -2721,6 +4164,6 @@ mod tests {
                 crate::names::CLI_PREVIEW
             ))
         );
-        assert!(policy_rules().iter().any(|r| r.tokens == [CLI]));
+        assert!(policy_rules().iter().any(|r| r.tokens[0] == CLI));
     }
 }
