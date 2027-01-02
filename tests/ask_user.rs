@@ -4392,6 +4392,40 @@ fn review_top_tabs_edit_with_backup_cancel_lock_and_return_guard() {
         answer["answers"][1],
         json!({"name": "Timing", "chosen": ["Waiting"], "own": "Keep this note"})
     );
+
+    // Separate question: verify the Cancel-to-Review guard itself blocks
+    // Enter/Space at 0ms and 219ms and submits once at 220ms.
+    let asked_cancel = caller.ask(&[], &three_questions());
+    window.until("cancel guard Q1", |w| {
+        w.has("ask-panel") && w.texts().contains("Which tabs need notifications?")
+    });
+    window.press("ask-option-0");
+    window.press("ask-option-0");
+    window.press("ask-send");
+    window.press("ask-option-0");
+    window.shows("ask-row-2");
+    window.press("ask-tab-0");
+    window.shows("ask-cancel");
+    window.press("ask-cancel");
+    window.shows("ask-row-2");
+    for elapsed in [0u64, 219] {
+        if elapsed > 0 {
+            advance_clock(&clock, Duration::from_millis(elapsed));
+        }
+        stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+        press_and_release_space(&mut window);
+        assert!(
+            window.has("ask-panel"),
+            "Returning to Review via Cancel must guard against immediate Enter/Space (at {elapsed}ms)"
+        );
+    }
+    advance_clock(&clock, Duration::from_millis(1));
+    stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+    let cancel_answer = window.answer_of(asked_cancel);
+    assert_eq!(
+        cancel_answer["answers"][0],
+        json!({"name": "Scope", "chosen": ["Background"], "own": null})
+    );
 }
 
 #[test]
