@@ -443,6 +443,24 @@ fn assert_claude_read_only_args(args: &[String], expected_dir: &Path, expected_s
         json!([expected_socket]),
         "{settings}"
     );
+    assert_eq!(
+        sandbox["excludedCommands"],
+        json!(["gh pr view *", "gh pr diff *", "gh pr checks *"]),
+        "{settings}"
+    );
+    let allow = settings["permissions"]["allow"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing permissions.allow: {settings}"));
+    for needed in [
+        "Bash(gh pr view *)",
+        "Bash(gh pr diff *)",
+        "Bash(gh pr checks *)",
+    ] {
+        assert!(
+            allow.iter().any(|v| v.as_str() == Some(needed)),
+            "missing {needed} in permissions.allow: {settings}"
+        );
+    }
 }
 
 #[test]
@@ -477,6 +495,15 @@ fn tab_open_reviewer_claude_launches_read_only_with_option_like_prompt() {
     let args = w.read_args();
     let sep = args.iter().position(|a| a == "--").expect("missing --");
     assert_claude_read_only_args(&args[..sep], &w.plain, &app.socket);
+    assert_eq!(
+        extract_settings_json(&args[..sep])["permissions"]["allow"],
+        json!([
+            "Bash(gh pr view *)",
+            "Bash(gh pr diff *)",
+            "Bash(gh pr checks *)"
+        ]),
+        "{args:?}"
+    );
     assert!(
         args[..sep].iter().any(|a| a == "--model=sonnet"),
         "{args:?}"
@@ -499,7 +526,13 @@ fn wt_new_reviewer_claude_launches_read_only_and_merges_settings() {
         "RUSTERM_CLAUDE_SETTINGS".into(),
         json!({
             "statusLine": {"type": "command", "command": "tap"},
-            "sandbox": {"allowUnsandboxedCommands": true}
+            "sandbox": {
+                "allowUnsandboxedCommands": true,
+                "excludedCommands": ["rm *"]
+            },
+            "permissions": {
+                "allow": ["Bash(echo ok)", "Bash(gh pr view *)"]
+            }
         })
         .to_string(),
     ));
@@ -550,6 +583,21 @@ fn wt_new_reviewer_claude_launches_read_only_and_merges_settings() {
     assert_eq!(
         settings["sandbox"]["allowUnsandboxedCommands"], false,
         "env settings must not weaken read-only sandbox: {settings}"
+    );
+    assert_eq!(
+        settings["sandbox"]["excludedCommands"],
+        json!(["gh pr view *", "gh pr diff *", "gh pr checks *"]),
+        "base excludedCommands must never widen sandbox exclusions: {settings}"
+    );
+    assert_eq!(
+        settings["permissions"]["allow"],
+        json!([
+            "Bash(echo ok)",
+            "Bash(gh pr view *)",
+            "Bash(gh pr diff *)",
+            "Bash(gh pr checks *)"
+        ]),
+        "permissions.allow must keep existing entries and add missing gh read rules once: {settings}"
     );
 }
 
@@ -1533,6 +1581,29 @@ fn codex_read_only_mcp_configs_are_valid_toml_with_special_paths() {
             .unwrap_or_else(|e| panic!("invalid TOML ({e}): {kv}"));
         assert!(parsed.contains_key("mcp_servers"), "{kv}");
     }
+}
+
+#[test]
+fn codex_read_only_mcp_configs_do_not_enable_experimental_network_and_brief_says_no_gh() {
+    let exe = Path::new("/tmp/bin/rusterm");
+    let sock = Path::new("/tmp/ctl.sock");
+    let args = rusterm::roles::codex_read_only_mcp_args(exe, sock).expect("valid args");
+    for arg in &args {
+        assert!(
+            !arg.contains("network_proxy") && !arg.contains("default_permissions"),
+            "must not enable experimental Codex network options: {arg}"
+        );
+    }
+    let brief = include_str!("../docs/agent-context.md");
+    assert!(brief.len() <= 1500, "{} bytes", brief.len());
+    assert!(
+        brief.contains("Codex")
+            && brief.contains("no gh")
+            && brief.contains("git diff")
+            && brief.contains("branch")
+            && brief.contains("commit"),
+        "start text must tell read-only Codex reviewer not to try gh and to read local git diff: {brief}"
+    );
 }
 
 #[test]
