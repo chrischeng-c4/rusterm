@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>#510 立刻交給代理</title>
+<style>
+  /* Colours of the app today: src/look.rs. The app has only this dark theme. */
+  @font-face { font-family: "Roboto Flex"; font-weight: 400; src: local("Roboto Flex"), url("../../assets/fonts/RobotoFlex-Regular.ttf"); }
+  @font-face { font-family: "Roboto Flex"; font-weight: 500 700; src: local("Roboto Flex Medium"), url("../../assets/fonts/RobotoFlex-Medium.ttf"); }
+  @font-face { font-family: "JetBrains Mono"; font-weight: 400; src: local("JetBrains Mono"), url("../../assets/fonts/JetBrainsMono-Regular.ttf"); }
+  :root {
+    --stage: #070d11; --lowest: #091115; --surface: #0f1d23; --dialog: #14252c; --high: #1a2f38; --hover: #213a45;
+    --sec: #1e3a4a; --on-sec: #cde7f5; --ink: #e1e8ec; --dim: #8b9da7; --outline: #52646e; --line: #253944;
+    --primary: #38bdf8; --primary-box: #123548; --on-primary: #091115; --waiting: #ffb95f; --waiting-box: #3a2a12;
+    --done: #4ee6aa; --error: #ffb4ab; --error-box: #4a181c;
+    --ui: "Roboto Flex", -apple-system, "SF Pro Text", "PingFang TC", sans-serif; --mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 18px; background: var(--stage); color: var(--ink); font: 13px/17px var(--ui); display: flex; flex-direction: column; align-items: center; gap: 12px; }
+  button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
+  button:disabled { cursor: default; }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+  /* Notes for the reader, not part of the product */
+  .review { width: 1180px; max-width: 100%; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 9px; }
+  .review h1 { margin: 0; font-size: 15px; font-weight: 500; }
+  .rv { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .rv-pill { font-size: 11px; padding: 2px 8px; border-radius: 99px; background: var(--waiting-box); color: var(--waiting); }
+  .rv-group { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 8px; }
+  .rv button { font-size: 12px; padding: 4px 9px; border-radius: 6px; color: var(--dim); }
+  .rv button:hover { background: var(--high); }
+  .rv button.on { background: var(--primary-box); color: var(--primary); }
+  .rv-note { font-size: 12.5px; line-height: 19px; padding: 7px 11px; border-left: 3px solid var(--primary); background: var(--dialog); border-radius: 8px; color: var(--dim); }
+  .rv-note b { color: var(--ink); font-weight: 500; }
+  .is-capture { padding: 0; } .is-capture .review { display: none; }
+
+  /* The window */
+  .win { width: 1180px; height: 720px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; position: relative; display: grid; grid-template-columns: 208px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); flex-shrink: 0; }
+  .win.narrow { width: 760px; grid-template-columns: 0 minmax(0, 1fr); }
+  .win.narrow .side { display: none; } .win.narrow .main { grid-column: 1 / 3; }
+  .side { border-right: 1px solid var(--line); padding: 14px 10px; display: flex; flex-direction: column; gap: 6px; }
+  .lights { display: flex; gap: 7px; padding: 0 4px 10px; } .lights i { width: 11px; height: 11px; border-radius: 9px; background: var(--outline); }
+  .ws { border-radius: 14px; padding: 8px 12px; display: flex; align-items: center; gap: 8px; } .ws.on { background: var(--sec); }
+  .ws small { display: block; font-size: 11px; color: var(--dim); }
+  .main { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 10px; gap: 8px; }
+  .tabs { display: flex; gap: 4px; height: 34px; align-items: center; min-width: 0; }
+  .tab { display: flex; align-items: center; gap: 7px; height: 32px; padding: 0 11px; border-radius: 9px; color: var(--dim); white-space: nowrap; }
+  .tab.on { background: var(--high); color: var(--ink); box-shadow: inset 0 -2px var(--primary); }
+  .cols { flex: 1; min-height: 0; display: flex; gap: 8px; position: relative; }
+  .left { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+  .ctx { height: 28px; display: flex; align-items: center; gap: 8px; color: var(--dim); font: 12px var(--mono); padding: 0 4px; }
+  .term { flex: 1; min-height: 0; background: var(--lowest); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; font: 12.5px/19px var(--mono); color: var(--ink); position: relative; overflow: hidden; }
+  .term .d { color: var(--dim); } .term .g { color: var(--done); } .term .p { color: #7fd8dc; }
+  .term .box { position: absolute; left: 14px; right: 14px; bottom: 12px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 5px 2px; }
+  .cursor { display: inline-block; width: 8px; height: 15px; background: var(--primary); vertical-align: -3px; }
+  .cursor.off { background: none; box-shadow: inset 0 0 0 1px var(--outline); }
+  .closed { position: absolute; left: 8px; right: 8px; bottom: 8px; min-height: 46px; background: var(--dialog); border: 1px solid var(--waiting); border-radius: 10px; padding: 7px 8px 7px 12px; display: flex; align-items: center; gap: 9px; font: 13px/17px var(--ui); }
+  .closed small { display: block; font-size: 11.5px; line-height: 15px; color: var(--dim); }
+
+  /* Inspector: 320 px, padding 16 px (src/inspector.rs) */
+  .insp { width: 320px; flex-shrink: 0; background: var(--dialog); border-radius: 16px; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  .narrow .insp { position: absolute; right: 0; top: 0; bottom: 0; box-shadow: -14px 0 40px rgba(0,0,0,.65); border: 1px solid var(--line); }
+  .ihead { display: flex; align-items: center; gap: 10px; padding: 14px 16px 10px; flex-shrink: 0; }
+  .iicon { width: 32px; height: 32px; border-radius: 16px; background: var(--high); display: grid; place-items: center; color: var(--primary); flex-shrink: 0; }
+  .ihead b { font-size: 14px; font-weight: 500; display: block; } .small { font-size: 11px; line-height: 15px; color: var(--dim); }
+  .icon { width: 28px; height: 28px; border-radius: 14px; display: grid; place-items: center; color: var(--dim); flex-shrink: 0; } .icon:hover { background: var(--hover); }
+  .istat { margin: 0 16px 10px; border-radius: 10px; padding: 7px 11px; display: flex; align-items: center; gap: 8px; background: var(--high); flex-shrink: 0; }
+  .istat.w { background: var(--waiting-box); color: var(--waiting); }
+  .sp { flex: 1; min-width: 0; } .row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .dot { width: 8px; height: 8px; border-radius: 4px; background: var(--dim); flex-shrink: 0; } .dot.run { background: var(--primary); } .dot.w { background: var(--waiting); } .dot.ok { background: var(--done); } .dot.err { background: var(--error); }
+  .pill { font-size: 11px; line-height: 18px; height: 18px; padding: 0 7px; border-radius: 9px; background: var(--sec); color: var(--on-sec); white-space: nowrap; }
+  .pill.w { background: var(--waiting-box); color: var(--waiting); }
+  .med { font-weight: 500; }
+  .kick { font-size: 11px; font-weight: 500; color: var(--dim); letter-spacing: .2px; }
+  .word { height: 30px; padding: 0 11px; border-radius: 15px; color: var(--primary); font-weight: 500; white-space: nowrap; } .word:hover { background: var(--hover); }
+  .word.fill { background: var(--sec); color: var(--on-sec); }
+  .prim { height: 30px; padding: 0 14px; border-radius: 15px; background: var(--primary); color: var(--on-primary); font-weight: 500; white-space: nowrap; }
+  .prim:disabled { background: none; box-shadow: inset 0 0 0 1px var(--outline); color: var(--dim); }
+  .link { color: var(--primary); font-size: 11.5px; font-weight: 500; }
+
+  /* Version with sections */
+  .secs { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; display: flex; flex-direction: column; padding: 0 8px 8px; gap: 6px; }
+  .sec { background: var(--surface); border-radius: 12px; flex-shrink: 0; display: flex; flex-direction: column; min-height: 0; }
+  .sec-h { display: flex; align-items: center; gap: 7px; height: 38px; padding: 0 8px 0 10px; width: 100%; border-radius: 12px; flex-shrink: 0; } .sec-h:hover { background: var(--high); }
+  .chev { width: 12px; color: var(--dim); font-size: 10px; } .grip { color: var(--outline); font-size: 12px; letter-spacing: -2px; padding: 0 3px; cursor: grab; }
+  .sec-b { padding: 2px 10px 11px; display: flex; flex-direction: column; gap: 9px; }
+  .sec.top { max-height: calc(100% - 132px); box-shadow: inset 0 0 0 1px var(--waiting); }
+  .sec.top .sec-b { min-height: 0; flex: 1; } .sec.top .q { flex: 0 1 auto; } .sec.top .card, .sec.top .kick { flex-shrink: 0; }
+  .sec.lift { box-shadow: 0 8px 24px rgba(0,0,0,.6), inset 0 0 0 2px var(--primary); background: var(--high); }
+  .drop { height: 3px; border-radius: 2px; background: var(--primary); flex-shrink: 0; }
+
+  /* A question */
+  .q { display: flex; flex-direction: column; gap: 9px; min-height: 0; }
+  .q-body { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; scrollbar-width: none; min-height: 0; padding: 2px; }
+  .q-body > * { flex-shrink: 0; }
+  .q h3 { margin: 0; font-size: 15px; line-height: 20px; font-weight: 500; }
+  .opt { display: flex; gap: 9px; padding: 8px 10px; border-radius: 12px; border: 1px solid var(--outline); background: var(--high); width: 100%; }
+  .opt .n { width: 18px; color: var(--dim); font-size: 12px; font-weight: 500; }
+  .opt.on { border-color: var(--primary); background: var(--sec); box-shadow: 0 0 0 1px var(--primary); }
+  .opt small { display: block; font-size: 12px; line-height: 16px; color: var(--dim); }
+  .own { width: 100%; height: 34px; border-radius: 17px; border: 1px solid var(--outline); background: var(--lowest); color: var(--ink); padding: 0 13px; font: 13px var(--ui); flex-shrink: 0; }
+  .own::placeholder { color: var(--dim); }
+  .keys { font-size: 11px; line-height: 15px; color: var(--dim); }
+  .foot { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .note { border-radius: 10px; padding: 8px 10px; background: var(--sec); color: var(--on-sec); font-size: 12.5px; line-height: 17px; }
+  .note.w { background: var(--waiting-box); color: var(--waiting); } .note.e { background: var(--error-box); color: var(--error); }
+  .card { background: var(--high); border-radius: 12px; padding: 9px 11px; display: flex; flex-direction: column; gap: 5px; }
+  .link:disabled { color: var(--outline); }
+  .confirm { border: 1px solid var(--waiting); border-radius: 12px; padding: 10px 11px; display: flex; flex-direction: column; gap: 8px; background: var(--dialog); }
+  .confirm.calm { border-color: var(--outline); }
+  .steps { display: flex; gap: 4px; } .steps span { font-size: 12px; padding: 4px 9px; border-radius: 13px; color: var(--dim); } .steps .on { background: var(--sec); color: var(--on-sec); }
+
+  /* Messages */
+  .badge { font: 10px/16px var(--mono); padding: 0 5px; border-radius: 4px; background: var(--sec); color: var(--on-sec); }
+  .who { font: 11px/15px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .txt { font-size: 12.5px; line-height: 17px; overflow-wrap: anywhere; }
+  .clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; } .clamp.two { -webkit-line-clamp: 2; }
+  .hist { padding: 7px 0; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 3px; } .hist:first-child { border-top: 0; }
+  .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; border: 1px solid var(--outline); border-radius: 14px; height: 28px; overflow: hidden; }
+  .seg button { font-size: 12px; font-weight: 500; text-align: center; } .seg button + button { border-left: 1px solid var(--outline); } .seg .on { background: var(--sec); color: var(--on-sec); }
+  .err { color: var(--error); }
+</style>
+</head>
+<body>
+<div class="review" role="region" aria-label="設計稿說明">
+  <div class="rv"><h1>#510 立刻交給代理（Send now…）</h1><span class="rv-pill">第 1 版 · 草稿 · 待核准</span></div>
+  <div class="rv">
+    <span class="rv-group"><button data-set="win" data-val="wide">一般寬度</button><button data-set="win" data-val="narrow">窄視窗</button></span>
+  </div>
+  <div class="rv" id="states"></div>
+  <div class="rv-note" id="note"></div>
+</div>
+<div id="stage"></div>
+<script>
+(function() {
+  let S = null;
+  const W = () => [
+    { id: "1", from: "checkout:console", ago: "3 h 12 min", long: true, text: "The first tests of the checkout form are ready. Please check: 1. Is the error text clear when the network is down? 2. Can the migration run twice without a second copy of the records? 3. Write what you did not test." },
+    { id: "2", from: "checkout:tests", ago: "18 min", text: "214 tests pass on my branch." }];
+  const R = () => [
+    { who: "checkout:console", ago: "42 min", text: "Start with the form, then the migration.", st: "delivered" },
+    { who: "checkout:tests", ago: "1 h", text: "Which branch do you use?", st: "taken" },
+    { who: "docs:console", ago: "2 h", text: "Please add the new field to the guide.", st: "withdrawn" }];
+  const T = () => [
+    { who: "To checkout:console", ago: "35 min", text: "The form is split into three parts.", st: "delivered" },
+    { who: "To checkout:old", ago: "1 h", text: "Do you still need the old API?", st: "failed", why: "the tab was closed" }];
+  const MUST = () => ({ id: "m1", kind: "must", name: "Old data", ago: "1 min", text: "Delete the 14 old test records, or archive them first?", opts: [["Archive them first", "Can be restored at any time.", 1], ["Delete them", "Cannot be undone."]] });
+  const fill = s => { s.page = "messages"; s.msgs = W(); s.received = R(); s.sent = T(); };
+  const show = (s, more) => { fill(s); s.open = { messages: true }; Object.assign(s, more); };
+  const STATES = {
+    "card": ["等待中的訊息", "代理正在工作時，每一則等待中的訊息都有「Send now…」。不按的話，和現在一樣在這一輪結束後依序送出。", s => show(s)],
+    "confirm": ["確認一次", "在同一張卡片裡確認。焦點在「Cancel」，所以多按一次 Enter 不會送出。第二則可以先送，其他的順序不變。", s => show(s, { send: { id: "2", at: "confirm" } })],
+    "sending": ["送出中", "很短。這段時間不能再送別則，也不能取消，因為可能已經開始輸入。", s => show(s, { send: { id: "2", at: "busy" } })],
+    "done": ["已交給代理", "訊息離開等待清單，出現在「Received」。上面的說明 3 秒後消失。", s => { show(s, { said: "Handed over into the running turn." }); const m = s.msgs.pop(); s.received.unshift({ who: m.from, ago: "now", text: m.text, st: "delivered" }); s.termLine = `<span class="d">❯</span> 214 tests pass on my branch.<br><span class="d">&nbsp;&nbsp;From checkout:tests</span>`; }],
+    "failed": ["沒送出，繼續等", "還沒輸入任何字就停下來。訊息留在原來的位置，之後照舊送出，也可以再按一次。", s => show(s, { send: { id: "2", at: "failed", why: "the input box changed" } })],
+    "unknown": ["不確定有沒有送到", "已經開始輸入，但沒看到結果。這一則不會再送，避免代理收到兩次。文字和現在一樣。", s => { show(s); const m = s.msgs.pop(); s.received.unshift({ who: m.from, ago: "now", text: m.text, st: "unsure", why: "the input box could not be read after the message was typed" }); }],
+    "draft": ["輸入框有你的草稿", "不會動到草稿，所以按鈕不能按。清空輸入框就能用。", s => { show(s, { block: true, reason: "Draft or prompt in input box — waiting to retry." }); s.draft = "and keep the old API for"; }],
+    "question": ["代理在等你回答", "先回答問題。權限和登入提示也一樣：不能按，原因寫在上面。", s => { show(s, { block: true, reason: "Waiting for your answer." }); s.q = [MUST()]; s.since = "1 min"; s.termLine = `<span style="color:var(--waiting)">●</span> Waiting for your answer…`; }],
+    "agy": ["agy 不能插話", "如果量測確定 agy 做不到，就沒有按鈕，只有一句話。", s => show(s, { agent: "agy", noSend: true, reason: "agy takes messages only after its turn. Delivered in order then." })],
+    "waits": ["等了很久", "長時間不結束的一輪，例如 Codex 的 persistent。不用琥珀色，也不通知；你看到就可以按。", s => { show(s, { agent: "Codex · persistent", since: "19 h" }); s.msgs = s.msgs.slice(0, 1); }]
+  };
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const btn = (label, act, cls = "word", data = "", off = false) => `<button class="${cls}" data-act="${act}" ${data} ${off ? "disabled" : ""}>${label}</button>`;
+  const dot = c => `<i class="dot ${c}"></i>`;
+  const pill = (t, w) => `<span class="pill ${w ? "w" : ""}">${t}</span>`;
+  const row = (...x) => `<div class="row">${x.join("")}</div>`;
+  const sp = `<span class="sp"></span>`;
+  const NAMES = { overview: "Overview", processes: "Processes", questions: "Questions", messages: "Messages" };
+
+  const overview = () => `
+    ${S.shell ? "" : `<div class="kick">TASK</div><div class="txt">Refactor the checkout form</div>`}
+    <div class="kick">CHANGES</div>${row(`<span>3 files</span>`, sp, `<span style="color:var(--done)">+42</span>`, `<span class="err">−8</span>`)}
+    <div class="kick">RESOURCES</div>${row(`<span class="small">3 processes · 12% CPU · 410 MB</span>`)}
+    ${row(`<span class="small">Auto-Ask · Inherit (ON)</span>`, sp, btn("Tab settings", "none", "link"))}`;
+  const processes = () => `<div class="kick">IN THIS TAB</div>
+    <div class="card"><span class="who">cargo test --workspace</span><span class="small">02:14 · 8% CPU · 280 MB</span></div>
+    <div class="card"><span class="who">claude</span><span class="small">18:40 · 1% CPU · 130 MB</span></div>`;
+
+  // ----- questions -----
+  function mustCard(q) {
+    const body = S.asking
+      ? `<h3>${esc(q.text)}</h3><div class="small">What do you want to know? The agent explains and asks again.</div>`
+      : `<h3>${esc(q.text)}</h3>${q.opts.map((o, i) => `<button class="opt ${q.pick === i ? "on" : ""}" data-act="pick" data-q="${q.id}" data-i="${i}"><span class="n">${i + 1}</span><span class="sp"><span class="med">${esc(o[0])}</span>${o[2] ? ` ${pill("Recommended")}` : ""}<small>${esc(o[1])}</small></span></button>`).join("")}`;
+    const field = `<input class="own" id="own" placeholder="${S.asking ? "What do you mean by …?" : "Or write your own answer"}" value="${esc(S.asking ? S.askText : q.own || "")}">`;
+    const confirm = `<div class="confirm"><span class="med">Tell the agent to stop?</span><span class="small">It ends its turn and waits for you. It does not choose by itself.</span><div class="foot">${sp}${btn("Keep the question", "close-no")}${btn("Tell it to stop", "close-yes", "word fill")}</div></div>`;
+    const steps = q.steps ? `<div class="steps">${q.steps.map((s, i) => `<span class="${i === 0 ? "on" : ""}">${i + 1} ${s}</span>`).join("")}</div>` : "";
+    return `<div class="q">
+      ${row(pill("Needs an answer", 1), `<span class="small">${q.ago}</span>`, sp, `<button class="icon" title="Tell the agent to stop" data-act="close">✕</button>`)}
+      ${q.from ? `<span class="med">${esc(q.from)}</span>` : ""}${q.total ? `<span class="small">${q.total}</span>` : ""}${q.cut ? `<div class="note">The agent stopped waiting after 10 min. Your answer goes to it as a message.</div>` : ""}${steps}
+      ${S.closing ? confirm : ""}<div class="q-body">${body}</div>
+      ${S.closing ? "" : field + `<div class="foot">${S.asking ? btn("Back to the choices", "ask-back") : q.cut ? "" : btn("Ask the agent first", "ask-first")}${sp}${btn(S.asking ? "Ask" : q.steps ? "Next" : "Answer", S.asking ? "ask-send" : "answer", "prim", `data-q="${q.id}"`, !S.asking && q.pick == null && !q.own)}</div>
+      <div class="keys">${S.asking ? "Enter Ask · Esc Back to the choices" : `↑↓ Options · 1–${q.opts.length} Focus · Enter Pick${S.locked === "closed" ? "" : " · Esc Terminal"}`}</div>`}
+    </div>`;
+  }
+  function laterCard(q) {
+    if (q.done) return `<div class="card">${row(dot("ok"), `<span class="med">${esc(q.name)}: ${esc(q.done)}</span>`)}<span class="small">${q.doneNote}</span></div>`;
+    if (!q.open) return `<button class="card" data-act="open-later" data-q="${q.id}">${row(`<span class="med">${esc(q.name)}</span>`, `<span class="small">Goes on with “${esc(q.opts[q.going][0])}”</span>`, sp, `<span class="small">${q.ago}</span>`)}</button>`;
+    const chosen = q.pick != null && q.pick !== q.going;
+    return `<div class="card" style="gap:8px">
+      ${row(pill("Can wait"), q.from ? `<span class="who">${esc(q.from)}</span>` : "", sp, `<span class="small">${q.ago}</span>`)}
+      ${q.ended ? `<div class="note">This agent has ended. An answer cannot reach it any more.</div>` : `<div class="note">The agent goes on with “${esc(q.opts[q.going][0])}”.</div>`}
+      <h3 style="margin:0;font-size:14px;line-height:19px;font-weight:500">${esc(q.text)}</h3>
+      ${q.opts.map((o, i) => `<button class="opt ${q.pick === i ? "on" : ""}" style="background:var(--dialog)" data-act="pick" data-q="${q.id}" data-i="${i}" ${q.ended ? "disabled" : ""}><span class="n">${i + 1}</span><span class="sp"><span class="med">${esc(o[0])}</span>${i === q.going ? ` ${pill("In use")}` : ""}<small>${esc(o[1])}</small></span></button>`).join("")}
+      ${q.ended ? `<div class="foot">${btn("Copy the question", "none")}${sp}${btn("Remove", "keep", "word", `data-q="${q.id}"`)}</div>` : `<input class="own" placeholder="Or write your own answer"><div class="foot">${btn(`Keep “${esc(q.opts[q.going][0])}”`, "keep", "word", `data-q="${q.id}"`)}${sp}${btn("Send answer", "later-send", "prim", `data-q="${q.id}"`, !chosen)}</div>`}
+    </div>`;
+  }
+  const must = () => S.q.filter(q => q.kind === "must");
+  const later = () => S.q.filter(q => q.kind === "later");
+  const openLater = () => later().filter(q => !q.done && !q.ended);
+  function questions() {
+    if (S.forwarded) return `<div class="card">${row(dot("w"), `<span class="med">Waiting in checkout:console (1 of 2)</span>`)}<span class="small">The answer returns only to this tab.</span><div class="foot">${sp}${btn("Go to console", "none")}</div></div>`;
+    let out = "";
+    if (must().length) out += mustCard(must()[0]);
+    if (later().length) out += must().length && !S.showLater ? btn(`${later().length} more can wait ›`, "show-later", "link") : later().map(laterCard).join("");
+    return out || `<span class="small">No question waits.</span>`;
+  }
+
+  // ----- messages -----
+  const waitingMsgs = () => S.msgs || [];
+  const STATUS = { delivered: "Delivered", taken: "Taken by the agent", withdrawn: "Withdrawn by the sender", failed: "Not delivered", unsure: "Not certain" };
+  function waitCard(m, i) {
+    const at = S.send && S.send.id === m.id ? S.send.at : "", busy = S.send && S.send.at === "busy";
+    const more = m.text.length > 120 && !at ? btn(S.more[m.id] ? "Show less" : "Show more", "more", "link", `data-m="${m.id}"`) : "";
+    const send = S.noSend ? "" : btn("Send now…", "send-now", "link", `data-m="${m.id}"`, S.block || busy);
+    const foot = at === "confirm" ? `<div class="confirm calm"><span class="med">Hand it over now, into the running turn?</span><span class="small">The agent may change what it does. Other messages keep their order.</span><div class="foot">${sp}${btn("Cancel", "send-no")}${btn("Send now", "send-yes", "prim")}</div></div>`
+      : at === "busy" ? row(dot("run"), `<span class="small">Handing it over…</span>`)
+      : (at === "failed" ? `<span class="small">Not handed over: ${S.send.why}. It waits as before.</span>` : "") + (more || send ? row(more, sp, send) : "");
+    return `<div class="card">${row(`<span class="badge">#${i + 1}</span>`, `<span class="who">${esc(m.from)}</span>`, sp, `<span class="small">${m.ago}</span>`)}
+      <div class="txt ${S.more[m.id] ? "" : "clamp"}">${esc(m.text)}</div>${m.long ? `<span class="small">Waiting for a long time (this turn has not ended).</span>` : ""}${foot}</div>`;
+  }
+  function histRow(m) {
+    return `<div class="hist">${row(`<span class="who">${esc(m.who)}</span>`, sp, `<span class="small">${m.ago}</span>`)}<div class="txt clamp two">${esc(m.text)}</div>
+      ${row(m.st === "failed" ? dot("err") : "", `<span class="small ${m.st === "failed" ? "err" : ""}">${STATUS[m.st]}${m.why ? `: ${m.why}` : ""}</span>`)}</div>`;
+  }
+  function messages() {
+    const w = waitingMsgs(), all = (S.dir === "sent" ? S.sent : S.received) || [], few = S.cap && !S.showAll ? all.slice(0, S.cap) : all;
+    const none = !w.length && !(S.received || []).length && !(S.sent || []).length;
+    if (none) return `<span class="small">No messages. What other tabs send to this tab appears here.</span>`;
+    return `${S.said && !must().length ? `<div class="note">${S.said}</div>` : ""}${w.length ? `<div class="kick">WAITING</div><span class="small">${S.reason}</span>${w.map(waitCard).join("")}` : `<span class="small">No message waits.</span>`}
+      <div class="seg" role="radiogroup" aria-label="Which messages">${[["received", "Received"], ["sent", "Sent"]].map(([k, l]) => `<button role="radio" aria-checked="${S.dir === k}" class="${S.dir === k ? "on" : ""}" data-act="dir" data-v="${k}">${S.dir === k ? "✓ " : ""}${l}</button>`).join("")}</div>
+      <div>${few.map(histRow).join("") || `<span class="small">Nothing ${S.dir === "sent" ? "sent" : "received"} yet.</span>`}</div>
+      ${few.length < all.length ? btn(`Show all (${S.total || all.length})`, "show-all", "link") : `<span class="small">The list starts again when Rusterm restarts.</span>`}`;
+  }
+
+  // ----- the Inspector -----
+  const BODY = { overview, processes, questions, messages };
+  function summary(k) {
+    const n = waitingMsgs().length;
+    if (k === "overview") return `<span class="small">main · 3 files</span>`;
+    if (k === "processes") return `<span class="small">3</span>`;
+    if (k === "questions") return must().length || S.forwarded ? pill("1 waits", 1) : openLater().length ? pill(`${openLater().length} can wait`) : `<span class="small">${S.ended && S.q.length ? "Not answered" : "None"}</span>`;
+    return n ? pill(`${n} waiting`) : `<span class="small">${(S.received || []).length ? "None waiting" : "None"}</span>`;
+  }
+  function order() {
+    const list = S.order.filter(k => !(S.shell && k === "processes") && !(S.shell && k === "questions" && !S.q.length));
+    return must().length && !S.noPin ? ["questions", ...list.filter(k => k !== "questions")] : list;
+  }
+  function section(k) {
+    const top = k === "questions" && must().length && !S.noPin, open = top ? !S.foldedQ : S.open[k];
+    return `${S.dropBefore === k ? `<div class="drop"></div>` : ""}<div class="sec ${top && open ? "top" : ""} ${S.lift === k ? "lift" : ""}"><button class="sec-h" data-act="${top ? "fold-q" : "fold"}" data-k="${k}" aria-expanded="${!!open}"><span class="chev">${open ? "▼" : "▶"}</span><span class="med">${NAMES[k]}</span><span class="sp"></span>${summary(k)}${top ? "" : `<span class="grip" title="Drag to move. Keyboard: Option and up or down.">⋮⋮</span>`}</button>${open ? `<div class="sec-b">${BODY[k]()}</div>` : ""}</div>`;
+  }
+  function inspector() {
+    const w = must().length || S.forwarded, status = S.ended ? ["", "Exited"] : w ? ["w", "Waiting for your answer"] : S.shell ? ["", "Idle"] : S.idle ? ["ok", "Done"] : ["run", "Running"];
+    const head = `<div class="ihead"><span class="iicon">${S.shell ? "›_" : "✦"}</span><span class="sp"><b>${esc(S.tab)}</b><span class="small">${S.shell ? "Shell · rush" : S.agent}</span></span>${S.win === "narrow" ? btn("Return", "none", "word fill") : ""}<button class="icon" title="Close Inspector" data-act="none">✕</button></div>
+      <div class="istat ${w ? "w" : ""}">${dot(status[0])}<span class="sp med">${status[1]}</span><span class="small" ${w ? 'style="color:inherit"' : ""}>${S.since}</span></div>`;
+    return `<div class="insp">${head}<div class="secs">${order().map(section).join("")}</div></div>`;
+  }
+  function windowView() {
+    const w = must().length || S.forwarded, own = S.draft || "";
+    const lines = S.shell ? `<span class="p">~/checkout ❯</span> git status<br><span class="d">On branch main, 3 files changed</span><br><br><span class="p">~/checkout ❯</span> <i class="cursor"></i>`
+      : `<span class="d">❯</span> Refactor the checkout form<br><br><span class="g">●</span> I split the form into three parts.<br><span class="g">●</span> cargo test --workspace<br><span class="d">&nbsp;&nbsp;⎿ 214 passed</span><br><br>${S.termLine || ""}`;
+    const box = S.shell || S.ended ? "" : `<div class="box"><span class="d">❯</span> ${own}<i class="cursor ${S.locked === "closed" ? "off" : ""}"></i></div>`;
+    const closed = S.locked === "closed" ? `<div class="closed">${dot("w")}<span class="sp"><span class="med">${S.forwarded ? "The question is in checkout:console" : "The agent waits for your answer"}</span><small>You can scroll and copy. Ctrl+C still stops the agent.</small></span>${S.forwarded ? btn("Go to console", "none", "word fill") : S.lock === "soft" ? btn("Write here anyway", "unlock", "word fill") : ""}</div>` : "";
+    const mark = S.ended ? "" : w ? pill("1 waits", 1) : openLater().length ? pill(`? ${openLater().length}`) : "";
+    const n = waitingMsgs().length;
+    return `<div class="win ${S.win}"><div class="side"><div class="lights"><i></i><i></i><i></i></div><div class="ws on">${dot(w ? "w" : "run")}<span class="sp">checkout<small>3 tabs</small></span></div><div class="ws">${dot("")}<span class="sp">docs<small>1 tab</small></span></div></div>
+      <div class="main"><div class="tabs"><span class="tab on">${dot(w ? "w" : S.shell || S.ended ? "" : S.idle ? "ok" : "run")}${esc(S.tab)}${mark}${n ? pill(n) : ""}</span><span class="tab">${dot("run")}checkout:tests</span><span class="tab">${dot("")}${S.shell ? "checkout:login" : "rush"}</span></div>
+      <div class="cols"><div class="left"><div class="ctx"><span>~/checkout</span><span class="pill">main</span></div><div class="term">${lines}${box}${closed}</div></div>${inspector()}</div></div></div>`;
+  }
+  const BASE = () => ({ win: S ? S.win : "wide", page: "questions", tab: "checkout:login", agent: "Claude Code", since: "4 min", q: [], more: {}, open: {}, order: ["overview", "processes", "questions", "messages"], dir: "received", reason: "Agent is working. Delivered in order after this turn ends.", received: [], sent: [], msgs: [] });
+
+  function act(b) {
+    const d = b.dataset, q = S.q.find(x => x.id === d.q);
+    switch (d.act) {
+      case "pick": q.pick = Number(d.i); break;
+      case "answer": S.q = S.q.filter(x => x !== q); S.locked = ""; S.said = `Answered: ${esc(q.pick != null ? q.opts[q.pick][0] : q.own)}`; S.open.questions = true; break;
+      case "ask-first": S.asking = true; S.askText = ""; break;
+      case "ask-back": S.asking = false; break;
+      case "ask-send": S.asking = false; S.q = S.q.filter(x => x.kind !== "must"); S.locked = ""; S.said = "Your question went to the agent. It explains and asks again."; S.open.questions = true; break;
+      case "close": S.closing = true; break;
+      case "close-no": S.closing = false; break;
+      case "close-yes": S.closing = false; S.q = S.q.filter(x => x.kind !== "must"); S.locked = ""; S.said = "The agent was told to stop and wait for you."; S.open.questions = true; break;
+      case "show-later": S.showLater = true; break;
+      case "fold-q": S.foldedQ = !S.foldedQ; break;
+      case "unlock": S.locked = ""; break;
+      case "open-later": S.q.forEach(x => { x.open = x === q; }); break;
+      case "keep": S.q = S.q.filter(x => x !== q); break;
+      case "later-send": q.done = q.opts[q.pick][0]; q.doneNote = "Waits under Messages until this turn ends."; S.msgs = [...S.msgs, { id: "a" + q.id, from: "You", ago: "now", text: `Answer to “${q.text}”: ${q.done}` }]; break;
+      case "fold": S.open[d.k] = !S.open[d.k]; break;
+      case "page": S.page = d.page; break;
+      case "dir": S.dir = d.v; S.showAll = false; break;
+      case "more": S.more[d.m] = !S.more[d.m]; break;
+      case "show-all": S.showAll = true; break;
+      case "send-now": S.send = { id: d.m, at: "confirm" }; break;
+      case "send-no": S.send = null; break;
+      case "send-yes": { S.send.at = "busy"; const id = S.send.id, view = S.view; setTimeout(() => { if (S.view !== view || !S.send || S.send.at !== "busy") return; const m = S.msgs.find(x => x.id === id); S.msgs = S.msgs.filter(x => x !== m); S.received.unshift({ who: m.from, ago: "now", text: m.text, st: "delivered" }); S.send = null; S.said = "Handed over into the running turn."; render(); }, 900); break; }
+      default: return false;
+    }
+    return true;
+  }
+  document.addEventListener("click", e => {
+    const b = e.target.closest("button"); if (!b) return;
+    const d = b.dataset;
+    if (d.state) { load(d.state); return; }
+    if (d.set) { S[d.set] = d.val; render(); return; }
+    if (act(b)) render();
+  });
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape") { if (S.send && S.send.at === "confirm") S.send = null; else if (S.closing) S.closing = false; else if (S.asking) S.asking = false; else return; render(); }
+    const h = e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown") && document.activeElement.closest?.(".sec-h");
+    if (h) { e.preventDefault(); const k = h.dataset.k, i = S.order.indexOf(k), j = i + (e.key === "ArrowUp" ? -1 : 1); if (j >= 0 && j < S.order.length) { S.order.splice(i, 1); S.order.splice(j, 0, k); render(); document.querySelector(`.sec-h[data-k="${k}"]`).focus(); } }
+  });
+  function load(name) {
+    const old = S; S = BASE(); if (old) Object.assign(S, { win: old.win });
+    S.view = name; STATES[name][2](S); render();
+  }
+  function render() {
+    document.getElementById("stage").innerHTML = windowView();
+    document.getElementById("note").innerHTML = `<b>${STATES[S.view][0]}：</b>${STATES[S.view][1]}`;
+    document.querySelectorAll("[data-state]").forEach(b => b.classList.toggle("on", b.dataset.state === S.view));
+    document.querySelectorAll("[data-set]").forEach(b => b.classList.toggle("on", S[b.dataset.set] === b.dataset.val));
+    if (S.send && S.send.at === "confirm") document.querySelector('[data-act="send-no"]').focus({ preventScroll: true });
+    if (S.view === "question") { const c = document.querySelectorAll(".card"); if (c.length) c[c.length - 1].scrollIntoView({ block: "end" }); }
+    const own = document.getElementById("own"), q = must()[0];
+    if (own && q) own.addEventListener("input", () => { if (S.asking) S.askText = own.value; else q.own = own.value; const p = document.querySelector('[data-act="answer"]'); if (p) p.disabled = q.pick == null && !q.own; });
+  }
+  const P = new URLSearchParams(location.search);
+  document.getElementById("states").innerHTML = Object.keys(STATES).map(k => `<button data-state="${k}">${STATES[k][0]}</button>`).join("");
+  if (P.get("capture") === "1") document.body.classList.add("is-capture");
+  S = BASE();
+  if (P.get("win") === "narrow") S.win = "narrow";
+  load(STATES[P.get("state")] ? P.get("state") : Object.keys(STATES)[0]);
+})();
+</script>
+</body>
+</html>
