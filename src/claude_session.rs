@@ -1216,7 +1216,7 @@ enum OnUnknown {
     Take,
 }
 
-enum Inner {
+pub(crate) enum Inner {
     Yes,
     No,
     /// Persistent unreadable ancestry (unreadable name, missing/cycle parent, bad file).
@@ -1249,7 +1249,7 @@ pub(crate) fn is_inner(
     }
 }
 
-fn classify_inner(
+pub(crate) fn classify_inner(
     shell: u32,
     pid: u32,
     children: &Children,

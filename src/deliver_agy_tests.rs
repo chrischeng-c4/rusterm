@@ -29,8 +29,6 @@ struct AgyTab {
     in_front: bool,
     /// Optional explicit foreground classification override.
     front: Option<agent::Front>,
-    /// Optional explicit foreground process identity override (`pid`, `start_ns`).
-    front_proc: Option<Option<ProcessId>>,
     /// The job in front: 0 is the one that the stand-in reports from.
     job: u32,
     /// Its `rustermd` does not say which job sent a report.
@@ -66,7 +64,6 @@ impl AgyTab {
             pauses: 0,
             in_front: false,
             front: None,
-            front_proc: None,
             job: 0,
             old_rustermd: false,
             at: Vec::new(),
@@ -205,9 +202,6 @@ impl Tab for AgyTab {
         } else {
             agent::Front::Other
         }
-    }
-    fn front_process(&mut self) -> Option<ProcessId> {
-        self.front_proc.flatten()
     }
 }
 
@@ -2153,6 +2147,40 @@ fn agy_keys_in_time_and_late_letter_between_look_and_paste() {
     assert!(tab.agy.sent.is_empty());
 }
 
+struct StubProc {
+    start_ns: Option<u64>,
+    pgid: Option<u32>,
+    front_job: Option<u32>,
+}
+
+impl crate::turn_over::ProcEnv for StubProc {
+    fn shell_pid(&self) -> Option<u32> {
+        Some(10)
+    }
+    fn is_descendant(&self, _: u32, _: u32) -> bool {
+        true
+    }
+    fn process_start_ns(&self, _: u32) -> Option<u64> {
+        self.start_ns
+    }
+    fn process_pgid(&self, pid: u32) -> Option<u32> {
+        if pid == 10 {
+            Some(10)
+        } else {
+            self.pgid
+        }
+    }
+    fn front_job(&self, _: u32) -> Option<u32> {
+        self.front_job
+    }
+    fn is_inner(&self, _: u32, _: u32) -> Option<bool> {
+        Some(false)
+    }
+    fn claude_session_status(&self, _: u32) -> Option<String> {
+        None
+    }
+}
+
 #[test]
 fn unreadable_front_process_retries_as_slow_not_ended_for_agy() {
     let dummy_confirmed = crate::turn_over::Confirmed {
@@ -2162,20 +2190,31 @@ fn unreadable_front_process_retries_as_slow_not_ended_for_agy() {
             agent: "agy".to_owned(),
             kinds: vec!["task".to_owned()],
         },
+        start_ns: 1_000,
         second: crate::turn_over::SecondSign::AgyFooter(vec![("task".to_owned(), 1)]),
     };
     for is_bg in [false, true] {
         let mut tab = AgyTab::new(FakeAgy::default());
         tab.front = Some(agent::Front::Unknown);
         let handover = if is_bg {
-            Handover::new_background(
+            let h = Handover::new_background(
                 1,
                 Program::Agy,
                 dummy_confirmed.clone(),
                 None,
                 None,
-                None,
+                Some(10),
                 crate::turn_over::TurnMarks::new(),
+            );
+            Arc::new(
+                Arc::try_unwrap(h)
+                    .ok()
+                    .unwrap()
+                    .with_proc_env(Arc::new(StubProc {
+                        start_ns: Some(1_000),
+                        pgid: Some(100),
+                        front_job: Some(100),
+                    })),
             )
         } else {
             Handover::new_normal(crate::turn_over::TurnMarks::new())
@@ -2198,52 +2237,64 @@ fn unreadable_front_process_retries_as_slow_not_ended_for_agy() {
 
 #[test]
 fn replaced_agy_process_with_new_pid_or_start_time_gets_zero_bytes() {
-    let dummy_confirmed = crate::turn_over::Confirmed {
+    let confirmed = crate::turn_over::Confirmed {
         over: crate::turn_over::OverSign {
             t: 1,
             pid: 100,
             agent: "agy".to_owned(),
             kinds: vec!["task".to_owned()],
         },
+        start_ns: 1_000,
         second: crate::turn_over::SecondSign::AgyFooter(vec![("task".to_owned(), 1)]),
     };
-    for is_bg in [false, true] {
-        for (label, replacement) in [
-            (
-                "new pid",
-                ProcessId {
-                    pid: 200,
-                    start_ns: 1_000,
-                },
-            ),
-            (
-                "reused pid with new start time",
-                ProcessId {
-                    pid: 100,
-                    start_ns: 2_000,
-                },
-            ),
-        ] {
-            let mut tab = AgyTab::new(FakeAgy::default());
+    for (label, stub) in [
+        (
+            "unreadable start_ns",
+            StubProc {
+                start_ns: None,
+                pgid: Some(100),
+                front_job: Some(100),
+            },
+        ),
+        (
+            "different foreground job",
+            StubProc {
+                start_ns: Some(1_000),
+                pgid: Some(100),
+                front_job: Some(200),
+            },
+        ),
+        (
+            "reused pid with new start time",
+            StubProc {
+                start_ns: Some(2_000),
+                pgid: Some(100),
+                front_job: Some(100),
+            },
+        ),
+    ] {
+        let env = Arc::new(stub);
+        for state_tag in ["idle", "done", "working"] {
+            let mut agy = FakeAgy::default();
+            agy.working = state_tag == "working";
+            let mut tab = AgyTab::new(agy);
             tab.front = Some(agent::Front::Agent(Program::Agy));
-            tab.front_proc = Some(Some(replacement));
-            let handover = if is_bg {
-                Handover::new_background(
-                    1,
-                    Program::Agy,
-                    dummy_confirmed.clone(),
-                    None,
-                    None,
-                    None,
-                    crate::turn_over::TurnMarks::new(),
-                )
-            } else {
-                Handover::new_normal(crate::turn_over::TurnMarks::new())
-            };
-            handover.fix_recipient(ProcessId {
-                pid: 100,
-                start_ns: 1_000,
-            });
+            if state_tag == "done" {
+                let s = tab.agy.screen().replace("state=idle", "state=done");
+                tab.screen = Some(s);
+            }
+            let h = Handover::new_background(
+                1,
+                Program::Agy,
+                confirmed.clone(),
+                None,
+                None,
+                Some(10),
+                crate::turn_over::TurnMarks::new(),
+            );
+            let handover = Arc::new(Arc::try_unwrap(h).ok().unwrap().with_proc_env(
+                Arc::clone(&env) as Arc<dyn crate::turn_over::ProcEnv + Send + Sync>,
+            ));
             let message = Message {
                 whom: For::Agent(Program::Agy),
                 guard: TurnGuard::from_handover(handover),
@@ -2251,12 +2302,12 @@ fn replaced_agy_process_with_new_pid_or_start_time_gets_zero_bytes() {
             };
             assert_eq!(
                 try_now(&mut tab, &message),
-                not(Why::Ended),
-                "is_bg={is_bg} {label}: agy B must never receive agy A's message"
+                not(Why::Working),
+                "{label} ({state_tag}): must wait with Why::Working"
             );
             assert!(
                 tab.writes.is_empty(),
-                "is_bg={is_bg} {label}: zero bytes written"
+                "{label} ({state_tag}): zero bytes written"
             );
         }
     }
@@ -2308,9 +2359,6 @@ fn agy_handover_stamps_enter_before_stop_and_allows_second_message() {
         }
         fn front(&mut self) -> agent::Front {
             self.inner.front()
-        }
-        fn front_process(&mut self) -> Option<ProcessId> {
-            self.inner.front_process()
         }
     }
 

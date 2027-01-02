@@ -6,8 +6,8 @@
 
 use super::{
     agy, asks, codex, is_several_lines, letters, look, may_arrive, note_work, question, remember,
-    steps, until_now, write_to_submit, Course, Draft, For, Message, ProcessId, Tab, Why,
-    BEFORE_ENTER, ENTER, QUIET, SHOWS,
+    steps, until_now, write_to_submit, Course, Draft, For, Message, Tab, Why, BEFORE_ENTER, ENTER,
+    QUIET, SHOWS,
 };
 use crate::input;
 use crate::input_box::Content;
@@ -151,19 +151,6 @@ pub(crate) fn front_job(shell: Option<u32>) -> Option<u32> {
     let shell = shell.and_then(process)?;
     let group = shell.e_tpgid;
     (group != 0).then_some(if group == shell.pbi_pgid { 0 } else { group })
-}
-
-/// Identity (`pid`, `start_ns`) of the foreground process group leader.
-pub(crate) fn front_process(shell: Option<u32>) -> Option<ProcessId> {
-    let group = shell.and_then(process)?.e_tpgid;
-    if group == 0 {
-        return None;
-    }
-    let start_ns = crate::claude_session::process_start_ns(group)?;
-    Some(ProcessId {
-        pid: group,
-        start_ns,
-    })
 }
 
 fn name(pid: u32) -> Option<Vec<u8>> {
@@ -326,7 +313,7 @@ pub(super) fn attempt(
         tab.to_bottom();
     }
     let strict = message.whom != For::Anyone;
-    let (now, found) = match rests(agent, tab, message, strict)? {
+    let (now, found) = match rests(agent, tab, message, strict, course)? {
         Ok(rests) => rests,
         Err(why) => return Ok(Err(why)),
     };
@@ -339,21 +326,17 @@ pub(super) fn attempt(
     if matches!((agent.hindrance)(&now.screen), Some(Why::MenuBehind)) {
         return Ok(Err(Why::Menu));
     }
-    if let Some(why) = message.guard.check_recipient(tab.front_process()) {
-        return Ok(Err(why));
-    }
     if let Err(why) = check_front_agent(agent, tab, &now, strict) {
+        if now.exit.is_some() {
+            course.terminal_ended = true;
+        }
         return Ok(Err(why));
-    }
-    let proc_now = tab.front_process();
-    if let Some(why) = message.guard.check_recipient(proc_now) {
-        return Ok(Err(why));
-    }
-    if let Some(proc_id) = proc_now {
-        message.guard.fix_recipient(proc_id);
     }
     // Re-check background-handover guard after rests() directly before the first byte.
-    if let Some(why) = message.guard.may_write_with_proc(&now, proc_now) {
+    if let Some(why) = message.guard.may_write(&now) {
+        if now.exit.is_some() {
+            course.terminal_ended = true;
+        }
         return Ok(Err(why));
     }
     if !message.call.begin() {
@@ -493,6 +476,7 @@ fn rests(
     tab: &mut dyn Tab,
     message: &Message,
     strict: bool,
+    course: &mut Course,
 ) -> io::Result<Result<(Now, Option<Content>), Why>> {
     let end = tab.now() + SHOWS;
     let keys = tab.last_keys();
@@ -501,9 +485,9 @@ fn rests(
         tab.pause(QUIET)?;
         let (now, fresh) = look(tab)?;
         if let Err(why) = check_front_agent(agent, tab, &now, strict) {
-            return Ok(Err(why));
-        }
-        if let Some(why) = message.guard.check_recipient(tab.front_process()) {
+            if now.exit.is_some() {
+                course.terminal_ended = true;
+            }
             return Ok(Err(why));
         }
         if asks(&now) {

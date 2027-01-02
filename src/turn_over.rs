@@ -175,11 +175,38 @@ pub(crate) enum SecondSign {
     AgyFooter(Vec<(String, usize)>),
 }
 
-/// Both signs agreeing at one instant.
+/// Both signs agreeing at one instant, bound to the writer process identity
+/// (`over.pid` and its `start_ns`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Confirmed {
     pub(crate) over: OverSign,
+    pub(crate) start_ns: u64,
     pub(crate) second: SecondSign,
+}
+
+impl Confirmed {
+    /// Checks whether `over.pid` still runs with this exact `start_ns` and its
+    /// process group is the foreground job of `shell_pid`.
+    /// Returns `false` both when the process changed/exited and when it cannot
+    /// be read.
+    pub(crate) fn matches_running_process(
+        &self,
+        shell_pid: Option<u32>,
+        env: &dyn ProcEnv,
+    ) -> bool {
+        let Some(shell) = shell_pid else {
+            return false;
+        };
+        if env.process_start_ns(self.over.pid) != Some(self.start_ns) {
+            return false;
+        }
+        let Some(pgid) = env.process_pgid(self.over.pid) else {
+            return false;
+        };
+        let shell_pgid = env.process_pgid(shell);
+        let pid_job = if shell_pgid == Some(pgid) { 0 } else { pgid };
+        env.front_job(shell) == Some(pid_job)
+    }
 }
 
 /// Process and session-file queries used by [`evaluate`] (stubbed in tests).
@@ -230,7 +257,7 @@ impl ProcEnv for LiveProcEnv {
     }
 
     fn is_descendant(&self, shell: u32, pid: u32) -> bool {
-        self.children.between(shell, pid).is_some()
+        self.children.ancestors_up_to(shell, pid).is_some()
     }
 
     fn process_start_ns(&self, pid: u32) -> Option<u64> {
@@ -246,13 +273,18 @@ impl ProcEnv for LiveProcEnv {
     }
 
     fn is_inner(&self, shell: u32, pid: u32) -> Option<bool> {
-        claude_session::is_inner(
+        match claude_session::classify_inner(
             shell,
             pid,
             &self.children,
             &self.folder,
+            &claude_session::process_args,
             &claude_session::process_name,
-        )
+        ) {
+            claude_session::Inner::Yes => Some(true),
+            claude_session::Inner::No => Some(false),
+            claude_session::Inner::UnknownStable | claude_session::Inner::UnknownTransient => None,
+        }
     }
 
     fn claude_session_status(&self, pid: u32) -> Option<String> {
@@ -647,12 +679,12 @@ pub(crate) fn evaluate(
         if env.is_inner(shell, pid) != Some(false) {
             continue;
         }
-        matches.push(over);
+        matches.push((over, proc_start));
     }
     if matches.len() != 1 {
         return None;
     }
-    let over = matches.pop()?;
+    let (over, start_ns) = matches.pop()?;
 
     // Rule 3: at least 1 s old and strictly newer than the last start.
     let age = now_ns.checked_sub(over.t)?;
@@ -703,7 +735,11 @@ pub(crate) fn evaluate(
         Program::Codex | Program::Shell => return None,
     };
 
-    Some(Confirmed { over, second })
+    Some(Confirmed {
+        over,
+        start_ns,
+        second,
+    })
 }
 
 /// Rule 7: runs `check` twice separated by `gap` and returns `Some` only when

@@ -106,18 +106,6 @@ pub(crate) trait Tab {
     fn front(&mut self) -> agent::Front {
         agent::Front::Unknown
     }
-    /// Identity (`pid`, `start_ns`) of the foreground process group leader.
-    fn front_process(&mut self) -> Option<ProcessId> {
-        None
-    }
-}
-
-/// Process identity combining PID and start timestamp in Unix nanoseconds so
-/// a reused PID is never confused with the original recipient (#571 rule 2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ProcessId {
-    pub(crate) pid: u32,
-    pub(crate) start_ns: u64,
 }
 
 /// One delivery attempt's fixed recipient, background-handover proof, and
@@ -130,11 +118,12 @@ pub(crate) struct Handover {
     sessions_dir: Option<std::path::PathBuf>,
     shell_pid: Option<u32>,
     marks: crate::turn_over::TurnMarks,
-    recipient: std::sync::OnceLock<ProcessId>,
     enter_sent_ns: std::sync::atomic::AtomicU64,
     empty_only_flag: bool,
     #[cfg(test)]
     test_check: Option<BeforeSend>,
+    #[cfg(test)]
+    proc_env: Option<Arc<dyn crate::turn_over::ProcEnv + Send + Sync>>,
 }
 
 impl Handover {
@@ -149,16 +138,18 @@ impl Handover {
             sessions_dir: None,
             shell_pid: None,
             marks,
-            recipient: std::sync::OnceLock::new(),
             enter_sent_ns: std::sync::atomic::AtomicU64::new(0),
             empty_only_flag: false,
             #[cfg(test)]
             test_check: None,
+            #[cfg(test)]
+            proc_env: None,
         })
     }
 
     /// Background-work handover while `Working`: enforces empty-only, fixed
-    /// recipient, and full turn-over re-evaluation before the first byte.
+    /// recipient (from `expected`), and full turn-over re-evaluation before the
+    /// first byte.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_background(
         session_id: u64,
@@ -177,29 +168,22 @@ impl Handover {
             sessions_dir,
             shell_pid,
             marks,
-            recipient: std::sync::OnceLock::new(),
             enter_sent_ns: std::sync::atomic::AtomicU64::new(0),
             empty_only_flag: true,
             #[cfg(test)]
             test_check: None,
+            #[cfg(test)]
+            proc_env: None,
         })
     }
 
-    /// Fixes the recipient process identity once (first caller wins).
-    pub(crate) fn fix_recipient(&self, proc_id: ProcessId) {
-        let _ = self.recipient.set(proc_id);
-    }
-
-    /// Verifies `current` against the fixed recipient process identity.
-    /// A changed PID or start time returns `Some(Why::Ended)`; an unreadable
-    /// process returns `Some(Why::Slow)` (never treated as ended).
-    pub(crate) fn check_recipient(&self, current: Option<ProcessId>) -> Option<Why> {
-        let expected = self.recipient.get().copied()?;
-        match current {
-            Some(now) if now == expected => None,
-            Some(_) => Some(Why::Ended),
-            None => Some(Why::Slow),
-        }
+    #[cfg(test)]
+    pub(crate) fn with_proc_env(
+        mut self,
+        proc_env: Arc<dyn crate::turn_over::ProcEnv + Send + Sync>,
+    ) -> Self {
+        self.proc_env = Some(proc_env);
+        self
     }
 
     pub(crate) fn empty_only(&self) -> bool {
@@ -225,17 +209,10 @@ impl Handover {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(crate) fn may_write_with_proc(&self, now: &Now, current: Option<ProcessId>) -> Option<Why> {
-        if now.exit.is_some() {
-            return Some(Why::Ended);
-        }
-        if let Some(why) = self.check_recipient(current) {
-            return Some(why);
-        }
-        self.may_write(now)
-    }
-
     /// Rule 5: single decision point checked before any blank or paste byte.
+    /// For a background handover, verifies that the proof's exact process
+    /// (`over.pid` with `start_ns`) is still the foreground job in **every**
+    /// state (including `Idle` and `Done`).
     pub(crate) fn may_write(&self, now: &Now) -> Option<Why> {
         if now.exit.is_some() {
             return Some(Why::Ended);
@@ -247,6 +224,34 @@ impl Handover {
         let Some(expected) = &self.expected else {
             return None;
         };
+        #[cfg(test)]
+        let stub_env = self.proc_env.as_deref();
+        let live_env;
+        let env: &dyn crate::turn_over::ProcEnv = {
+            #[cfg(test)]
+            if let Some(stub) = stub_env {
+                stub
+            } else {
+                live_env = crate::turn_over::LiveProcEnv::snapshot(
+                    self.shell_pid,
+                    self.sessions_dir.clone(),
+                );
+                &live_env
+            }
+            #[cfg(not(test))]
+            {
+                live_env = crate::turn_over::LiveProcEnv::snapshot(
+                    self.shell_pid,
+                    self.sessions_dir.clone(),
+                );
+                &live_env
+            }
+        };
+        // Rule 2: the proof IS the recipient. Check it in every state
+        // (including Idle and Done); mismatch or unreadable -> Why::Working.
+        if !expected.matches_running_process(self.shell_pid, env) {
+            return Some(Why::Working);
+        }
         let Some(status) = now.status.as_ref() else {
             return Some(Why::Working);
         };
@@ -257,10 +262,6 @@ impl Handover {
                 let Some(dir) = self.turn_over_dir.as_deref() else {
                     return Some(Why::Working);
                 };
-                let env = crate::turn_over::LiveProcEnv::snapshot(
-                    self.shell_pid,
-                    self.sessions_dir.clone(),
-                );
                 let again = crate::turn_over::evaluate(
                     dir,
                     self.session_id,
@@ -268,7 +269,7 @@ impl Handover {
                     status,
                     &self.marks,
                     &now.screen,
-                    &env,
+                    env,
                     crate::turn_over::now_ns(),
                 );
                 (again.as_ref() != Some(expected)).then_some(Why::Working)
@@ -318,28 +319,6 @@ impl TurnGuard {
 
     pub(crate) fn has_check(&self) -> bool {
         self.handover.as_ref().is_some_and(|h| h.is_background()) || self.before_send.is_some()
-    }
-
-    pub(crate) fn fix_recipient(&self, proc_id: ProcessId) {
-        if let Some(h) = &self.handover {
-            h.fix_recipient(proc_id);
-        }
-    }
-
-    pub(crate) fn check_recipient(&self, current: Option<ProcessId>) -> Option<Why> {
-        self.handover
-            .as_ref()
-            .and_then(|h| h.check_recipient(current))
-    }
-
-    pub(crate) fn may_write_with_proc(&self, now: &Now, current: Option<ProcessId>) -> Option<Why> {
-        if let Some(h) = &self.handover {
-            return h.may_write_with_proc(now, current);
-        }
-        if let Some(check) = &self.before_send {
-            return check(now);
-        }
-        None
     }
 
     pub(crate) fn may_write(&self, now: &Now) -> Option<Why> {
@@ -966,23 +945,25 @@ struct Course {
     /// A write of the text has gone through.
     written: bool,
     entered: bool,
+    /// True when the terminal itself was observed exited.
+    terminal_ended: bool,
 }
 
 /// Tries once.
 pub(crate) fn try_now(tab: &mut dyn Tab, message: &Message) -> Answer {
     let mut course = Course::default();
     let not = attempt(tab, message, &mut course).unwrap_or_else(|error| {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::Interrupted | io::ErrorKind::BrokenPipe
+        ) {
+            course.terminal_ended = true;
+        }
         // Rule 1: when nothing was written yet, any transient read failure
         // waits again instead of failing the message. Only a tab that is gone
         // ends it.
         let nothing_written = !course.typed && !course.entered && !course.blanks && !course.stashed;
-        if nothing_written
-            && message.guard.is_background()
-            && !matches!(
-                error.kind(),
-                io::ErrorKind::Interrupted | io::ErrorKind::BrokenPipe
-            )
-        {
+        if nothing_written && message.guard.is_background() && !course.terminal_ended {
             return Err(Why::Slow);
         }
         // The tab was closed, or there was no answer.
@@ -995,6 +976,20 @@ pub(crate) fn try_now(tab: &mut dyn Tab, message: &Message) -> Answer {
             (_, false, false) if course.blanks => Why::LostFirst,
             (_, false, false) => Why::NoAnswer,
         })
+    });
+    // Row 1 (single place): for a background handover, every refusal before
+    // the first byte returns to the queue to retry, except a terminal that has
+    // exited, a text that can never be sent, or a withdrawn message.
+    let not = not.map_err(|why| {
+        let nothing_written = !course.typed && !course.entered && !course.blanks && !course.stashed;
+        let keep_end = matches!(why, Why::NoText | Why::CommandLines | Why::Gone)
+            || (why == Why::Ended && course.terminal_ended);
+        let keep_reason = why.passes() && !matches!(why, Why::NotReported(_) | Why::UnknownJob);
+        if nothing_written && message.guard.is_background() && !keep_end && !keep_reason {
+            Why::Working
+        } else {
+            why
+        }
     });
     not.map_or_else(
         |why| Answer::Not {
@@ -1028,6 +1023,7 @@ fn attempt(
     let mut missing = false;
     meet_any(tab, message, &now);
     if now.exit.is_some() {
+        course.terminal_ended = true;
         return Ok(Err(Why::Ended));
     }
     // Check recipient compatibility on every attempt/retry before entering any
@@ -1120,13 +1116,6 @@ fn attempt(
     if !message.whom.allows_claude() {
         return Ok(Err(Why::Ended));
     }
-    let proc_now = tab.front_process();
-    if let Some(why) = message.guard.check_recipient(proc_now) {
-        return Ok(Err(why));
-    }
-    if let Some(proc_id) = proc_now {
-        message.guard.fix_recipient(proc_id);
-    }
     let Some(found) = input_box::read(&now.screen).filter(|_| now.screen.bracketed_paste) else {
         if tab.at_prompt() {
             return as_before(tab, message, &now, course);
@@ -1182,7 +1171,7 @@ fn attempt(
     }
 
     // Check before any blank or paste byte is written (and before call.begin()).
-    if let Some(why) = message.guard.may_write_with_proc(&now, tab.front_process()) {
+    if let Some(why) = message.guard.may_write(&now) {
         return Ok(Err(why));
     }
     if !course.stashed && !message.call.begin() {
@@ -1196,7 +1185,7 @@ fn attempt(
             Ok(after_blank) => {
                 writes = after_blank.typed;
                 now = after_blank;
-                if let Some(why) = message.guard.may_write_with_proc(&now, tab.front_process()) {
+                if let Some(why) = message.guard.may_write(&now) {
                     return Ok(Err(why));
                 }
             }
@@ -1737,9 +1726,6 @@ impl Tab for Direct<'_> {
     fn front(&mut self) -> agent::Front {
         agent::front(self.agents(), self.to.pid())
     }
-    fn front_process(&mut self) -> Option<ProcessId> {
-        agent::front_process(self.to.pid())
-    }
 }
 
 /// A tab that is only looked at, each time in its turn of the queue. The screen
@@ -1817,9 +1803,6 @@ impl Tab for Watched<'_> {
     }
     fn front(&mut self) -> agent::Front {
         agent::front(self.agents(), self.to.pid())
-    }
-    fn front_process(&mut self) -> Option<ProcessId> {
-        agent::front_process(self.to.pid())
     }
 }
 
@@ -4371,70 +4354,207 @@ mod tests {
 
     #[test]
     fn replaced_claude_process_with_new_pid_or_start_time_gets_zero_bytes() {
-        struct ProcModel {
-            inner: Model,
-            proc_id: Option<ProcessId>,
+        struct StubProc {
+            start_ns: Option<u64>,
+            pgid: Option<u32>,
+            front_job: Option<u32>,
         }
-        impl Tab for ProcModel {
-            fn look(&mut self) -> io::Result<Now> {
-                self.inner.look()
+        impl crate::turn_over::ProcEnv for StubProc {
+            fn shell_pid(&self) -> Option<u32> {
+                Some(10)
             }
-            fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-                self.inner.write(bytes)
+            fn is_descendant(&self, _: u32, _: u32) -> bool {
+                true
             }
-            fn pause(&mut self, pause: Duration) -> io::Result<()> {
-                self.inner.pause(pause)
+            fn process_start_ns(&self, _: u32) -> Option<u64> {
+                self.start_ns
             }
-            fn now(&self) -> Instant {
-                self.inner.now()
+            fn process_pgid(&self, pid: u32) -> Option<u32> {
+                if pid == 10 {
+                    Some(10)
+                } else {
+                    self.pgid
+                }
             }
-            fn half_written(&self) -> bool {
-                self.inner.half_written()
+            fn front_job(&self, _: u32) -> Option<u32> {
+                self.front_job
             }
-            fn last_keys(&self) -> LastKeys {
-                self.inner.last_keys()
+            fn is_inner(&self, _: u32, _: u32) -> Option<bool> {
+                Some(false)
             }
-            fn keys_are_drawn(&mut self) {
-                self.inner.keys_are_drawn();
-            }
-            fn at_prompt(&mut self) -> bool {
-                self.inner.at_prompt()
-            }
-            fn to_bottom(&mut self) {
-                self.inner.to_bottom();
-            }
-            fn front_process(&mut self) -> Option<ProcessId> {
-                self.proc_id
+            fn claude_session_status(&self, _: u32) -> Option<String> {
+                Some("shell".to_owned())
             }
         }
 
-        for replacement in [
-            ProcessId {
-                pid: 200,
-                start_ns: 1_000,
-            },
-            ProcessId {
+        let confirmed = crate::turn_over::Confirmed {
+            over: crate::turn_over::OverSign {
+                t: 1,
                 pid: 100,
-                start_ns: 2_000,
+                agent: "claude".to_owned(),
+                kinds: vec!["shell".to_owned()],
             },
+            start_ns: 1_000,
+            second: crate::turn_over::SecondSign::ClaudeShell,
+        };
+        for (label, stub) in [
+            (
+                "unreadable start_ns",
+                StubProc {
+                    start_ns: None,
+                    pgid: Some(100),
+                    front_job: Some(100),
+                },
+            ),
+            (
+                "different foreground job",
+                StubProc {
+                    start_ns: Some(1_000),
+                    pgid: Some(100),
+                    front_job: Some(200),
+                },
+            ),
+            (
+                "reused pid with new start time",
+                StubProc {
+                    start_ns: Some(2_000),
+                    pgid: Some(100),
+                    front_job: Some(100),
+                },
+            ),
         ] {
-            let handover = Handover::new_normal(crate::turn_over::TurnMarks::new());
-            handover.fix_recipient(ProcessId {
-                pid: 100,
-                start_ns: 1_000,
-            });
-            let mut tab = ProcModel {
-                inner: Model::new(FakeClaude::default()),
-                proc_id: Some(replacement),
-            };
-            let msg = Message {
-                whom: For::Claude,
-                guard: TurnGuard::from_handover(handover),
-                ..message("for claude A only")
-            };
-            assert_eq!(try_now(&mut tab, &msg), not(Why::Ended));
-            assert!(tab.inner.writes.is_empty());
+            let env = Arc::new(stub);
+            for state_tag in ["idle", "done", "working"] {
+                let mut tab = Model::new(FakeClaude::default());
+                let base = tab.claude.screen();
+                tab.screen = Some(match state_tag {
+                    "working" => base.replace("state=idle", "state=working"),
+                    "done" => base.replace("state=idle", "state=done"),
+                    _ => base,
+                });
+                let h = Handover::new_background(
+                    1,
+                    Program::Claude,
+                    confirmed.clone(),
+                    None,
+                    None,
+                    Some(10),
+                    crate::turn_over::TurnMarks::new(),
+                );
+                let handover = Arc::new(Arc::try_unwrap(h).ok().unwrap().with_proc_env(
+                    Arc::clone(&env) as Arc<dyn crate::turn_over::ProcEnv + Send + Sync>,
+                ));
+                let msg = Message {
+                    whom: For::Claude,
+                    guard: TurnGuard::from_handover(handover),
+                    ..message("for claude A only")
+                };
+                assert_eq!(
+                    try_now(&mut tab, &msg),
+                    not(Why::Working),
+                    "{label} ({state_tag}): must wait with Why::Working"
+                );
+                assert!(
+                    tab.writes.is_empty(),
+                    "{label} ({state_tag}): zero bytes written"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn background_handover_row1_retries_every_pre_write_refusal() {
+        let confirmed = crate::turn_over::Confirmed {
+            over: crate::turn_over::OverSign {
+                t: 1,
+                pid: 100,
+                agent: "claude".to_owned(),
+                kinds: vec!["shell".to_owned()],
+            },
+            start_ns: 1_000,
+            second: crate::turn_over::SecondSign::ClaudeShell,
+        };
+        let bg_guard = || {
+            let h = Handover::new_background(
+                1,
+                Program::Claude,
+                confirmed.clone(),
+                None,
+                None,
+                Some(10),
+                crate::turn_over::TurnMarks::new(),
+            );
+            TurnGuard::from_handover(h)
+        };
+
+        // `Ended` while the terminal has NOT exited (wrong recipient / disappeared report)
+        // maps to retryable Why::Working, never unclear Ended.
+        let mut tab = Model::new(FakeClaude::default());
+        tab.screen = Some("$ ".to_owned());
+        tab.prompt = true;
+        let msg = Message {
+            whom: For::Claude,
+            guard: bg_guard(),
+            ..message("hi")
+        };
+        let answer = try_now(&mut tab, &msg);
+        assert_eq!(answer, not(Why::Working));
+        assert!(tab.writes.is_empty());
+        assert!(!crate::msg_queue::is_unclear_delivery(answer));
+
+        // Terminal actually exited -> stays Why::Ended.
+        struct ExitedModel(Model);
+        impl Tab for ExitedModel {
+            fn look(&mut self) -> io::Result<Now> {
+                let mut now = self.0.look()?;
+                now.exit = Some(crate::terminal::ExitStatus::Code(0));
+                Ok(now)
+            }
+            fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+                self.0.write(bytes)
+            }
+            fn pause(&mut self, pause: Duration) -> io::Result<()> {
+                self.0.pause(pause)
+            }
+            fn now(&self) -> Instant {
+                self.0.now()
+            }
+            fn half_written(&self) -> bool {
+                self.0.half_written()
+            }
+            fn at_prompt(&mut self) -> bool {
+                self.0.at_prompt()
+            }
+            fn to_bottom(&mut self) {
+                self.0.to_bottom();
+            }
+        }
+        let mut exited = ExitedModel(Model::new(FakeClaude::default()));
+        let msg = Message {
+            whom: For::Claude,
+            guard: bg_guard(),
+            ..message("hi")
+        };
+        assert_eq!(try_now(&mut exited, &msg), not(Why::Ended));
+
+        // Empty text -> stays Why::NoText.
+        let mut tab = Model::new(FakeClaude::default());
+        let msg = Message {
+            whom: For::Claude,
+            guard: bg_guard(),
+            ..message("   ")
+        };
+        assert_eq!(try_now(&mut tab, &msg), not(Why::NoText));
+
+        // Withdrawn message -> stays Why::Gone.
+        let mut tab = Model::new(FakeClaude::default());
+        let msg = Message {
+            whom: For::Claude,
+            guard: bg_guard(),
+            ..message("hi")
+        };
+        msg.call.gone.store(true, Ordering::SeqCst);
+        assert_eq!(try_now(&mut tab, &msg), not(Why::Gone));
     }
 
     #[test]

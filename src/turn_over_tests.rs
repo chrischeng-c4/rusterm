@@ -502,6 +502,7 @@ fn confirm_twice_requires_identical_over_and_second_sign_after_gap() {
             agent: "claude".into(),
             kinds: vec!["shell".into()],
         },
+        start_ns: 50,
         second: SecondSign::ClaudeShell,
     };
     let c2 = Confirmed {
@@ -511,6 +512,7 @@ fn confirm_twice_requires_identical_over_and_second_sign_after_gap() {
             agent: "claude".into(),
             kinds: vec!["shell".into()],
         },
+        start_ns: 50,
         second: SecondSign::ClaudeShell,
     };
 
@@ -534,6 +536,7 @@ fn confirm_twice_requires_identical_over_and_second_sign_after_gap() {
                 agent: "claude".into(),
                 kinds: vec!["shell".into()],
             },
+            start_ns: 50,
             second: SecondSign::ClaudeShell,
         }),
         None,

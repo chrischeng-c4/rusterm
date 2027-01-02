@@ -2859,11 +2859,6 @@ impl Rusterm {
             ),
             None => deliver::Handover::new_normal(marks),
         };
-        if whom != For::Anyone {
-            if let Some(proc_id) = deliver::agent::front_process(to.pid()) {
-                handover.fix_recipient(proc_id);
-            }
-        }
         if let Some(q) = self.msg_queue.tabs.get_mut(&msg.tab_id) {
             q.active_handover = Some(Arc::clone(&handover));
             q.last_busy_ns = 0;

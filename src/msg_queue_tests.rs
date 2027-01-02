@@ -4653,6 +4653,7 @@ fn single_saved_message_keeps_turn_over_through_saving() {
             agent: "claude".to_owned(),
             kinds: vec!["shell".to_owned()],
         },
+        start_ns: 1,
         second: crate::turn_over::SecondSign::ClaudeShell,
     };
     state.1.update(|r| {
@@ -5082,6 +5083,943 @@ fn background_handover_end_to_end_single_saved_msg_claude() {
 #[test]
 fn background_handover_end_to_end_single_saved_msg_agy() {
     run_end_to_end_single_saved_msg(Program::Agy);
+}
+
+/// Point 2 (whole-way through `spawn_queued_delivery`): two messages queued
+/// with real hook scripts; the first message's Enter reply is held at a named
+/// point while the old `.over` is still on disk and then a new `start` + `stop`
+/// runs before the reply returns. The second message must arrive exactly once
+/// after the first, and the tab must never leave `Working`.
+#[test]
+#[ignore = "helper process invoked by background_handover_two_msgs_delayed_enter_reply tests"]
+fn bg_stand_in_helper() {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+
+    let agent = std::env::var("BG_AGENT").unwrap();
+    let turn_script = std::env::var("TURN_SCRIPT").unwrap();
+    let sessions_dir = std::env::var("SESSIONS_DIR").unwrap();
+    let received_path = std::env::var("RECEIVED").unwrap();
+    let next_turn_flag = std::env::var("NEXT_TURN").unwrap();
+    let second_turn_done = std::env::var("SECOND_DONE").unwrap();
+
+    // Put stdin in raw mode without echo.
+    unsafe {
+        let mut tty: libc::termios = std::mem::zeroed();
+        libc::tcgetattr(0, &mut tty);
+        libc::cfmakeraw(&mut tty);
+        libc::tcsetattr(0, libc::TCSANOW, &tty);
+    }
+
+    let edge = "─".repeat(80);
+    let redraw = |out: &mut std::io::Stdout| {
+        if agent == "claude" {
+            let _ = write!(
+                out,
+                "\x1b[?2004h\x1b[2J\x1b[H  effort\r\n{edge}\r\n❯ \x1b7\r\n{edge}\r\n  status\x1b8"
+            );
+        } else {
+            let _ = write!(
+                out,
+                "\x1b[?2004h\x1b[2J\x1b[Hhint\r\n{edge}\r\n>\r\n{edge}\r\n● [00:00:01] sleep running\r\n{edge}\r\n? for shortcuts  auto · 1 task(s) · /tasks\x1b[3;3H"
+            );
+        }
+        let _ = out.flush();
+    };
+    let run_turn = |phase: &str, body: &str| {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg(&turn_script)
+            .arg(phase)
+            .arg(&agent)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Ok(mut child) = cmd.spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(body.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    };
+    let stop_body = if agent == "claude" {
+        r#"{"background_tasks":[{"type":"shell"}]}"#
+    } else {
+        r#"{"conversationId":"c1","rootConversationId":"c1","fullyIdle":false}"#
+    };
+
+    let mut out = std::io::stdout();
+    redraw(&mut out);
+    if agent == "claude" {
+        let _ = write!(out, "\x1b]7501;state=working:app=claude-code\x07");
+        let pid = std::process::id();
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let json = format!(r#"{{"pid":{pid},"status":"shell","startedAt":{ms}}}"#);
+        std::fs::write(format!("{sessions_dir}/{pid}.json"), json).unwrap();
+    } else {
+        let _ = write!(out, "\x1b]7501;state=working:app=antigravity\x07");
+    }
+    let _ = out.flush();
+
+    // Initial turn start -> stop (leaves .over on disk).
+    run_turn("start", "");
+    std::thread::sleep(Duration::from_millis(50));
+    run_turn("stop", stop_body);
+
+    // Trigger thread: runs a second real start + stop from THIS same PID once
+    // NEXT_TURN appears (while m1's Enter reply is held).
+    let flag = std::path::PathBuf::from(next_turn_flag);
+    let done = std::path::PathBuf::from(second_turn_done);
+    let ts_clone = turn_script.clone();
+    let agent_clone = agent.clone();
+    let stop_body_owned = stop_body.to_owned();
+    std::thread::spawn(move || {
+        while !flag.exists() {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let run = |phase: &str, body: &str| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg(&ts_clone)
+                .arg(phase)
+                .arg(&agent_clone)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Ok(mut child) = cmd.spawn() {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(body.as_bytes());
+                }
+                let _ = child.wait();
+            }
+        };
+        run("start", "");
+        std::thread::sleep(Duration::from_millis(50));
+        run("stop", &stop_body_owned);
+        let _ = std::fs::write(done, b"1");
+    });
+
+    // Read stdin bytes, append to RECEIVED, echo text into the box, and clear
+    // the box whenever '\r' arrives (just like real Claude Code / agy).
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&received_path)
+        .unwrap();
+    let mut stdin = std::io::stdin();
+    let mut buf = [0u8; 4096];
+    while let Ok(n) = stdin.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        let _ = file.write_all(chunk);
+        let _ = file.flush();
+        if chunk.contains(&b'\r') {
+            redraw(&mut out);
+        } else {
+            let _ = out.write_all(chunk);
+            let _ = out.flush();
+        }
+    }
+}
+
+fn run_end_to_end_two_msgs_delayed_enter_reply(agent: Program) {
+    use crate::home::Alone;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct EnterGateTab<'a> {
+        inner: deliver::Direct<'a>,
+        gate_text: String,
+        entered_once: Arc<std::sync::atomic::AtomicBool>,
+        enter_reached: mpsc::SyncSender<()>,
+        enter_release: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+    }
+    impl deliver::Tab for EnterGateTab<'_> {
+        fn look(&mut self) -> std::io::Result<crate::transport::Now> {
+            self.inner.look()
+        }
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            let res = self.inner.write(bytes);
+            if res.is_ok()
+                && bytes == b"\r"
+                && !self.entered_once.swap(true, Ordering::AcqRel)
+                && !self.gate_text.is_empty()
+            {
+                let _ = self.enter_reached.send(());
+                if let Some(rx) = self.enter_release.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+            res
+        }
+        fn pause(&mut self, pause: Duration) -> std::io::Result<()> {
+            self.inner.pause(pause)
+        }
+        fn now(&self) -> Instant {
+            self.inner.now()
+        }
+        fn half_written(&self) -> bool {
+            self.inner.half_written()
+        }
+        fn last_keys(&self) -> LastKeys {
+            self.inner.last_keys()
+        }
+        fn keys_are_drawn(&mut self) {
+            self.inner.keys_are_drawn();
+        }
+        fn at_prompt(&mut self) -> bool {
+            self.inner.at_prompt()
+        }
+        fn to_bottom(&mut self) {
+            self.inner.to_bottom();
+        }
+        fn in_front(&mut self) -> Option<&'static deliver::agent::Agent> {
+            self.inner.in_front()
+        }
+        fn wrapped(&mut self) -> bool {
+            self.inner.wrapped()
+        }
+        fn front_job(&mut self) -> Option<u32> {
+            self.inner.front_job()
+        }
+        fn front(&mut self) -> deliver::agent::Front {
+            self.inner.front()
+        }
+    }
+
+    struct EnterGateTransport {
+        inner: Arc<crate::transport::InProcessTransport>,
+        entered_once: Arc<std::sync::atomic::AtomicBool>,
+        enter_reached: mpsc::SyncSender<()>,
+        enter_release: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+    }
+    impl SessionTransport for EnterGateTransport {
+        fn write_user(&self, bytes: &[u8]) -> std::io::Result<()> {
+            self.inner.write_user(bytes)
+        }
+        fn send_control_input(&self, text: &str, submit: bool) -> std::io::Result<()> {
+            self.inner.send_control_input(text, submit)
+        }
+        fn resize(&self, c: u16, r: u16, cw: u16, ch: u16) -> std::io::Result<()> {
+            self.inner.resize(c, r, cw, ch)
+        }
+        fn scroll(&self, d: i32) {
+            self.inner.scroll(d);
+        }
+        fn scroll_to_bottom(&self) {
+            self.inner.scroll_to_bottom();
+        }
+        fn snapshot(&self) -> Arc<crate::terminal::Snapshot> {
+            self.inner.snapshot()
+        }
+        fn fresh_snapshot(&self) -> std::io::Result<Arc<crate::terminal::Snapshot>> {
+            self.inner.fresh_snapshot()
+        }
+        fn tail_lines(&self, max_lines: usize) -> Vec<String> {
+            self.inner.tail_lines(max_lines)
+        }
+        fn text_between(
+            &self,
+            start: crate::terminal::Position,
+            end: crate::terminal::Position,
+        ) -> String {
+            self.inner.text_between(start, end)
+        }
+        fn copy_between(
+            &self,
+            start: crate::terminal::Position,
+            end: crate::terminal::Position,
+            done: crate::transport::CopyDone,
+        ) {
+            self.inner.copy_between(start, end, done);
+        }
+        fn program_status(&self) -> (Option<crate::terminal::ExitStatus>, Option<ProgramStatus>) {
+            self.inner.program_status()
+        }
+        fn acknowledge_status(&self) {
+            self.inner.acknowledge_status();
+        }
+        fn prompt(&self) -> crate::terminal::Prompt {
+            self.inner.prompt()
+        }
+        fn type_at_prompt(&self, line: &str) -> std::io::Result<crate::terminal::Prompt> {
+            self.inner.type_at_prompt(line)
+        }
+        fn pid(&self) -> Option<u32> {
+            self.inner.pid()
+        }
+        fn terminate(&self) {
+            self.inner.terminate();
+        }
+        fn wait(&self) {
+            self.inner.wait();
+        }
+        fn user_input_seq(&self) -> u64 {
+            self.inner.user_input_seq()
+        }
+        fn user_keys(&self) -> u64 {
+            self.inner.user_keys()
+        }
+        fn turn_marks(&self) -> crate::turn_over::TurnMarks {
+            self.inner.turn_marks()
+        }
+        fn note_user_key(&self) {
+            self.inner.note_user_key();
+        }
+        fn search(&self, query: &str, done: crate::transport::SearchDone) {
+            self.inner.search(query, done);
+        }
+        fn scroll_to_match(
+            &self,
+            query: &str,
+            found: crate::terminal::SearchMatch,
+        ) -> Option<crate::terminal::SearchMatch> {
+            self.inner.scroll_to_match(query, found)
+        }
+        fn clear_scrollback(&self) -> bool {
+            self.inner.clear_scrollback()
+        }
+        fn follow_match(
+            &self,
+            query: &str,
+            found: crate::terminal::SearchMatch,
+            done: crate::transport::FollowDone,
+        ) {
+            self.inner.follow_match(query, found, done);
+        }
+        fn clear_later(&self, done: crate::transport::ClearDone) {
+            self.inner.clear_later(done);
+        }
+        fn write_checked(
+            &self,
+            s: usize,
+            m: crate::transport::MakeSteps,
+            d: crate::transport::SentDone,
+        ) -> std::io::Result<()> {
+            self.inner.write_checked(s, m, d)
+        }
+        fn deliver(&self, message: deliver::Message) -> deliver::Answer {
+            if !message.text.contains("BG_TWO_FIRST") {
+                return self.inner.deliver(message);
+            }
+            let inner = Arc::clone(&self.inner);
+            let write = |bytes: &[u8]| inner.write_user(bytes);
+            let mut tab = EnterGateTab {
+                inner: deliver::Direct {
+                    to: &*inner,
+                    half_written: false,
+                    last_keys: LastKeys::default(),
+                    keys_are_drawn: None,
+                    write: &write,
+                },
+                gate_text: message.text.clone(),
+                entered_once: Arc::clone(&self.entered_once),
+                enter_reached: self.enter_reached.clone(),
+                enter_release: Arc::clone(&self.enter_release),
+            };
+            if message.guard.has_check() {
+                let (exit, status) = inner.program_status();
+                let now = crate::transport::Now {
+                    screen: inner.snapshot(),
+                    exit,
+                    status,
+                    typed: inner.user_input_seq(),
+                };
+                if let Some(why) = message.guard.may_write(&now) {
+                    return deliver::Answer::Not {
+                        why,
+                        stashed: false,
+                    };
+                }
+            }
+            deliver::try_now(&mut tab, &message)
+        }
+        fn hold_input(&self, u: crate::transport::Hold) {
+            self.inner.hold_input(u);
+        }
+        fn drop_input(&self) {
+            self.inner.drop_input();
+        }
+        fn flush(&self, end: Instant) -> bool {
+            self.inner.flush(end)
+        }
+        fn logical_line(&self, line: usize) -> Option<crate::terminal::LogicalLine> {
+            self.inner.logical_line(line)
+        }
+        fn set_shown(&self, shown: bool) {
+            self.inner.set_shown(shown);
+        }
+        fn sync_state(&self) -> std::io::Result<()> {
+            self.inner.sync_state()
+        }
+        fn is_current(&self) -> bool {
+            self.inner.is_current()
+        }
+        fn last_keys(&self) -> LastKeys {
+            self.inner.last_keys()
+        }
+    }
+
+    let label = match agent {
+        Program::Claude => "claude",
+        Program::Agy => "agy",
+        _ => unreachable!(),
+    };
+    let root = std::env::temp_dir().join(format!("rt-bg-two-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let store_dir = root.join("store");
+    let turn_dir = root.join("turn-over");
+    let sessions_dir = root.join("sessions");
+    let hook_dir = match agent {
+        Program::Claude => root.join("claude-plugin/hooks"),
+        Program::Agy => root.join("agent-start"),
+        _ => unreachable!(),
+    };
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::create_dir_all(&turn_dir).unwrap();
+    std::fs::set_permissions(&turn_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    std::fs::create_dir_all(&hook_dir).unwrap();
+
+    let turn_script = hook_dir.join("turn");
+    std::fs::write(&turn_script, crate::start_hook::TURN_SCRIPT).unwrap();
+    std::fs::set_permissions(&turn_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let wrapper = root.join("ask-hook-wrapper");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nRT_HOOK_ARGS=\"$(printf '%s\\n' \"$@\")\" exec \"{}\" --exact msg_queue::tests::turn_hook_cli_helper --ignored --nocapture\n",
+            exe.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let session_id: u64 = 10;
+    let received_path = root.join("received.txt");
+    let next_turn_flag = root.join("run-next-turn");
+    let second_turn_done = root.join("second-turn-done");
+    let mut opts = crate::terminal::SpawnOptions::new(exe.to_str().unwrap(), &root)
+        .args([
+            "--exact",
+            "msg_queue::tests::bg_stand_in_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("PATH", "/usr/bin:/bin")
+        .env("BG_AGENT", label)
+        .env("RUSTERM_SESSION_ID", session_id.to_string())
+        .env("RUSTERM_SOCKET", "/tmp/fake-two.sock")
+        .env("RUSTERM_ASK_HOOK", &wrapper)
+        .env("TURN_SCRIPT", &turn_script)
+        .env("SESSIONS_DIR", &sessions_dir)
+        .env("RECEIVED", &received_path)
+        .env("NEXT_TURN", &next_turn_flag)
+        .env("SECOND_DONE", &second_turn_done);
+    opts.alone();
+    let term = crate::terminal::Terminal::spawn(opts, || {}).unwrap();
+    let inner_transport = Arc::new(crate::transport::InProcessTransport::new(term));
+
+    // Wait for OSC 7501 Working + initial .over written by the real turn script.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, status) = inner_transport.program_status();
+        let has_over = std::fs::read_dir(&turn_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".over"));
+        if status.as_ref().is_some_and(|s| s.state == State::Working) && has_over {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{label}: no initial Working+.over; status={status:?} has_over={has_over} tail={:?}",
+            inner_transport.tail_lines(20)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let (enter_reached_tx, enter_reached_rx) = mpsc::sync_channel(1);
+    let (enter_release_tx, enter_release_rx) = mpsc::sync_channel(1);
+    let transport = Arc::new(EnterGateTransport {
+        inner: Arc::clone(&inner_transport),
+        entered_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        enter_reached: enter_reached_tx,
+        enter_release: Arc::new(Mutex::new(Some(enter_release_rx))),
+    });
+
+    let tab_id = format!("tab-two-{label}");
+    let mut tab = crate::Session::new(root.to_str().unwrap(), None, agent, Status::Running);
+    tab.tab_id = tab_id.clone();
+    tab.reported = true;
+    tab.live = Some(session_id);
+    let mut rusterm = Rusterm {
+        profiles: vec![crate::profiles::ProfileState {
+            workspaces: vec![crate::Workspace::new("demo", vec![tab])],
+            ..crate::profiles::ProfileState::default()
+        }],
+        ..Rusterm::default()
+    };
+    rusterm.msg_queue.turn_over_dir_override = Some(turn_dir.clone());
+    rusterm.msg_queue.sessions_dir_override = Some(sessions_dir.clone());
+    let _ = rusterm.start_msg_queue_from_disk(&store_dir, Instant::now());
+    rusterm.msg_queue.store.candidate_dir = Some(store_dir.clone());
+
+    let (mut harness, state, sessions) =
+        crate::resume_guard::tests::open_with(rusterm, None, move |cx, state| {
+            let (tx, rx) = cx.channel();
+            cx.receive(rx, move |_| {});
+            state.1.update(|r| r.starts.tx = Some(tx));
+        });
+    sessions.insert_test_transport(
+        session_id,
+        &tab_id,
+        Arc::clone(&transport) as Arc<dyn SessionTransport>,
+    );
+
+    let kind = match agent {
+        Program::Claude => ProgramKind::Claude,
+        Program::Agy => ProgramKind::Agy,
+        _ => unreachable!(),
+    };
+    let mut m1 = sample(1, &tab_id, Some(99), "BG_TWO_FIRST");
+    m1.expected_program = kind;
+    let mut m2 = sample(2, &tab_id, Some(99), "BG_TWO_SECOND");
+    m2.expected_program = kind;
+    state.1.update(|r| {
+        r.msg_queue.enqueue(m1).unwrap();
+        r.msg_queue.enqueue(m2).unwrap();
+        assert!(
+            r.msg_queue.tabs.contains_key(&tab_id),
+            "{label}: tabs missing right after enqueue"
+        );
+    });
+
+    // Step 1: wait until message 1's Enter is written and its reply is held.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if enter_reached_rx.try_recv().is_ok() {
+            break;
+        }
+        let _ = harness.take_wake(Duration::from_millis(20));
+        if state.0.with(|r| r.msg_queue_is_due(&sessions)) {
+            state.1.update(|r| r.move_queued_messages(&sessions));
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{label}: m1 Enter never reached gate; received={:?} tail={:?} queue={:?} status={:?} tab_state={:?} over={:?}",
+            std::fs::read_to_string(&received_path).unwrap_or_default(),
+            inner_transport.tail_lines(20),
+            state.0.with(|r| r
+                .msg_queue
+                .tabs
+                .get(&tab_id)
+                .map(|q| format!("phase={:?} len={}", q.phase, q.messages.len()))),
+            inner_transport.program_status().1,
+            state.0.with(|r| r.queue_tab_state(&tab_id, &sessions)),
+            std::fs::read_dir(&turn_dir).ok().map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+        );
+    }
+
+    // Step 2: while Enter reply is held and only the OLD .over is on disk,
+    // pump the queue and verify m2 has zero bytes typed and stays queued.
+    state.1.update(|r| r.move_queued_messages(&sessions));
+    let received_mid = std::fs::read_to_string(&received_path).unwrap_or_default();
+    assert_eq!(
+        received_mid.matches("BG_TWO_SECOND").count(),
+        0,
+        "{label}: old Stop must not send m2"
+    );
+    assert!(
+        state.0.with(|r| r
+            .msg_queue
+            .tabs
+            .get(&tab_id)
+            .is_some_and(|q| q.messages.len() == 1)),
+        "{label}: m2 must stay queued while m1 Enter reply is held"
+    );
+    // Step 2b: verify the OLD Stop still on disk does NOT satisfy turn_over::evaluate
+    // once m1's Enter has been stamped.
+    {
+        let (_, status) = inner_transport.program_status();
+        let status = status.expect("status");
+        let screen = inner_transport.fresh_snapshot().unwrap();
+        let env = crate::turn_over::LiveProcEnv::snapshot(
+            inner_transport.pid(),
+            Some(sessions_dir.clone()),
+        );
+        let marks = inner_transport.turn_marks();
+        let old_eval = crate::turn_over::evaluate(
+            &turn_dir,
+            session_id,
+            agent,
+            &status,
+            &marks,
+            &screen,
+            &env,
+            crate::turn_over::now_ns() + 2_000_000_000,
+        );
+        assert!(
+            old_eval.is_none(),
+            "{label}: old Stop must not count after m1 Enter; got {old_eval:?}"
+        );
+    }
+
+    // Step 3: trigger a REAL new start + stop while m1's Enter reply is still held.
+    std::fs::write(&next_turn_flag, b"1").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !second_turn_done.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "{label}: second hook turn did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Step 4: now release m1's delayed Enter reply.
+    drop(enter_release_tx);
+
+    // Step 5: m2 must arrive exactly once, after m1, with the tab never leaving Working.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let _ = harness.take_wake(Duration::from_millis(25));
+        if state.0.with(|r| r.msg_queue_is_due(&sessions)) {
+            state.1.update(|r| r.move_queued_messages(&sessions));
+        }
+        assert_eq!(
+            inner_transport.program_status().1.map(|s| s.state),
+            Some(State::Working),
+            "{label}: tab must never leave Working"
+        );
+        let received = std::fs::read_to_string(&received_path).unwrap_or_default();
+        let c1 = received.matches("BG_TWO_FIRST").count();
+        let c2 = received.matches("BG_TWO_SECOND").count();
+        if c1 >= 1 && c2 >= 1 {
+            assert_eq!(c1, 1, "{label}: m1 must arrive once: {received:?}");
+            assert_eq!(c2, 1, "{label}: m2 must arrive once: {received:?}");
+            assert!(
+                received.find("BG_TWO_FIRST").unwrap() < received.find("BG_TWO_SECOND").unwrap(),
+                "{label}: m2 must follow m1: {received:?}"
+            );
+            inner_transport.terminate();
+            inner_transport.wait();
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{label}: m2 never arrived after delayed Enter reply; received={received:?}; queue={:?}; tab={:?}; marks={}; over={:?}",
+            state.0.with(|r| r.msg_queue.tabs.get(&tab_id).map(|q| format!("phase={:?} len={}", q.phase, q.messages.len()))),
+            state.0.with(|r| r.queue_tab_state(&tab_id, &sessions)),
+            inner_transport.turn_marks().last_enter_ns(),
+            std::fs::read_dir(&turn_dir).ok().map(|d| d.flatten().map(|e| (e.file_name(), std::fs::read_to_string(e.path()).unwrap_or_default())).collect::<Vec<_>>())
+        );
+    }
+}
+
+#[test]
+fn background_handover_two_msgs_delayed_enter_reply_claude() {
+    run_end_to_end_two_msgs_delayed_enter_reply(Program::Claude);
+}
+
+#[test]
+fn background_handover_two_msgs_delayed_enter_reply_agy() {
+    run_end_to_end_two_msgs_delayed_enter_reply(Program::Agy);
+}
+
+#[test]
+#[ignore = "helper process invoked by background_handover_waits_after_writer_change tests"]
+fn bg_writer_child_helper() {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+
+    let agent = std::env::var("BG_AGENT").unwrap();
+    let role = std::env::var("BG_ROLE").unwrap();
+    let state_tag = std::env::var("BG_STATE").unwrap_or_else(|_| "working".to_owned());
+    let turn_script = std::env::var("TURN_SCRIPT").unwrap();
+    let sessions_dir = std::env::var("SESSIONS_DIR").unwrap();
+    let received_path = std::env::var("RECEIVED").unwrap();
+    let ready_flag = std::env::var("BG_READY").unwrap();
+
+    unsafe {
+        let mut tty: libc::termios = std::mem::zeroed();
+        libc::tcgetattr(0, &mut tty);
+        libc::cfmakeraw(&mut tty);
+        libc::tcsetattr(0, libc::TCSANOW, &tty);
+    }
+
+    let edge = "─".repeat(80);
+    let mut out = std::io::stdout();
+    let app = if agent == "claude" {
+        "claude-code"
+    } else {
+        "antigravity"
+    };
+    if agent == "claude" {
+        let _ = write!(
+            out,
+            "\x1b[?2004h\x1b[2J\x1b[H  effort\r\n{edge}\r\n❯ \x1b7\r\n{edge}\r\n  status\x1b8"
+        );
+        let pid = std::process::id();
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let json = format!(r#"{{"pid":{pid},"status":"shell","startedAt":{ms}}}"#);
+        std::fs::write(format!("{sessions_dir}/{pid}.json"), json).unwrap();
+    } else {
+        let _ = write!(
+            out,
+            "\x1b[?2004h\x1b[2J\x1b[Hhint\r\n{edge}\r\n>\r\n{edge}\r\n● [00:00:01] sleep running\r\n{edge}\r\n? for shortcuts  auto · 1 task(s) · /tasks\x1b[3;3H"
+        );
+    }
+    let _ = write!(out, "\x1b]7501;state={state_tag}:app={app}\x07");
+    let _ = out.flush();
+
+    if role == "first" {
+        let stop_body = if agent == "claude" {
+            r#"{"background_tasks":[{"type":"shell"}]}"#
+        } else {
+            r#"{"conversationId":"c1","rootConversationId":"c1","fullyIdle":false}"#
+        };
+        let run = |phase: &str, body: &str| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg(&turn_script)
+                .arg(phase)
+                .arg(&agent)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Ok(mut child) = cmd.spawn() {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(body.as_bytes());
+                }
+                let _ = child.wait();
+            }
+        };
+        run("start", "");
+        std::thread::sleep(Duration::from_millis(50));
+        run("stop", stop_body);
+        let _ = std::fs::write(&ready_flag, std::process::id().to_string());
+        // Wait until told to exit so the parent can spawn role="second".
+        let stop_file = std::env::var("BG_STOP").unwrap();
+        while !std::path::Path::new(&stop_file).exists() {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        return;
+    }
+
+    let _ = std::fs::write(&ready_flag, std::process::id().to_string());
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&received_path)
+        .unwrap();
+    let mut stdin = std::io::stdin();
+    let mut buf = [0u8; 4096];
+    while let Ok(n) = stdin.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        let _ = file.write_all(chunk);
+        let _ = file.flush();
+    }
+}
+
+/// Verifies through `spawn_queued_delivery` with a real terminal that when the
+/// confirmed writer process is replaced under a staying parent process, the
+/// second process receives zero bytes in `Working`, `Idle`, and `Done` states
+/// and the message stays in the queue.
+fn run_writer_replacement_test(agent: Program) {
+    use crate::home::Alone;
+    use std::os::unix::fs::PermissionsExt;
+
+    let label = match agent {
+        Program::Claude => "claude",
+        Program::Agy => "agy",
+        _ => unreachable!(),
+    };
+    let kind = match agent {
+        Program::Claude => ProgramKind::Claude,
+        Program::Agy => ProgramKind::Agy,
+        _ => unreachable!(),
+    };
+    let exe = std::env::current_exe().unwrap();
+
+    for state_tag in ["working", "idle", "done"] {
+        let root = std::env::temp_dir().join(format!(
+            "rt-bg-rep-{label}-{state_tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store_dir = root.join("store");
+        let turn_dir = root.join("turn-over");
+        let sessions_dir = root.join("sessions");
+        let hook_dir = match agent {
+            Program::Claude => root.join("claude-plugin/hooks"),
+            Program::Agy => root.join("agent-start"),
+            _ => unreachable!(),
+        };
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::create_dir_all(&turn_dir).unwrap();
+        std::fs::set_permissions(&turn_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&hook_dir).unwrap();
+
+        let turn_script = hook_dir.join("turn");
+        std::fs::write(&turn_script, crate::start_hook::TURN_SCRIPT).unwrap();
+        std::fs::set_permissions(&turn_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wrapper = root.join("ask-hook-wrapper");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nRT_HOOK_ARGS=\"$(printf '%s\\n' \"$@\")\" exec \"{}\" --exact msg_queue::tests::turn_hook_cli_helper --ignored --nocapture\n",
+                exe.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let session_id: u64 = 10;
+        let received_path = root.join("received.txt");
+        let ready1 = root.join("ready1");
+        let ready2 = root.join("ready2");
+        let stop1 = root.join("stop1");
+        let script = format!(
+            "BG_ROLE=first BG_STATE=working BG_READY=\"$READY1\" BG_STOP=\"$STOP1\" \"$EXE\" --exact msg_queue::tests::bg_writer_child_helper --ignored --nocapture; \
+             BG_ROLE=second BG_STATE=\"{state_tag}\" BG_READY=\"$READY2\" exec \"$EXE\" --exact msg_queue::tests::bg_writer_child_helper --ignored --nocapture"
+        );
+        let mut opts = crate::terminal::SpawnOptions::new("/bin/sh", &root)
+            .args(["-c", &script])
+            .env("PATH", "/usr/bin:/bin")
+            .env("EXE", &exe)
+            .env("BG_AGENT", label)
+            .env("RUSTERM_SESSION_ID", session_id.to_string())
+            .env("RUSTERM_SOCKET", "/tmp/fake-rep.sock")
+            .env("RUSTERM_ASK_HOOK", &wrapper)
+            .env("TURN_SCRIPT", &turn_script)
+            .env("SESSIONS_DIR", &sessions_dir)
+            .env("RECEIVED", &received_path)
+            .env("READY1", &ready1)
+            .env("READY2", &ready2)
+            .env("STOP1", &stop1);
+        opts.alone();
+        let term = crate::terminal::Terminal::spawn(opts, || {}).unwrap();
+        let transport = Arc::new(crate::transport::InProcessTransport::new(term));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready1.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "{label}/{state_tag}: first child not ready"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Confirm the first child's background proof directly against LiveProcEnv.
+        let (_, status) = transport.program_status();
+        let status = status.expect("status");
+        let screen = transport.fresh_snapshot().unwrap();
+        let env =
+            crate::turn_over::LiveProcEnv::snapshot(transport.pid(), Some(sessions_dir.clone()));
+        let marks = transport.turn_marks();
+        let confirmed = crate::turn_over::evaluate(
+            &turn_dir,
+            session_id,
+            agent,
+            &status,
+            &marks,
+            &screen,
+            &env,
+            crate::turn_over::now_ns() + 2_000_000_000,
+        )
+        .expect("first child proof confirmed");
+
+        // Now exit the first child and let the second child start under the
+        // exact same parent process in the exact same terminal.
+        std::fs::write(&stop1, b"1").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready2.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "{label}/{state_tag}: second child not ready"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let expected_state = match state_tag {
+            "working" => State::Working,
+            "idle" => State::Idle,
+            "done" => State::Done,
+            _ => unreachable!(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while transport.program_status().1.map(|s| s.state) != Some(expected_state) {
+            assert!(
+                Instant::now() < deadline,
+                "{label}/{state_tag}: second state not seen"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Build a background Handover holding the FIRST child's confirmed proof
+        // and attempt delivery against the SECOND child in the same terminal.
+        let handover = deliver::Handover::new_background(
+            session_id,
+            agent,
+            confirmed,
+            Some(turn_dir.clone()),
+            Some(sessions_dir.clone()),
+            transport.pid(),
+            transport.turn_marks(),
+        );
+        let message = deliver::Message {
+            text: "FOR_FIRST_ONLY".to_owned(),
+            paste: false,
+            call: control::Call::default(),
+            came: Instant::now(),
+            whom: match agent {
+                Program::Claude => deliver::For::Claude,
+                Program::Agy => deliver::For::Agent(Program::Agy),
+                _ => unreachable!(),
+            },
+            met: deliver::Met::default(),
+            guard: deliver::TurnGuard::from_handover(handover),
+        };
+        let answer = transport.deliver(message);
+        let received = std::fs::read_to_string(&received_path).unwrap_or_default();
+        transport.terminate();
+        transport.wait();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            answer,
+            deliver::Answer::Not {
+                why: deliver::Why::Working,
+                stashed: false,
+            },
+            "{label}/{state_tag}: replaced writer must return retryable Why::Working, got {answer:?}"
+        );
+        assert!(
+            received.is_empty(),
+            "{label}/{state_tag}: second writer received bytes: {received:?}"
+        );
+    }
+    let _ = kind;
+}
+
+#[test]
+fn background_handover_waits_after_writer_change_claude() {
+    run_writer_replacement_test(Program::Claude);
+}
+
+#[test]
+fn background_handover_waits_after_writer_change_agy() {
+    run_writer_replacement_test(Program::Agy);
 }
 
 #[test]
