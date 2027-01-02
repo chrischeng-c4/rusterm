@@ -698,13 +698,19 @@ impl Rusterm {
         }
         let until = awaits.until;
         let whom_program = held.target.unwrap_or(program);
-        let whom = match (whom_program, held.enter && !held.text.is_empty()) {
-            (Program::Claude, true) => For::Claude,
-            (Program::Claude, false) => For::ClaudeKeys { enter: held.enter },
-            (program, true) => For::Agent(program),
-            (program, false) => For::AgentKeys {
-                program,
-                enter: held.enter,
+        let whom = match held.enter && !held.text.is_empty() {
+            true => deliver::recipient_for(deliver::TabContext {
+                at_shell: false,
+                reported_agent: None,
+                has_claude_session: false,
+                recorded_agent: Some(whom_program),
+            }),
+            false => match whom_program {
+                Program::Claude => For::ClaudeKeys { enter: held.enter },
+                program => For::AgentKeys {
+                    program,
+                    enter: held.enter,
+                },
             },
         };
         let message = Message {
@@ -852,6 +858,7 @@ fn type_after(
         if let Err(why) = deliver::outlived(&mut tab, message.whom, deliver::worked(before), until)
         {
             return deliver::Answer::Not {
+                stage: deliver::Stage::Untouched,
                 why: if call.is_gone() { Why::Gone } else { why },
                 stashed: false,
             };

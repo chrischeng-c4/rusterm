@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::deliver::For;
 use crate::terminal::{ExitStatus, LogicalLine, ProgramStatus, Prompt, SearchMatch, Snapshot};
 use crate::transport::{
     ClearDone, CopyDone, FollowDone, Hold, MakeSteps, SearchDone, SentDone, SessionTransport,
@@ -604,10 +605,12 @@ fn review_small_failed_status_does_not_wedge_queue() {
 #[test]
 fn review7_question_first_and_other_first_are_not_retryable() {
     let a = deliver::Answer::Not {
+        stage: deliver::Stage::Prepared { clean: false },
         why: deliver::Why::QuestionFirst,
         stashed: false,
     };
     let b = deliver::Answer::Not {
+        stage: deliver::Stage::Prepared { clean: false },
         why: deliver::Why::OtherFirst,
         stashed: false,
     };
@@ -620,19 +623,33 @@ fn review7_question_first_and_other_first_are_not_retryable() {
 #[test]
 fn review6_is_unclear_delivery_detects_unknown_outcomes() {
     assert!(is_unclear_delivery(deliver::Answer::Not {
+        stage: deliver::Stage::InBox,
         why: deliver::Why::NotRead,
         stashed: false,
     }));
     assert!(is_unclear_delivery(deliver::Answer::Not {
+        stage: deliver::Stage::Entered,
         why: deliver::Why::StillThere,
         stashed: false,
     }));
     assert!(is_unclear_delivery(deliver::Answer::Not {
+        stage: deliver::Stage::Prepared { clean: false },
         why: deliver::Why::NoStash,
         stashed: true,
     }));
-    assert!(!is_unclear_delivery(deliver::Answer::Not {
+    assert!(is_unclear_delivery(deliver::Answer::Not {
+        stage: deliver::Stage::Prepared { clean: false },
         why: deliver::Why::QuestionFirst,
+        stashed: false,
+    }));
+    assert!(!is_unclear_delivery(deliver::Answer::Not {
+        stage: deliver::Stage::Untouched,
+        why: deliver::Why::Question,
+        stashed: false,
+    }));
+    assert!(!is_unclear_delivery(deliver::Answer::Not {
+        stage: deliver::Stage::Prepared { clean: true },
+        why: deliver::Why::Working,
         stashed: false,
     }));
 }
@@ -769,21 +786,25 @@ fn review_a_hold_is_due_when_agent_becomes_running_and_clears_on_idle() {
 
 #[test]
 fn review_c_more_unclear_delivery_variants_are_flagged() {
-    for why in [
-        deliver::Why::Unknown,
-        deliver::Why::QuestionCame,
-        deliver::Why::QuestionBehind,
-        deliver::Why::ShellBehind,
-        deliver::Why::MenuBehind,
-        deliver::Why::OtherInput,
-        deliver::Why::EndedTyped,
+    for (stage, why) in [
+        (deliver::Stage::Entered, deliver::Why::Unknown),
+        (deliver::Stage::InBox, deliver::Why::QuestionCame),
+        (deliver::Stage::InBox, deliver::Why::QuestionBehind),
+        (deliver::Stage::InBox, deliver::Why::ShellBehind),
+        (deliver::Stage::InBox, deliver::Why::MenuBehind),
+        (
+            deliver::Stage::Prepared { clean: false },
+            deliver::Why::OtherInput,
+        ),
+        (deliver::Stage::InBox, deliver::Why::EndedTyped),
     ] {
         assert!(
             is_unclear_delivery(deliver::Answer::Not {
+                stage,
                 why,
                 stashed: false,
             }),
-            "expected {why:?} to be unclear"
+            "expected {stage:?}/{why:?} to be unclear"
         );
     }
 }
@@ -845,6 +866,7 @@ fn review3_1_not_reported_and_unknown_job_are_not_retryable() {
         deliver::Why::UnknownJob,
     ] {
         let answer = deliver::Answer::Not {
+            stage: deliver::Stage::Untouched,
             why,
             stashed: false,
         };
@@ -872,6 +894,7 @@ fn review3_1_retryable_delivery_never_replies_failed_and_keeps_queued() {
     let now = Instant::now();
     let handed = start_next(&mut rusterm.msg_queue, "tab-r3-1", idle_claude(), now).unwrap();
     let draft = deliver::Answer::Not {
+        stage: deliver::Stage::Untouched,
         why: deliver::Why::HasDraft,
         stashed: false,
     };
@@ -1079,6 +1102,7 @@ fn review3_3_deliver_until_if_stops_at_short_deadline() {
         working: AtomicBool::new(false),
         flip_working_after_first: false,
         answer: deliver::Answer::Not {
+            stage: deliver::Stage::Untouched,
             why: deliver::Why::HasDraft,
             stashed: false,
         },
@@ -1113,6 +1137,7 @@ fn review3_3_deliver_until_if_rechecks_stop_before_every_try() {
         working: AtomicBool::new(false),
         flip_working_after_first: true,
         answer: deliver::Answer::Not {
+            stage: deliver::Stage::Untouched,
             why: deliver::Why::HasDraft,
             stashed: false,
         },
@@ -2010,6 +2035,7 @@ impl SessionTransport for SplitSnapshotTransport {
     }
     fn deliver(&self, _: Message) -> deliver::Answer {
         deliver::Answer::Not {
+            stage: deliver::Stage::Untouched,
             why: deliver::Why::NoBox,
             stashed: false,
         }
@@ -2228,6 +2254,7 @@ impl SessionTransport for ScrolledTransport {
         self.deliver_calls.fetch_add(1, Ordering::AcqRel);
         if self.scrolled.load(Ordering::Acquire) {
             deliver::Answer::Not {
+                stage: deliver::Stage::Untouched,
                 why: deliver::Why::NoBox,
                 stashed: false,
             }
@@ -3264,6 +3291,7 @@ fn agy_queue_delivers_with_tasks_and_tall_message_without_stalling() {
 #[test]
 fn issue_540_not_shown_holds_queue_so_next_message_is_not_sent_behind_it() {
     let answer = deliver::Answer::Not {
+        stage: deliver::Stage::InBox,
         why: deliver::Why::NotShown,
         stashed: false,
     };
@@ -3660,6 +3688,7 @@ fn queue_560_msg_history_records_and_clears_queued_reason() {
     msg.expected_program = ProgramKind::Agy;
     let now = Instant::now();
     let blocked_reason = deliver::Answer::Not {
+        stage: deliver::Stage::Untouched,
         why: deliver::Why::NotDrawn,
         stashed: false,
     }
@@ -4078,6 +4107,7 @@ fn review_564_1_queued_reasons_name_only_the_obstacle() {
     // the obstacle-only sentence for `NotDrawn`, while `Answer::reason()` for
     // non-queued callers (`tab send`) keeps the original sentence.
     let tab_send_not_drawn = deliver::Answer::Not {
+        stage: deliver::Stage::Untouched,
         why: deliver::Why::NotDrawn,
         stashed: false,
     }
@@ -4088,6 +4118,7 @@ fn review_564_1_queued_reasons_name_only_the_obstacle() {
         "{tab_send_not_drawn}"
     );
     let tab_send_menu = deliver::Answer::Not {
+        stage: deliver::Stage::Untouched,
         why: deliver::Why::Menu,
         stashed: false,
     }
@@ -4096,6 +4127,8 @@ fn review_564_1_queued_reasons_name_only_the_obstacle() {
     assert!(tab_send_menu.contains("stashed"), "{tab_send_menu}");
 
     // Every retryable `Why` variant's queued reason names only the obstacle.
+    // (`QuestionFirst` and `OtherFirst` occur in `Prepared { clean: false }`
+    // and therefore hold instead of retrying.)
     for why in [
         deliver::Why::Question,
         deliver::Why::TwoDrafts,
@@ -4109,10 +4142,9 @@ fn review_564_1_queued_reasons_name_only_the_obstacle() {
         deliver::Why::HasDraft,
         deliver::Why::DraftThere,
         deliver::Why::Slow,
-        deliver::Why::QuestionFirst,
-        deliver::Why::OtherFirst,
     ] {
         let answer = deliver::Answer::Not {
+            stage: deliver::Stage::Untouched,
             why,
             stashed: false,
         };
@@ -4151,6 +4183,7 @@ fn review_564_1_queued_reasons_name_only_the_obstacle() {
         working: AtomicBool::new(false),
         flip_working_after_first: false,
         answer: deliver::Answer::Not {
+            stage: deliver::Stage::Untouched,
             why: deliver::Why::NotDrawn,
             stashed: false,
         },
@@ -4635,6 +4668,7 @@ fn single_saved_message_keeps_turn_over_through_saving() {
         working: AtomicBool::new(true),
         flip_working_after_first: false,
         answer: deliver::Answer::Not {
+            stage: deliver::Stage::Untouched,
             why: deliver::Why::NoBox,
             stashed: false,
         },
@@ -4716,6 +4750,7 @@ fn withdrawing_last_message_marks_watcher_out_of_sync_and_stops_it() {
         working: AtomicBool::new(true),
         flip_working_after_first: false,
         answer: deliver::Answer::Not {
+            stage: deliver::Stage::Untouched,
             why: deliver::Why::NoBox,
             stashed: false,
         },
@@ -4787,6 +4822,7 @@ fn restored_ready_queue_on_running_tab_starts_watcher() {
         working: AtomicBool::new(true),
         flip_working_after_first: false,
         answer: deliver::Answer::Not {
+            stage: deliver::Stage::Untouched,
             why: deliver::Why::NoBox,
             stashed: false,
         },
@@ -5431,6 +5467,7 @@ fn run_end_to_end_two_msgs_delayed_enter_reply(agent: Program) {
                 };
                 if let Some(why) = message.guard.may_write(&now) {
                     return deliver::Answer::Not {
+                        stage: deliver::Stage::Untouched,
                         why,
                         stashed: false,
                     };
@@ -5834,10 +5871,12 @@ fn bg_writer_child_helper() {
     }
 }
 
-/// Verifies through `spawn_queued_delivery` with a real terminal that when the
-/// confirmed writer process is replaced under a staying parent process, the
-/// second process receives zero bytes in `Working`, `Idle`, and `Done` states
-/// and the message stays in the queue.
+/// Constructs `Handover` directly and calls `transport.deliver` with a real
+/// terminal to verify that when the confirmed writer process is replaced under
+/// a staying parent process, the second process receives zero bytes in
+/// `Working`, `Idle`, and `Done` states and the refusal is retryable
+/// `Why::Working`. For full `enqueue` + `move_queued_messages` coverage, see
+/// `run_queue_writer_replacement_test` and `run_queue_unreadable_once_test`.
 fn run_writer_replacement_test(agent: Program) {
     use crate::home::Alone;
     use std::os::unix::fs::PermissionsExt;
@@ -6001,6 +6040,7 @@ fn run_writer_replacement_test(agent: Program) {
         assert_eq!(
             answer,
             deliver::Answer::Not {
+                stage: deliver::Stage::Untouched,
                 why: deliver::Why::Working,
                 stashed: false,
             },
@@ -6022,6 +6062,628 @@ fn background_handover_waits_after_writer_change_claude() {
 #[test]
 fn background_handover_waits_after_writer_change_agy() {
     run_writer_replacement_test(Program::Agy);
+}
+
+/// Echoing stand-in for full queue tests: draws the Claude Code or `agy` box,
+/// optionally runs `start`+`stop` turn hooks, logs every received byte to
+/// `RECEIVED`, shows pasted text in the box, and clears the box on Enter.
+#[test]
+#[ignore = "helper process invoked by queue_replacement_after_confirm / queue_unreadable_proc_once tests"]
+fn bg_queue_echo_helper() {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+
+    let agent = std::env::var("BG_AGENT").unwrap();
+    let role = std::env::var("BG_ROLE").unwrap();
+    let state_tag = std::env::var("BG_STATE").unwrap_or_else(|_| "working".to_owned());
+    let turn_script = std::env::var("TURN_SCRIPT").unwrap();
+    let sessions_dir = std::env::var("SESSIONS_DIR").unwrap();
+    let received_path = std::env::var("RECEIVED").unwrap();
+    let ready_flag = std::env::var("BG_READY").unwrap();
+    let stop_file = std::env::var("BG_STOP").ok();
+
+    unsafe {
+        let mut tty: libc::termios = std::mem::zeroed();
+        libc::tcgetattr(0, &mut tty);
+        libc::cfmakeraw(&mut tty);
+        libc::tcsetattr(0, libc::TCSANOW, &tty);
+    }
+
+    let edge = "─".repeat(80);
+    let app = if agent == "claude" {
+        "claude-code"
+    } else {
+        "antigravity"
+    };
+    let redraw = |out: &mut std::io::Stdout, text: &str| {
+        if agent == "claude" {
+            let _ = write!(
+                out,
+                "\x1b[?2004h\x1b[2J\x1b[H  effort\r\n{edge}\r\n❯ {text}\x1b7\r\n{edge}\r\n  status\x1b8"
+            );
+        } else {
+            let _ = write!(
+                out,
+                "\x1b[?2004h\x1b[2J\x1b[Hhint\r\n{edge}\r\n> {text}\x1b7\r\n{edge}\r\n● [00:00:01] sleep running\r\n{edge}\r\n? for shortcuts  auto · 1 task(s) · /tasks\x1b8"
+            );
+        }
+        let _ = write!(out, "\x1b]7501;state={state_tag}:app={app}\x07");
+        let _ = out.flush();
+    };
+
+    let mut out = std::io::stdout();
+    if agent == "claude" {
+        let pid = std::process::id();
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let json = format!(r#"{{"pid":{pid},"status":"shell","startedAt":{ms}}}"#);
+        std::fs::write(format!("{sessions_dir}/{pid}.json"), json).unwrap();
+    }
+    redraw(&mut out, "");
+
+    if role == "first" {
+        let stop_body = if agent == "claude" {
+            r#"{"background_tasks":[{"type":"shell"}]}"#
+        } else {
+            r#"{"conversationId":"c1","rootConversationId":"c1","fullyIdle":false}"#
+        };
+        let run = |phase: &str, body: &str| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg(&turn_script)
+                .arg(phase)
+                .arg(&agent)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Ok(mut child) = cmd.spawn() {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(body.as_bytes());
+                }
+                let _ = child.wait();
+            }
+        };
+        run("start", "");
+        std::thread::sleep(Duration::from_millis(50));
+        run("stop", stop_body);
+    }
+
+    let _ = std::fs::write(&ready_flag, std::process::id().to_string());
+
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = stdin.read(&mut buf) {
+            if tx.send(buf[..n].to_vec()).is_err() {
+                return;
+            }
+        }
+    });
+
+    let mut box_text = String::new();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&received_path)
+        .unwrap();
+    loop {
+        if stop_file
+            .as_deref()
+            .is_some_and(|p| std::path::Path::new(p).exists())
+        {
+            return;
+        }
+        match rx.recv_timeout(Duration::from_millis(15)) {
+            Ok(chunk) => {
+                let _ = file.write_all(&chunk);
+                let _ = file.flush();
+                let s = String::from_utf8_lossy(&chunk);
+                if s.contains('\r') {
+                    box_text.clear();
+                } else {
+                    let cleaned = s.replace("\x1b[200~", "").replace("\x1b[201~", "");
+                    box_text.push_str(&cleaned);
+                }
+                redraw(&mut out, &box_text);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// Full queue test: enqueues a message, starts delivery with
+/// `move_queued_messages`, stops right after `confirm_twice` returns yes via
+/// `after_confirm_hook`, replaces the agent under the same staying `/bin/sh`
+/// launcher with a new process reporting `Working`, `Idle`, or `Done`, and
+/// checks that the first try writes zero bytes and keeps the message queued
+/// with its place and reason. When the new process is at rest (`Idle`/`Done`),
+/// a subsequent try delivers it exactly once.
+fn run_queue_writer_replacement_test(agent: Program) {
+    use crate::home::Alone;
+    use std::os::unix::fs::PermissionsExt;
+
+    let label = match agent {
+        Program::Claude => "claude",
+        Program::Agy => "agy",
+        _ => unreachable!(),
+    };
+    let kind = match agent {
+        Program::Claude => ProgramKind::Claude,
+        Program::Agy => ProgramKind::Agy,
+        _ => unreachable!(),
+    };
+    let exe = std::env::current_exe().unwrap();
+
+    for state_tag in ["working", "idle", "done"] {
+        let root = std::env::temp_dir().join(format!(
+            "rt-q-rep-{label}-{state_tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let turn_dir = root.join("turn-over");
+        let sessions_dir = root.join("sessions");
+        let hook_dir = match agent {
+            Program::Claude => root.join("claude-plugin/hooks"),
+            Program::Agy => root.join("agent-start"),
+            _ => unreachable!(),
+        };
+        std::fs::create_dir_all(&turn_dir).unwrap();
+        std::fs::set_permissions(&turn_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&hook_dir).unwrap();
+
+        let turn_script = hook_dir.join("turn");
+        std::fs::write(&turn_script, crate::start_hook::TURN_SCRIPT).unwrap();
+        std::fs::set_permissions(&turn_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wrapper = root.join("ask-hook-wrapper");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nRT_HOOK_ARGS=\"$(printf '%s\\n' \"$@\")\" exec \"{}\" --exact msg_queue::tests::turn_hook_cli_helper --ignored --nocapture\n",
+                exe.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let session_id: u64 = 10;
+        let received_path = root.join("received.txt");
+        let ready1 = root.join("ready1");
+        let ready2 = root.join("ready2");
+        let stop1 = root.join("stop1");
+        let script = format!(
+            "BG_ROLE=first BG_STATE=working BG_READY=\"$READY1\" BG_STOP=\"$STOP1\" \"$EXE\" --exact msg_queue::tests::bg_queue_echo_helper --ignored --nocapture; \
+             BG_ROLE=second BG_STATE=\"{state_tag}\" BG_READY=\"$READY2\" exec \"$EXE\" --exact msg_queue::tests::bg_queue_echo_helper --ignored --nocapture"
+        );
+        let mut opts = crate::terminal::SpawnOptions::new("/bin/sh", &root)
+            .args(["-c", &script])
+            .env("PATH", "/usr/bin:/bin")
+            .env("EXE", &exe)
+            .env("BG_AGENT", label)
+            .env("RUSTERM_SESSION_ID", session_id.to_string())
+            .env("RUSTERM_SOCKET", "/tmp/fake-q-rep.sock")
+            .env("RUSTERM_ASK_HOOK", &wrapper)
+            .env("TURN_SCRIPT", &turn_script)
+            .env("SESSIONS_DIR", &sessions_dir)
+            .env("RECEIVED", &received_path)
+            .env("READY1", &ready1)
+            .env("READY2", &ready2)
+            .env("STOP1", &stop1);
+        opts.alone();
+        let term = crate::terminal::Terminal::spawn(opts, || {}).unwrap();
+        let transport = Arc::new(crate::transport::InProcessTransport::new(term));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready1.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "{label}/{state_tag}: first child not ready"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let (_, status) = transport.program_status();
+        let status = status.expect("status");
+        let screen = transport.fresh_snapshot().unwrap();
+        let env =
+            crate::turn_over::LiveProcEnv::snapshot(transport.pid(), Some(sessions_dir.clone()));
+        let marks = transport.turn_marks();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let confirmed = loop {
+            if let Some(c) = crate::turn_over::evaluate(
+                &turn_dir,
+                session_id,
+                agent,
+                &status,
+                &marks,
+                &screen,
+                &env,
+                crate::turn_over::now_ns(),
+            ) {
+                break c;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{label}/{state_tag}: first proof never confirmed"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        let expected_state = match state_tag {
+            "working" => State::Working,
+            "idle" => State::Idle,
+            "done" => State::Done,
+            _ => unreachable!(),
+        };
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_in = Arc::clone(&fired);
+        let stop1_in = stop1.clone();
+        let ready2_in = ready2.clone();
+        let transport_in = Arc::clone(&transport);
+        let after_confirm_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if fired_in.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            std::fs::write(&stop1_in, b"1").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ready2_in.exists() {
+                assert!(Instant::now() < deadline, "second child not ready");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while transport_in.program_status().1.map(|s| s.state) != Some(expected_state) {
+                assert!(Instant::now() < deadline, "second state not seen");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let mut tab = crate::Session::new("/tmp", None, agent, Status::Running);
+        let tab_id = format!("tab-q-rep-{label}-{state_tag}");
+        tab.tab_id = tab_id.clone();
+        tab.reported = true;
+        tab.live = Some(session_id);
+        let mut rusterm = Rusterm {
+            profiles: vec![crate::profiles::ProfileState {
+                workspaces: vec![crate::Workspace::new("demo", vec![tab])],
+                ..crate::profiles::ProfileState::default()
+            }],
+            ..Rusterm::default()
+        };
+        rusterm.msg_queue.turn_over_dir_override = Some(turn_dir.clone());
+        rusterm.msg_queue.sessions_dir_override = Some(sessions_dir.clone());
+        rusterm.msg_queue.after_confirm_hook = Some(after_confirm_hook);
+        rusterm
+            .msg_queue
+            .turn_over_cache
+            .insert(tab_id.clone(), confirmed);
+        let mut msg = sample(77, &tab_id, Some(1), "FOR_TAB_QUEUE");
+        msg.expected_program = kind;
+        msg.expected_live = Some(session_id);
+        let msg_id = msg.id;
+        rusterm.msg_queue.enqueue(msg).unwrap();
+
+        let (_harness, state, sessions) =
+            crate::resume_guard::tests::open_with(rusterm, None, |_, _| {});
+        sessions.insert_test_transport(
+            session_id,
+            &tab_id,
+            Arc::clone(&transport) as Arc<dyn SessionTransport>,
+        );
+
+        // Start delivery through move_queued_messages (Saving -> HandingOver).
+        state.1.update(|r| r.move_queued_messages(&sessions));
+
+        // Wait until the delivery worker completes its first try and returns
+        // the message to the queue (Retry, or Ready after the watcher sees no
+        // proof while the tab status has not yet flipped from Running).
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            state.1.update(|r| r.move_queued_messages(&sessions));
+            let phase = state.0.with(|r| r.msg_queue.phase_of(&tab_id));
+            if fired.load(Ordering::Acquire)
+                && !matches!(phase, Phase::Saving(_) | Phase::HandingOver(_))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{label}/{state_tag}: first try never returned; phase={phase:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // First try typed zero bytes and kept the message at the front of the queue.
+        let received = std::fs::read_to_string(&received_path).unwrap_or_default();
+        assert!(
+            received.is_empty(),
+            "{label}/{state_tag}: first try must write zero bytes; got {received:?}"
+        );
+        state.0.with(|r| {
+            let queued = r.msg_queue.list_for_tab(&tab_id);
+            assert_eq!(
+                queued.len(),
+                1,
+                "{label}/{state_tag}: message must remain queued"
+            );
+            assert_eq!(queued[0].id, msg_id, "{label}/{state_tag}: place preserved");
+        });
+
+        // If the new process is at rest (Idle/Done), a later try delivers exactly once.
+        if matches!(expected_state, State::Idle | State::Done) {
+            state.1.update(|r| {
+                if let Phase::Retry { at, .. } =
+                    &mut r.msg_queue.tabs.get_mut(&tab_id).unwrap().phase
+                {
+                    *at = Instant::now() - Duration::from_secs(1);
+                }
+                r.msg_queue.turn_over_cache.remove(&tab_id);
+                r.workspaces[0].sessions[0].status = Status::Idle;
+                r.msg_queue.after_confirm_hook = None;
+                r.move_queued_messages(&sessions);
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                state.1.update(|r| r.move_queued_messages(&sessions));
+                let received = std::fs::read_to_string(&received_path).unwrap_or_default();
+                if received.contains("FOR_TAB_QUEUE") {
+                    assert_eq!(
+                        received.matches("FOR_TAB_QUEUE").count(),
+                        1,
+                        "{label}/{state_tag}: must arrive exactly once; got {received:?}"
+                    );
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{label}/{state_tag}: later try never delivered; received={received:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        transport.terminate();
+        transport.wait();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// Full queue test: process cannot be read once right after `confirm_twice`
+/// said yes -> that try writes zero bytes and waits; once readable again, the
+/// message arrives exactly once.
+fn run_queue_unreadable_once_test(agent: Program) {
+    use crate::home::Alone;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct UnreadableEnv;
+    impl crate::turn_over::ProcEnv for UnreadableEnv {
+        fn shell_pid(&self) -> Option<u32> {
+            None
+        }
+        fn is_descendant(&self, _: u32, _: u32) -> bool {
+            false
+        }
+        fn process_start_ns(&self, _: u32) -> Option<u64> {
+            None
+        }
+        fn process_pgid(&self, _: u32) -> Option<u32> {
+            None
+        }
+        fn front_job(&self, _: u32) -> Option<u32> {
+            None
+        }
+        fn is_inner(&self, _: u32, _: u32) -> Option<bool> {
+            None
+        }
+        fn claude_session_status(&self, _: u32) -> Option<String> {
+            None
+        }
+    }
+
+    let label = match agent {
+        Program::Claude => "claude",
+        Program::Agy => "agy",
+        _ => unreachable!(),
+    };
+    let kind = match agent {
+        Program::Claude => ProgramKind::Claude,
+        Program::Agy => ProgramKind::Agy,
+        _ => unreachable!(),
+    };
+    let exe = std::env::current_exe().unwrap();
+    let root = std::env::temp_dir().join(format!("rt-q-unr-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let turn_dir = root.join("turn-over");
+    let sessions_dir = root.join("sessions");
+    let hook_dir = match agent {
+        Program::Claude => root.join("claude-plugin/hooks"),
+        Program::Agy => root.join("agent-start"),
+        _ => unreachable!(),
+    };
+    std::fs::create_dir_all(&turn_dir).unwrap();
+    std::fs::set_permissions(&turn_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    std::fs::create_dir_all(&hook_dir).unwrap();
+
+    let turn_script = hook_dir.join("turn");
+    std::fs::write(&turn_script, crate::start_hook::TURN_SCRIPT).unwrap();
+    std::fs::set_permissions(&turn_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let wrapper = root.join("ask-hook-wrapper");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nRT_HOOK_ARGS=\"$(printf '%s\\n' \"$@\")\" exec \"{}\" --exact msg_queue::tests::turn_hook_cli_helper --ignored --nocapture\n",
+            exe.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let session_id: u64 = 10;
+    let received_path = root.join("received.txt");
+    let ready1 = root.join("ready1");
+    let stop1 = root.join("stop1");
+    let script = "BG_ROLE=first BG_STATE=working BG_READY=\"$READY1\" BG_STOP=\"$STOP1\" exec \"$EXE\" --exact msg_queue::tests::bg_queue_echo_helper --ignored --nocapture";
+    let mut opts = crate::terminal::SpawnOptions::new("/bin/sh", &root)
+        .args(["-c", script])
+        .env("PATH", "/usr/bin:/bin")
+        .env("EXE", &exe)
+        .env("BG_AGENT", label)
+        .env("RUSTERM_SESSION_ID", session_id.to_string())
+        .env("RUSTERM_SOCKET", "/tmp/fake-q-unr.sock")
+        .env("RUSTERM_ASK_HOOK", &wrapper)
+        .env("TURN_SCRIPT", &turn_script)
+        .env("SESSIONS_DIR", &sessions_dir)
+        .env("RECEIVED", &received_path)
+        .env("READY1", &ready1)
+        .env("STOP1", &stop1);
+    opts.alone();
+    let term = crate::terminal::Terminal::spawn(opts, || {}).unwrap();
+    let transport = Arc::new(crate::transport::InProcessTransport::new(term));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready1.exists() {
+        assert!(Instant::now() < deadline, "{label}: child not ready");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let (_, status) = transport.program_status();
+    let status = status.expect("status");
+    let screen = transport.fresh_snapshot().unwrap();
+    let env = crate::turn_over::LiveProcEnv::snapshot(transport.pid(), Some(sessions_dir.clone()));
+    let marks = transport.turn_marks();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let confirmed = loop {
+        if let Some(c) = crate::turn_over::evaluate(
+            &turn_dir,
+            session_id,
+            agent,
+            &status,
+            &marks,
+            &screen,
+            &env,
+            crate::turn_over::now_ns(),
+        ) {
+            break c;
+        }
+        assert!(Instant::now() < deadline, "{label}: proof never confirmed");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let fail_once = Arc::new(AtomicBool::new(false));
+    let unreadable_hits = Arc::new(AtomicUsize::new(0));
+    let fail_flag_hook = Arc::clone(&fail_once);
+    let fail_flag_env = Arc::clone(&fail_once);
+    let hits_env = Arc::clone(&unreadable_hits);
+    let shell_pid = transport.pid();
+    let sessions_in = sessions_dir.clone();
+    let proc_env_override: Arc<
+        dyn Fn() -> Arc<dyn crate::turn_over::ProcEnv + Send + Sync> + Send + Sync,
+    > = Arc::new(move || {
+        if fail_flag_env.swap(false, Ordering::AcqRel) {
+            hits_env.fetch_add(1, Ordering::AcqRel);
+            Arc::new(UnreadableEnv)
+        } else {
+            Arc::new(crate::turn_over::LiveProcEnv::snapshot(
+                shell_pid,
+                Some(sessions_in.clone()),
+            ))
+        }
+    });
+    let fired_once = Arc::new(AtomicBool::new(false));
+    let after_confirm_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if !fired_once.swap(true, Ordering::AcqRel) {
+            fail_flag_hook.store(true, Ordering::Release);
+        }
+    });
+
+    let mut tab = crate::Session::new("/tmp", None, agent, Status::Running);
+    let tab_id = format!("tab-q-unr-{label}");
+    tab.tab_id = tab_id.clone();
+    tab.reported = true;
+    tab.live = Some(session_id);
+    let mut rusterm = Rusterm {
+        profiles: vec![crate::profiles::ProfileState {
+            workspaces: vec![crate::Workspace::new("demo", vec![tab])],
+            ..crate::profiles::ProfileState::default()
+        }],
+        ..Rusterm::default()
+    };
+    rusterm.msg_queue.turn_over_dir_override = Some(turn_dir.clone());
+    rusterm.msg_queue.sessions_dir_override = Some(sessions_dir.clone());
+    rusterm.msg_queue.proc_env_override = Some(proc_env_override);
+    rusterm.msg_queue.after_confirm_hook = Some(after_confirm_hook);
+    rusterm
+        .msg_queue
+        .turn_over_cache
+        .insert(tab_id.clone(), confirmed);
+    let mut msg = sample(88, &tab_id, Some(1), "ONCE_AFTER_UNREADABLE");
+    msg.expected_program = kind;
+    msg.expected_live = Some(session_id);
+    rusterm.msg_queue.enqueue(msg).unwrap();
+
+    let (_harness, state, sessions) =
+        crate::resume_guard::tests::open_with(rusterm, None, |_, _| {});
+    sessions.insert_test_transport(
+        session_id,
+        &tab_id,
+        Arc::clone(&transport) as Arc<dyn SessionTransport>,
+    );
+
+    state.1.update(|r| r.move_queued_messages(&sessions));
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        state.1.update(|r| r.move_queued_messages(&sessions));
+        let received = std::fs::read_to_string(&received_path).unwrap_or_default();
+        if received.contains("ONCE_AFTER_UNREADABLE") {
+            assert_eq!(
+                unreadable_hits.load(Ordering::Acquire),
+                1,
+                "{label}: unreadable process check must have fired once"
+            );
+            assert_eq!(
+                received.matches("ONCE_AFTER_UNREADABLE").count(),
+                1,
+                "{label}: must arrive exactly once; got {received:?}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{label}: unreadable-once message never arrived; hits={}; received={received:?}; phase={:?}",
+            unreadable_hits.load(Ordering::Acquire),
+            state.0.with(|r| r.msg_queue.phase_of(&tab_id)),
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    std::fs::write(&stop1, b"1").unwrap();
+    transport.terminate();
+    transport.wait();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn queue_replacement_after_confirm_waits_then_delivers_at_rest_claude() {
+    run_queue_writer_replacement_test(Program::Claude);
+}
+
+#[test]
+fn queue_replacement_after_confirm_waits_then_delivers_at_rest_agy() {
+    run_queue_writer_replacement_test(Program::Agy);
+}
+
+#[test]
+fn queue_unreadable_proc_once_waits_then_delivers_once_claude() {
+    run_queue_unreadable_once_test(Program::Claude);
+}
+
+#[test]
+fn queue_unreadable_proc_once_waits_then_delivers_once_agy() {
+    run_queue_unreadable_once_test(Program::Agy);
 }
 
 #[test]
@@ -6101,6 +6763,7 @@ fn watcher_exit_race_does_not_strand_new_message() {
         working: AtomicBool::new(true),
         flip_working_after_first: false,
         answer: deliver::Answer::Not {
+            stage: deliver::Stage::Untouched,
             why: deliver::Why::NoBox,
             stashed: false,
         },
@@ -6346,6 +7009,7 @@ fn spawn_queued_delivery_fixes_recipient_for_agy_and_codex() {
         fn deliver(&self, message: Message) -> deliver::Answer {
             *self.seen.lock().unwrap() = Some(message.whom);
             deliver::Answer::Not {
+                stage: deliver::Stage::Untouched,
                 why: deliver::Why::Ended,
                 stashed: false,
             }

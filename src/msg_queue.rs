@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::caller::Outcome;
-use crate::deliver::{self, DeliverOr, For, Message};
+use crate::deliver::{self, DeliverOr, Message};
 use crate::input_box::{self, Content};
 use crate::last_keys::LastKeys;
 use crate::live::SessionId;
@@ -1056,113 +1056,36 @@ pub(crate) struct PersistedHold {
     reason: HoldReason,
 }
 
-/// Exhaustive check for unclear delivery outcomes (no `_` wildcard so any new
-/// `deliver::Why` variant forces an explicit decision).
+/// Whether a delivery failure must fail the message and hold the queue (never
+/// sending the next message behind it). Derived from [`deliver::Stage`] rather
+/// than a list of reasons.
 pub(crate) fn is_unclear_delivery(answer: deliver::Answer) -> bool {
-    use deliver::Why;
     match answer {
         deliver::Answer::Sent(_) => false,
-        deliver::Answer::Not { stashed: true, .. } => true,
-        deliver::Answer::Not {
-            why,
-            stashed: false,
-        } => match why {
-            Why::NotRead
-            | Why::NotReady
-            | Why::NotShown
-            | Why::StillThere
-            | Why::Ended
-            | Why::EndedTyped
-            | Why::TypedBehind
-            | Why::Unknown
-            | Why::QuestionCame
-            | Why::QuestionBehind
-            | Why::ShellBehind
-            | Why::MenuBehind
-            | Why::OtherInput => true,
-            Why::Question
-            | Why::TwoDrafts
-            | Why::ShellMode
-            | Why::NoBox
-            | Why::HalfWritten
-            | Why::Menu
-            | Why::Typing
-            | Why::ScrolledUp
-            | Why::Working
-            | Why::NotDrawn
-            | Why::Full
-            | Why::NoText
-            | Why::NoStash
-            | Why::TakesNothing
-            | Why::KeepsBlank
-            | Why::Slow
-            | Why::QuestionFirst
-            | Why::OtherFirst
-            | Why::LostFirst
-            | Why::HasDraft
-            | Why::DraftThere
-            | Why::NotReported(_)
-            | Why::UnknownJob
-            | Why::CommandLines
-            | Why::EndedBlank
-            | Why::Gone
-            | Why::NoAnswer => false,
+        deliver::Answer::Not { .. } => match answer.stage() {
+            deliver::Stage::Untouched | deliver::Stage::Prepared { clean: true } => false,
+            deliver::Stage::Prepared { clean: false }
+            | deliver::Stage::InBox
+            | deliver::Stage::Entered => true,
         },
     }
 }
 
-/// Exhaustive check for retryable outcomes where nothing was typed and the
-/// message stays queued. `NotReported` and `UnknownJob` are NOT retryable in
-/// the queue so stale/unreported tabs fail cleanly instead of hanging.
+/// Whether a delivery failure stayed in `Untouched` (or a clean `Prepared`
+/// look) with a transient reason and should stay queued to retry.
+/// `NotReported` and `UnknownJob` stay final in the queue so stale/unreported
+/// tabs fail cleanly instead of hanging.
 pub(crate) fn is_retryable_delivery(answer: deliver::Answer) -> bool {
-    use deliver::Why;
     match answer {
         deliver::Answer::Sent(_) => false,
-        deliver::Answer::Not { stashed: true, .. } => false,
-        deliver::Answer::Not {
-            why,
-            stashed: false,
-        } => match why {
-            Why::Question
-            | Why::TwoDrafts
-            | Why::ShellMode
-            | Why::NoBox
-            | Why::HalfWritten
-            | Why::Menu
-            | Why::Typing
-            | Why::ScrolledUp
-            | Why::Working
-            | Why::NotDrawn
-            | Why::Full
-            | Why::HasDraft
-            | Why::DraftThere
-            | Why::Slow
-            | Why::QuestionFirst
-            | Why::OtherFirst => true,
-            Why::NotReported(_)
-            | Why::UnknownJob
-            | Why::NoText
-            | Why::NoStash
-            | Why::TakesNothing
-            | Why::KeepsBlank
-            | Why::LostFirst
-            | Why::CommandLines
-            | Why::EndedBlank
-            | Why::Gone
-            | Why::NoAnswer
-            | Why::NotRead
-            | Why::NotReady
-            | Why::NotShown
-            | Why::StillThere
-            | Why::Ended
-            | Why::EndedTyped
-            | Why::TypedBehind
-            | Why::Unknown
-            | Why::QuestionCame
-            | Why::QuestionBehind
-            | Why::ShellBehind
-            | Why::MenuBehind
-            | Why::OtherInput => false,
+        deliver::Answer::Not { stage, why, .. } => match stage {
+            deliver::Stage::Untouched | deliver::Stage::Prepared { clean: true } => {
+                why.passes()
+                    && !matches!(why, deliver::Why::NotReported(_) | deliver::Why::UnknownJob)
+            }
+            deliver::Stage::Prepared { clean: false }
+            | deliver::Stage::InBox
+            | deliver::Stage::Entered => false,
         },
     }
 }
@@ -1452,6 +1375,11 @@ pub(crate) struct MsgQueue {
     pub(crate) turn_over_dir_override: Option<PathBuf>,
     #[cfg(test)]
     pub(crate) sessions_dir_override: Option<PathBuf>,
+    #[cfg(test)]
+    pub(crate) proc_env_override:
+        Option<Arc<dyn Fn() -> Arc<dyn crate::turn_over::ProcEnv + Send + Sync> + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) after_confirm_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl MsgQueue {
@@ -2251,7 +2179,7 @@ impl Rusterm {
         }
     }
 
-    fn tab_claude_sessions_dir(&self, tab_id: &str) -> Option<PathBuf> {
+    pub(crate) fn tab_claude_sessions_dir(&self, tab_id: &str) -> Option<PathBuf> {
         #[cfg(test)]
         if let Some(dir) = &self.msg_queue.sessions_dir_override {
             return Some(dir.clone());
@@ -2830,14 +2758,20 @@ impl Rusterm {
         let pending_events = Arc::clone(&self.msg_queue.pending_events);
         let tx = self.starts.tx.clone();
         let tab_id = msg.tab_id.clone();
-        // Rule 2: fix the recipient before the first look. Only shell tabs use
-        // `For::Anyone`; agent messages can never fall back to a shell command.
-        let whom = match msg.expected_program {
-            ProgramKind::Claude => For::Claude,
-            ProgramKind::Agy => For::Agent(Program::Agy),
-            ProgramKind::Codex => For::Agent(Program::Codex),
-            ProgramKind::Shell => For::Anyone,
-        };
+        // Rule 2: fix the recipient kind through the single decision function.
+        // Only shell tabs use `For::Anyone`; agent messages can never fall back
+        // to a shell command.
+        let whom = deliver::recipient_for(deliver::TabContext {
+            at_shell: false,
+            reported_agent: None,
+            has_claude_session: false,
+            recorded_agent: match msg.expected_program {
+                ProgramKind::Claude => Some(Program::Claude),
+                ProgramKind::Agy => Some(Program::Agy),
+                ProgramKind::Codex => Some(Program::Codex),
+                ProgramKind::Shell => None,
+            },
+        });
         let msg_for_reply = msg.clone();
         let msg_id = msg.id;
         let turn_over_expected = (state.status == Status::Running && state.turn_over)
@@ -2847,16 +2781,34 @@ impl Rusterm {
         let turn_over_dir = self.turn_over_dir();
         let program = state.program;
         let marks = to.turn_marks();
+        #[cfg(test)]
+        let proc_env_override = self.msg_queue.proc_env_override.clone();
+        #[cfg(test)]
+        let after_confirm_hook = self.msg_queue.after_confirm_hook.clone();
         let handover = match turn_over_expected.clone() {
-            Some(expected) => deliver::Handover::new_background(
-                live_id,
-                program,
-                expected,
-                turn_over_dir.clone(),
-                sessions_dir.clone(),
-                to.pid(),
-                marks,
-            ),
+            Some(expected) => {
+                let h = deliver::Handover::new_background(
+                    live_id,
+                    program,
+                    expected,
+                    turn_over_dir.clone(),
+                    sessions_dir.clone(),
+                    to.pid(),
+                    marks,
+                );
+                #[cfg(test)]
+                let h = if let Some(make_env) = &proc_env_override {
+                    Arc::new(
+                        Arc::try_unwrap(h)
+                            .ok()
+                            .unwrap()
+                            .with_proc_env_fn(Arc::clone(make_env)),
+                    )
+                } else {
+                    h
+                };
+                h
+            }
             None => deliver::Handover::new_normal(marks),
         };
         if let Some(q) = self.msg_queue.tabs.get_mut(&msg.tab_id) {
@@ -2881,9 +2833,23 @@ impl Rusterm {
                         return None;
                     };
                     let screen = to.fresh_snapshot().ok()?;
+                    let marks = to.turn_marks();
+                    #[cfg(test)]
+                    if let Some(make_env) = &proc_env_override {
+                        let env = make_env();
+                        return crate::turn_over::evaluate(
+                            dir,
+                            live_id,
+                            program,
+                            &status,
+                            &marks,
+                            &screen,
+                            env.as_ref(),
+                            crate::turn_over::now_ns(),
+                        );
+                    }
                     let env =
                         crate::turn_over::LiveProcEnv::snapshot(to.pid(), sessions_dir.clone());
-                    let marks = to.turn_marks();
                     crate::turn_over::evaluate(
                         dir,
                         live_id,
@@ -2959,6 +2925,10 @@ impl Rusterm {
                             tx.send(Told::TextsAreLate);
                         }
                         return;
+                    }
+                    #[cfg(test)]
+                    if let Some(hook) = &after_confirm_hook {
+                        hook();
                     }
                 }
                 let overall_end = Instant::now() + DELIVERY_WINDOW;

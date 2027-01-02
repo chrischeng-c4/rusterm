@@ -384,6 +384,13 @@ The step out of `Untouched` is one decision made once (`Call::begin`): a withdra
 
 No change of the protocol of `rustermd` closes the first two. A request that compares and writes in one step inside `rustermd` would close the third and fourth and shorten the first two, and is left for a later iteration (not in 0.10.0).
 
+Measured 200 times with a real `rustermd` and a stand-in (`measure_last_look_to_write_reply_200_times` in `tests/message_draft.rs`), the time from the last look (`snapshot` and `program_status`) to the answer of the write is:
+
+| Look | Median | Longest |
+| --- | --- | --- |
+| Before the first byte | 0.798 ms | 1.666 ms |
+| Before Enter | 0.807 ms | 1.065 ms |
+
 ## Limits
 
 - A busy `agy` can have opened a question that it has not drawn or reported

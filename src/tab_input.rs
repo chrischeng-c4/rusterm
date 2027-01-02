@@ -464,20 +464,20 @@ impl Shared {
             Change::Message { message, reply } => {
                 // The sender hears of a loss, so the log does not.
                 course.left = 0;
-                let allow_transient = message.guard.is_background();
                 let mut tab = InTurn {
                     shared: self,
                     course,
                     lost: Ok(()),
                     wrote: false,
-                    allow_transient_look: allow_transient,
+                    allow_transient_look: true,
                 };
-                // Re-check background-handover guard with live state and marks
-                // right when this message gets its turn in the input queue.
+                // Re-check queue guard with live state and marks right when
+                // this message gets its turn in the input queue.
                 let answer = if message.guard.has_check() {
                     match tab.look() {
                         Ok(now) => match message.guard.may_write(&now) {
                             Some(why) => Answer::Not {
+                                stage: deliver::Stage::Untouched,
                                 why,
                                 stashed: false,
                             },
@@ -489,6 +489,7 @@ impl Shared {
                             if gone {
                                 tab.lost = Err(error);
                                 Answer::Not {
+                                    stage: deliver::Stage::Untouched,
                                     why: if self.given_up(tab.course) {
                                         deliver::Why::Ended
                                     } else {
@@ -497,9 +498,10 @@ impl Shared {
                                     stashed: false,
                                 }
                             } else {
-                                // Rule 1: nothing was written; keep the tab and
-                                // queued user keys intact, and retry the message.
+                                // Events table: one failed look in Untouched
+                                // keeps the tab and queued user keys intact.
                                 Answer::Not {
+                                    stage: deliver::Stage::Untouched,
                                     why: deliver::Why::Slow,
                                     stashed: false,
                                 }
@@ -841,6 +843,18 @@ impl Tab for InTurn<'_> {
     }
     fn front(&mut self) -> agent::Front {
         agent::front(self.agents(), self.course.shell)
+    }
+    fn recipient_proc(&mut self) -> Option<deliver::ProcIdentity> {
+        agent::front_proc(self.course.shell)
+    }
+    fn shell_proc(&mut self) -> Option<deliver::ProcIdentity> {
+        self.course.shell.and_then(agent::proc_identity)
+    }
+    fn check_proc(&mut self, expected: deliver::ProcIdentity) -> deliver::ProcCheck {
+        agent::check_front_proc(self.course.shell, expected)
+    }
+    fn check_shell_proc(&mut self, expected: deliver::ProcIdentity) -> deliver::ProcCheck {
+        agent::check_shell_proc(self.course.shell, expected)
     }
 }
 
@@ -1240,6 +1254,7 @@ mod tests {
         assert_eq!(
             answer,
             Answer::Not {
+                stage: deliver::Stage::Untouched,
                 why: deliver::Why::Slow,
                 stashed: false,
             },
@@ -1397,6 +1412,7 @@ mod tests {
             assert_eq!(
                 answer,
                 Answer::Not {
+                    stage: deliver::Stage::Untouched,
                     why: deliver::Why::Slow,
                     stashed: false,
                 },
@@ -1519,6 +1535,7 @@ mod tests {
         assert_eq!(
             answer,
             Answer::Not {
+                stage: deliver::Stage::Untouched,
                 why: deliver::Why::Slow,
                 stashed: false,
             }

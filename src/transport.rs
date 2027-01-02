@@ -472,6 +472,7 @@ impl InProcessTransport {
             };
             if let Some(why) = message.guard.may_write(&now) {
                 return Answer::Not {
+                    stage: crate::deliver::Stage::Untouched,
                     why,
                     stashed: false,
                 };
@@ -662,22 +663,19 @@ impl SessionTransport for InProcessTransport {
     }
 
     fn deliver(&self, message: Message) -> Answer {
-        if message.guard.has_check() {
-            // Serialize guarded background handover through hold_input (#570) so
-            // no admitted write or concurrent user input can land between the
-            // final sign check and the first written byte.
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            let this = self.clone();
-            self.hold_input(Box::new(move |_| {
-                let answer = this.deliver_now(message);
-                let _ = tx.send(answer);
-            }));
-            return rx.recv().unwrap_or(Answer::Not {
-                why: crate::deliver::Why::Ended,
-                stashed: false,
-            });
-        }
-        self.deliver_now(message)
+        // Serialize every delivery (ordinary and guarded) through hold_input so
+        // it runs in the exact input order of the tab, matching WindowTransport.
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let this = self.clone();
+        self.hold_input(Box::new(move |_| {
+            let answer = this.deliver_now(message);
+            let _ = tx.send(answer);
+        }));
+        rx.recv().unwrap_or(Answer::Not {
+            stage: crate::deliver::Stage::Untouched,
+            why: crate::deliver::Why::Ended,
+            stashed: false,
+        })
     }
 
     fn hold_input(&self, until: Hold) {
@@ -946,6 +944,7 @@ mod tests {
         assert_eq!(
             answer,
             Answer::Not {
+                stage: crate::deliver::Stage::Untouched,
                 why: crate::deliver::Why::Working,
                 stashed: false,
             }

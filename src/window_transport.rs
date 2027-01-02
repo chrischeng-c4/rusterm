@@ -960,6 +960,7 @@ impl SessionTransport for WindowTransport {
                 .map_err(|_| self.takes_input().map_or_else(why, |()| Why::Ended))
         });
         let answer = answer.unwrap_or_else(|why| Answer::Not {
+            stage: crate::deliver::Stage::Untouched,
             why,
             stashed: false,
         });
@@ -1786,7 +1787,12 @@ mod tests {
             let (tell, fate) = std::sync::mpsc::channel();
             tell.send(crate::live::Fate::HandedBack(met)).unwrap();
             let (to, fate) = (Arc::clone(to), Some(fate));
-            let post = crate::Post { to, bytes: 0, fate };
+            let post = crate::Post {
+                to,
+                bytes: 0,
+                fate,
+                whom: message.whom,
+            };
             post.finish(&message).unwrap().unwrap()
         };
         let (server, direct, _readers, tab) = attached("met");
@@ -1970,6 +1976,7 @@ mod tests {
         assert_eq!(
             answer,
             Answer::Not {
+                stage: crate::deliver::Stage::Untouched,
                 why: crate::deliver::Why::Working,
                 stashed: false,
             }

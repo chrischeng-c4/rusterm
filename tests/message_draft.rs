@@ -1318,8 +1318,8 @@ fn msg_send_reaches_shell_with_stale_agent_report() {
     let shell_log = root.join("shell.log");
     let script = format!(
         "stty raw -echo; \
-         printf '\\033]7501;app=codex:state=done\\007\\033]133;A\\007$ \\033]133;B\\007'; \
-         exec /bin/cat > '{}'",
+         printf '\\033]7501;app=codex:state=done\\007\\033]133;A\\007$ \\033]133;B\\007\\033[?2004h'; \
+         /bin/cat > '{}'",
         shell_log.display(),
     );
     let mut app = App::with("stale-shell", Clipboard::memory(), |client| {
@@ -1335,13 +1335,18 @@ fn msg_send_reaches_shell_with_stale_agent_report() {
         .ok()
         .and_then(|s| s.status)
         .is_none_or(|s| s.app.as_deref() != Some("codex"))
+        || app.direct.prompt(1).ok() != Some(rusterm::terminal::Prompt::Ready)
     {
-        assert!(Instant::now() < deadline, "stale report not seen");
+        assert!(Instant::now() < deadline, "stale report / prompt not ready");
         std::thread::sleep(Duration::from_millis(10));
     }
     std::thread::sleep(Duration::from_millis(80));
 
-    let asked = ask(&app, "msg.send", json!({"to": "1", "message": "hello shell"}));
+    let asked = ask(
+        &app,
+        "msg.send",
+        json!({"to": "1", "message": "hello shell"}),
+    );
     let sent = answer(&mut app, &asked).expect("answer");
     assert_eq!(sent["deliveries"][0]["status"], "delivered", "{sent}");
 
@@ -1360,4 +1365,67 @@ fn msg_send_reaches_shell_with_stale_agent_report() {
     }
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Measures 200 times with a real `rustermd` and a stand-in the time from the
+/// last look (`snapshot` + `program_status`) to the answer of the write, for
+/// both looks (before the first byte and before Enter). No limit is asserted.
+#[test]
+#[ignore = "manual latency measurement (#560 part 2a)"]
+fn measure_last_look_to_write_reply_200_times() {
+    let sock = PathBuf::from(format!("/tmp/rt-meas-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock);
+    let server = rusterm::daemon::DaemonServer::start(&sock).expect("daemon");
+    let client = rusterm::daemon_client::DaemonClient::connect(&sock).expect("client");
+    let options = claude("");
+    let req = SpawnSessionRequest::from_options("w".into(), options, false);
+    let id = client.spawn_session(req).expect("spawn").id;
+
+    let deadline = Instant::now() + PATIENCE;
+    while !client
+        .tail_lines(id, 40)
+        .unwrap_or_default()
+        .join("\n")
+        .contains("auto mode")
+    {
+        assert!(Instant::now() < deadline, "stand-in never drew box");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let paste = b"\x1b[200~hi\x1b[201~";
+    let enter = b"\r";
+    let mut first_look_to_reply = Vec::with_capacity(200);
+    let mut enter_look_to_reply = Vec::with_capacity(200);
+
+    for _ in 0..200 {
+        // First last look -> first byte write reply.
+        let t0 = Instant::now();
+        let _ = client.snapshot(id).expect("snapshot 1");
+        let _ = client.program_status(id).expect("status 1");
+        client.write_user(id, paste).expect("write paste");
+        first_look_to_reply.push(t0.elapsed());
+
+        // Second last look -> Enter write reply.
+        let t1 = Instant::now();
+        let _ = client.snapshot(id).expect("snapshot 2");
+        let _ = client.program_status(id).expect("status 2");
+        client.write_user(id, enter).expect("write enter");
+        enter_look_to_reply.push(t1.elapsed());
+    }
+
+    first_look_to_reply.sort();
+    enter_look_to_reply.sort();
+    let stats = |v: &[Duration]| (v[v.len() / 2], v[v.len() - 1]);
+    let (m1, max1) = stats(&first_look_to_reply);
+    let (m2, max2) = stats(&enter_look_to_reply);
+    println!(
+        "MEASURE_200: before_first_byte median={:.3}ms max={:.3}ms | before_enter median={:.3}ms max={:.3}ms",
+        m1.as_secs_f64() * 1000.0,
+        max1.as_secs_f64() * 1000.0,
+        m2.as_secs_f64() * 1000.0,
+        max2.as_secs_f64() * 1000.0,
+    );
+
+    server.shutdown();
+    let _ = std::fs::remove_file(&sock);
 }

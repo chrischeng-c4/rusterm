@@ -174,7 +174,20 @@ impl Tab for CodexTab {
 }
 
 fn not(why: Why) -> Answer {
+    let stage = match why {
+        Why::NotShown
+        | Why::NotRead
+        | Why::NotReady
+        | Why::QuestionBehind
+        | Why::ShellBehind
+        | Why::MenuBehind
+        | Why::TypedBehind
+        | Why::EndedTyped => Stage::InBox,
+        Why::StillThere | Why::Unknown => Stage::Entered,
+        _ => Stage::Untouched,
+    };
     Answer::Not {
+        stage,
         why,
         stashed: false,
     }

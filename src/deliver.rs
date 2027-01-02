@@ -106,6 +106,154 @@ pub(crate) trait Tab {
     fn front(&mut self) -> agent::Front {
         agent::Front::Unknown
     }
+    /// Identity `(pid, start_ns)` of the foreground process of the tab's shell.
+    fn recipient_proc(&mut self) -> Option<ProcIdentity> {
+        None
+    }
+    /// Identity `(pid, start_ns)` of the tab's shell process itself.
+    fn shell_proc(&mut self) -> Option<ProcIdentity> {
+        None
+    }
+    /// Verifies that `expected` is still alive with the same start time and in
+    /// front of this tab's shell.
+    fn check_proc(&mut self, _expected: ProcIdentity) -> ProcCheck {
+        ProcCheck::Same
+    }
+    /// Verifies that the tab's shell process `expected` is still alive and in front.
+    fn check_shell_proc(&mut self, _expected: ProcIdentity) -> ProcCheck {
+        ProcCheck::Same
+    }
+}
+
+/// Fixed OS identity `(pid, start_ns)` of a recipient process for one delivery try.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProcIdentity {
+    pub(crate) pid: u32,
+    pub(crate) start_ns: u64,
+}
+
+/// Result of verifying a fixed [`ProcIdentity`] against the live process table.
+/// Unreadable processes and stopped/obscured live recipients return `Wait`, never `Ended`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProcCheck {
+    Same,
+    Ended,
+    Wait,
+}
+
+/// Fixed recipient chosen at the first look of one delivery try.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Recipient {
+    Agent {
+        program: Program,
+        proc: Option<ProcIdentity>,
+    },
+    Shell {
+        shell: Option<ProcIdentity>,
+        at_shell: bool,
+    },
+}
+
+/// Which of the two last looks [`final_look`] is checking.
+/// Leave this as the single place where an atomic daemon check-and-write could sit later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LastLook {
+    BeforeFirstByte {
+        expected_writes: u64,
+        from_queue: bool,
+    },
+    BeforeEnter {
+        expected_writes: u64,
+    },
+}
+
+/// Single last-look check shared by both last looks, every program, and both
+/// transports. Nothing but the write follows it (no lock and no wait).
+pub(super) fn final_look(
+    tab: &mut dyn Tab,
+    message: &Message,
+    now: &Now,
+    recipient: Recipient,
+    phase: LastLook,
+    course: &mut Course,
+) -> Result<(), Why> {
+    if now.exit.is_some() {
+        course.terminal_ended = true;
+        return Err(if course.typed {
+            Why::EndedTyped
+        } else {
+            Why::Ended
+        });
+    }
+    match phase {
+        LastLook::BeforeFirstByte {
+            expected_writes,
+            from_queue,
+        } => {
+            if course.is_untouched() && message.call.is_gone() {
+                return Err(Why::Gone);
+            }
+            if now.typed != expected_writes {
+                return Err(if course.blanks {
+                    Why::OtherFirst
+                } else {
+                    Why::Typing
+                });
+            }
+            match recipient {
+                Recipient::Agent {
+                    proc: Some(expected),
+                    ..
+                } => match tab.check_proc(expected) {
+                    ProcCheck::Same => {}
+                    ProcCheck::Ended => return Err(Why::Ended),
+                    ProcCheck::Wait => return Err(Why::Slow),
+                },
+                Recipient::Shell {
+                    shell: Some(expected),
+                    at_shell: true,
+                } => match tab.check_shell_proc(expected) {
+                    ProcCheck::Same => {}
+                    ProcCheck::Ended => return Err(Why::Ended),
+                    ProcCheck::Wait => return Err(Why::Slow),
+                },
+                _ => {}
+            }
+            if from_queue {
+                if let Some(why) = message.guard.may_write(now) {
+                    if now.exit.is_some() {
+                        course.terminal_ended = true;
+                    }
+                    return Err(why);
+                }
+            }
+        }
+        LastLook::BeforeEnter { expected_writes } => {
+            if now.typed != expected_writes {
+                return Err(Why::TypedBehind);
+            }
+            match recipient {
+                Recipient::Agent {
+                    proc: Some(expected),
+                    ..
+                } => match tab.check_proc(expected) {
+                    ProcCheck::Same => {}
+                    ProcCheck::Ended => return Err(Why::EndedTyped),
+                    ProcCheck::Wait => return Err(Why::NotReady),
+                },
+                Recipient::Shell {
+                    shell: Some(expected),
+                    at_shell: true,
+                } => match tab.check_shell_proc(expected) {
+                    ProcCheck::Same => {}
+                    ProcCheck::Ended => return Err(Why::EndedTyped),
+                    ProcCheck::Wait => return Err(Why::NotReady),
+                },
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One delivery attempt's fixed recipient, background-handover proof, and
@@ -120,15 +268,20 @@ pub(crate) struct Handover {
     marks: crate::turn_over::TurnMarks,
     enter_sent_ns: std::sync::atomic::AtomicU64,
     empty_only_flag: bool,
+    queued: bool,
     #[cfg(test)]
     test_check: Option<BeforeSend>,
     #[cfg(test)]
     proc_env: Option<Arc<dyn crate::turn_over::ProcEnv + Send + Sync>>,
+    #[cfg(test)]
+    proc_env_fn:
+        Option<Arc<dyn Fn() -> Arc<dyn crate::turn_over::ProcEnv + Send + Sync> + Send + Sync>>,
 }
 
 impl Handover {
-    /// Normal (idle/done) delivery: keeps existing scroll/stash/draft rules and
-    /// still tracks `enter_sent_ns` and `marks` (Rules 3 and 4).
+    /// Normal (idle/done) delivery from the queue: keeps existing
+    /// scroll/stash/draft rules, still re-checks that the tab is at rest right
+    /// before typing, and tracks `enter_sent_ns` and `marks` (Rules 3 and 4).
     pub(crate) fn new_normal(marks: crate::turn_over::TurnMarks) -> Arc<Self> {
         Arc::new(Self {
             session_id: 0,
@@ -140,10 +293,13 @@ impl Handover {
             marks,
             enter_sent_ns: std::sync::atomic::AtomicU64::new(0),
             empty_only_flag: false,
+            queued: true,
             #[cfg(test)]
             test_check: None,
             #[cfg(test)]
             proc_env: None,
+            #[cfg(test)]
+            proc_env_fn: None,
         })
     }
 
@@ -170,10 +326,13 @@ impl Handover {
             marks,
             enter_sent_ns: std::sync::atomic::AtomicU64::new(0),
             empty_only_flag: true,
+            queued: true,
             #[cfg(test)]
             test_check: None,
             #[cfg(test)]
             proc_env: None,
+            #[cfg(test)]
+            proc_env_fn: None,
         })
     }
 
@@ -186,12 +345,27 @@ impl Handover {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_proc_env_fn(
+        mut self,
+        proc_env_fn: Arc<
+            dyn Fn() -> Arc<dyn crate::turn_over::ProcEnv + Send + Sync> + Send + Sync,
+        >,
+    ) -> Self {
+        self.proc_env_fn = Some(proc_env_fn);
+        self
+    }
+
     pub(crate) fn empty_only(&self) -> bool {
         self.empty_only_flag
     }
 
     pub(crate) fn is_background(&self) -> bool {
         self.expected.is_some() || self.empty_only_flag
+    }
+
+    pub(crate) fn is_queued(&self) -> bool {
+        self.queued
     }
 
     /// Rule 3: records the timestamp immediately before Enter is handed over,
@@ -222,14 +396,25 @@ impl Handover {
             return check(now);
         }
         let Some(expected) = &self.expected else {
-            return None;
+            if !self.queued {
+                return None;
+            }
+            return match now.status.as_ref().map(|s| s.state) {
+                Some(State::Blocked) => Some(Why::Question),
+                Some(State::Working | State::Error) => Some(Why::Working),
+                Some(State::Idle | State::Done) | None => None,
+            };
         };
         #[cfg(test)]
-        let stub_env = self.proc_env.as_deref();
+        let stub_env = self
+            .proc_env_fn
+            .as_ref()
+            .map(|f| f())
+            .or_else(|| self.proc_env.clone());
         let live_env;
         let env: &dyn crate::turn_over::ProcEnv = {
             #[cfg(test)]
-            if let Some(stub) = stub_env {
+            if let Some(stub) = stub_env.as_deref() {
                 stub
             } else {
                 live_env = crate::turn_over::LiveProcEnv::snapshot(
@@ -318,7 +503,7 @@ impl TurnGuard {
     }
 
     pub(crate) fn has_check(&self) -> bool {
-        self.handover.as_ref().is_some_and(|h| h.is_background()) || self.before_send.is_some()
+        self.handover.as_ref().is_some_and(|h| h.is_queued()) || self.before_send.is_some()
     }
 
     pub(crate) fn may_write(&self, now: &Now) -> Option<Why> {
@@ -428,6 +613,60 @@ impl For {
     pub(crate) fn allows_claude(self) -> bool {
         matches!(self, Self::Anyone | Self::Claude | Self::ClaudeKeys { .. })
     }
+}
+
+/// Inputs sampled once before a message waits for the tab's input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TabContext {
+    /// True when the shell itself is in front or its prompt is ready.
+    pub(crate) at_shell: bool,
+    /// Agent named by the live report (`live.status()`), if any.
+    pub(crate) reported_agent: Option<Program>,
+    /// True when a Claude Code session file belongs to the tab.
+    pub(crate) has_claude_session: bool,
+    /// Agent recorded on the tab (`tab.program`), if not `Program::Shell`.
+    pub(crate) recorded_agent: Option<Program>,
+}
+
+/// Maps a [`Program`] to its strict [`For`] recipient target.
+pub(crate) fn for_agent(program: Program) -> For {
+    match program {
+        Program::Claude => For::Claude,
+        Program::Agy => For::Agent(Program::Agy),
+        Program::Codex => For::Agent(Program::Codex),
+        Program::Shell => For::Anyone,
+    }
+}
+
+/// Decides once per message which program kind it may reach. First match wins.
+pub(crate) fn recipient_for(ctx: TabContext) -> For {
+    if ctx.at_shell {
+        return For::Anyone;
+    }
+    if let Some(program) = ctx.reported_agent {
+        return for_agent(program);
+    }
+    if ctx.has_claude_session {
+        return For::Claude;
+    }
+    if let Some(program) = ctx.recorded_agent {
+        return for_agent(program);
+    }
+    For::Anyone
+}
+
+/// Forward-only delivery state carried by every [`Answer::Not`] result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Only looks so far; nothing of ours was typed.
+    Untouched,
+    /// `Ctrl+S` or blank/Backspace probe started; no text of the message was typed.
+    /// `clean` is `true` only when a later look proved no blank and no stashed draft remain.
+    Prepared { clean: bool },
+    /// First byte of the message text was handed over; no Enter was pressed by us.
+    InBox,
+    /// Enter (or a submitting write) was handed over.
+    Entered,
 }
 
 /// What became of a draft in the box.
@@ -646,6 +885,69 @@ impl Why {
         }
     }
 
+    /// States in which this reason may end a delivery attempt according to the
+    /// delivery state machine table. Exhaustive match so a new `Why` fails to
+    /// compile until it is placed in the table.
+    #[cfg(test)]
+    pub(crate) fn allowed_stages(self) -> &'static [Stage] {
+        use Stage::{Entered, InBox, Prepared, Untouched};
+        const UNTOUCHED_ONLY: &[Stage] = &[Untouched];
+        const UNTOUCHED_OR_CLEAN: &[Stage] = &[Untouched, Prepared { clean: true }];
+        const DIRTY_PREPARED: &[Stage] = &[Prepared { clean: false }];
+        const IN_BOX: &[Stage] = &[InBox];
+        const ENTERED: &[Stage] = &[Entered];
+        match self {
+            Self::Question => &[
+                Untouched,
+                Prepared { clean: true },
+                Prepared { clean: false },
+            ],
+            Self::TwoDrafts
+            | Self::ShellMode
+            | Self::NoBox
+            | Self::HalfWritten
+            | Self::Menu
+            | Self::Typing
+            | Self::NotDrawn
+            | Self::Full
+            | Self::NoText
+            | Self::HasDraft
+            | Self::DraftThere
+            | Self::NotReported(_)
+            | Self::UnknownJob
+            | Self::CommandLines
+            | Self::ScrolledUp
+            | Self::Gone => UNTOUCHED_ONLY,
+            Self::Working => UNTOUCHED_OR_CLEAN,
+            Self::NoStash
+            | Self::TakesNothing
+            | Self::KeepsBlank
+            | Self::LostFirst
+            | Self::QuestionFirst
+            | Self::OtherFirst
+            | Self::OtherInput
+            | Self::EndedBlank => DIRTY_PREPARED,
+            Self::Slow => &[
+                Untouched,
+                Prepared { clean: true },
+                Prepared { clean: false },
+            ],
+            Self::NoAnswer => &[Untouched, Prepared { clean: false }],
+            Self::NotShown
+            | Self::NotRead
+            | Self::NotReady
+            | Self::QuestionCame
+            | Self::QuestionBehind
+            | Self::ShellBehind
+            | Self::MenuBehind
+            | Self::TypedBehind
+            | Self::EndedTyped => IN_BOX,
+            Self::StillThere => ENTERED,
+            Self::Ended => &[Untouched, Prepared { clean: false }, InBox],
+            Self::Unknown => &[InBox, Entered],
+        }
+    }
+
     /// Obstacle-only wording for a message that stays `queued` and will be
     /// retried automatically: never asks the sender to send again and never
     /// mentions a stashed draft for an open menu (which Codex and `agy` do not
@@ -667,23 +969,40 @@ impl Why {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
     Sent(Draft),
+    /// `stage`: how far the attempt progressed.
     /// `stashed`: the draft of the user was put aside, or may have been.
     Not {
+        stage: Stage,
         why: Why,
         stashed: bool,
     },
 }
 
 impl Answer {
-    /// Whether another try can be better. With a draft that was put aside it
-    /// would see another box.
+    /// How far this delivery attempt progressed.
+    pub(crate) fn stage(self) -> Stage {
+        match self {
+            Self::Sent(_) => Stage::Entered,
+            Self::Not { stage, .. } => stage,
+        }
+    }
+
+    /// Whether another try can be better. Only `Untouched` and a clean
+    /// `Prepared` look may be retried, and never after a draft was stashed.
     pub(crate) fn passes(self) -> bool {
-        matches!(self, Self::Not { why, stashed: false } if why.passes())
+        matches!(
+            self,
+            Self::Not {
+                stage: Stage::Untouched | Stage::Prepared { clean: true },
+                why,
+                stashed: false,
+            } if why.passes()
+        )
     }
 
     /// Why it was not sent, for the sender.
     pub(crate) fn reason(self) -> Option<String> {
-        let Self::Not { why, stashed } = self else {
+        let Self::Not { why, stashed, .. } = self else {
             return None;
         };
         let stashed = match (stashed, why) {
@@ -701,6 +1020,7 @@ impl Answer {
     /// Obstacle-only waiting reason for a retryable queued message.
     pub(crate) fn queued_reason(self) -> Option<String> {
         let Self::Not {
+            stage: Stage::Untouched | Stage::Prepared { clean: true },
             why,
             stashed: false,
         } = self
@@ -714,12 +1034,14 @@ impl Answer {
     /// can take an Enter later than anybody looks, and also a text that is in
     /// its box.
     pub(crate) fn not_sent(self) -> Option<(String, Outcome)> {
-        let outcome = match self {
-            Self::Not {
-                why:
-                    Why::Unknown | Why::StillThere | Why::TypedBehind | Why::NotReady | Why::NotRead,
-                ..
-            } => Outcome::Unknown,
+        let Self::Not { stage, why, .. } = self else {
+            return None;
+        };
+        let outcome = match (stage, why) {
+            (Stage::Entered, _) => Outcome::Unknown,
+            (Stage::InBox, Why::Unknown | Why::TypedBehind | Why::NotReady | Why::NotRead) => {
+                Outcome::Unknown
+            }
             _ => Outcome::NotDone,
         };
         Some((self.reason()?, outcome))
@@ -936,17 +1258,39 @@ pub(crate) fn worked(message: &Call) -> bool {
 
 /// How far a message is.
 #[derive(Default)]
-struct Course {
+pub(super) struct Course {
     /// `Ctrl+S` was pressed for a draft.
     stashed: bool,
     /// Blanks were typed or removed, and nobody has seen the box empty since.
     blanks: bool,
+    /// Blanks were probed and a later look proved the box empty again (clean).
+    cleaned: bool,
     typed: bool,
     /// A write of the text has gone through.
     written: bool,
     entered: bool,
     /// True when the terminal itself was observed exited.
     terminal_ended: bool,
+}
+
+impl Course {
+    fn is_untouched(&self) -> bool {
+        !self.typed && !self.entered && !self.blanks && !self.stashed && !self.cleaned
+    }
+
+    fn stage(&self) -> Stage {
+        if self.entered {
+            Stage::Entered
+        } else if self.typed {
+            Stage::InBox
+        } else if self.stashed || self.blanks {
+            Stage::Prepared { clean: false }
+        } else if self.cleaned {
+            Stage::Prepared { clean: true }
+        } else {
+            Stage::Untouched
+        }
+    }
 }
 
 /// Tries once.
@@ -956,14 +1300,13 @@ pub(crate) fn try_now(tab: &mut dyn Tab, message: &Message) -> Answer {
         if matches!(
             error.kind(),
             io::ErrorKind::Interrupted | io::ErrorKind::BrokenPipe
-        ) {
+        ) || crate::window_transport::daemon_gone(&error)
+        {
             course.terminal_ended = true;
         }
-        // Rule 1: when nothing was written yet, any transient read failure
-        // waits again instead of failing the message. Only a tab that is gone
-        // ends it.
-        let nothing_written = !course.typed && !course.entered && !course.blanks && !course.stashed;
-        if nothing_written && message.guard.is_background() && !course.terminal_ended {
+        // Events table: one failed look before anything is written waits again.
+        // Only a closed tab or gone daemon ends the try.
+        if course.is_untouched() && !course.terminal_ended {
             return Err(Why::Slow);
         }
         // The tab was closed, or there was no answer.
@@ -977,15 +1320,16 @@ pub(crate) fn try_now(tab: &mut dyn Tab, message: &Message) -> Answer {
             (_, false, false) => Why::NoAnswer,
         })
     });
+    let stage = course.stage();
     // Row 1 (single place): for a background handover, every refusal before
     // the first byte returns to the queue to retry, except a terminal that has
     // exited, a text that can never be sent, or a withdrawn message.
     let not = not.map_err(|why| {
-        let nothing_written = !course.typed && !course.entered && !course.blanks && !course.stashed;
+        let can_retry_stage = matches!(stage, Stage::Untouched | Stage::Prepared { clean: true });
         let keep_end = matches!(why, Why::NoText | Why::CommandLines | Why::Gone)
             || (why == Why::Ended && course.terminal_ended);
         let keep_reason = why.passes() && !matches!(why, Why::NotReported(_) | Why::UnknownJob);
-        if nothing_written && message.guard.is_background() && !keep_end && !keep_reason {
+        if can_retry_stage && message.guard.is_background() && !keep_end && !keep_reason {
             Why::Working
         } else {
             why
@@ -993,6 +1337,7 @@ pub(crate) fn try_now(tab: &mut dyn Tab, message: &Message) -> Answer {
     });
     not.map_or_else(
         |why| Answer::Not {
+            stage,
             why,
             stashed: course.stashed,
         },
@@ -1061,8 +1406,14 @@ fn attempt(
         }
     }
     if now.exit.is_some() {
+        course.terminal_ended = true;
         return Ok(Err(Why::Ended));
     }
+    let first_proc = tab.recipient_proc();
+    let claude_recipient = Recipient::Agent {
+        program: Program::Claude,
+        proc: first_proc,
+    };
     // Before its report an agent can ask to trust a folder, and an Enter
     // allows. A report of another one can still be there. Keys alone go in as
     // told.
@@ -1145,6 +1496,19 @@ fn attempt(
         (Content::Empty, _) => {}
         (Content::Draft(_), false) if found.menu => return Ok(Err(Why::Menu)),
         (Content::Draft(_), false) => {
+            if let Err(why) = final_look(
+                tab,
+                message,
+                &now,
+                claude_recipient,
+                LastLook::BeforeFirstByte {
+                    expected_writes: writes,
+                    from_queue: message.guard.has_check(),
+                },
+                course,
+            ) {
+                return Ok(Err(why));
+            }
             if !message.call.begin() {
                 return Ok(Err(Why::Gone));
             }
@@ -1167,11 +1531,22 @@ fn attempt(
             if after.typed != writes {
                 return Ok(Err(Why::OtherInput));
             }
+            now = after;
         }
     }
 
-    // Check before any blank or paste byte is written (and before call.begin()).
-    if let Some(why) = message.guard.may_write(&now) {
+    // Unified last look before any blank or paste byte (and before call.begin()).
+    if let Err(why) = final_look(
+        tab,
+        message,
+        &now,
+        claude_recipient,
+        LastLook::BeforeFirstByte {
+            expected_writes: writes,
+            from_queue: message.guard.has_check(),
+        },
+        course,
+    ) {
         return Ok(Err(why));
     }
     if !course.stashed && !message.call.begin() {
@@ -1185,7 +1560,17 @@ fn attempt(
             Ok(after_blank) => {
                 writes = after_blank.typed;
                 now = after_blank;
-                if let Some(why) = message.guard.may_write(&now) {
+                if let Err(why) = final_look(
+                    tab,
+                    message,
+                    &now,
+                    claude_recipient,
+                    LastLook::BeforeFirstByte {
+                        expected_writes: writes,
+                        from_queue: message.guard.has_check(),
+                    },
+                    course,
+                ) {
                     return Ok(Err(why));
                 }
             }
@@ -1227,6 +1612,18 @@ fn attempt(
     };
     if !ready {
         return Ok(Err(Why::NotReady));
+    }
+    if let Err(why) = final_look(
+        tab,
+        message,
+        &now,
+        claude_recipient,
+        LastLook::BeforeEnter {
+            expected_writes: writes,
+        },
+        course,
+    ) {
+        return Ok(Err(why));
     }
     note_work(message, &now);
     // Rule 3: stamp Enter immediately before handing it over.
@@ -1374,6 +1771,7 @@ fn takes_input(
         // The tab counts these keys as keys of the user.
         tab.keys_are_drawn();
         course.blanks = false;
+        course.cleaned = true;
     }
     Ok(last)
 }
@@ -1642,14 +2040,42 @@ fn as_before(
     if message.whom != For::Anyone || another {
         return Ok(Err(Why::Ended));
     }
+    let shell_recipient = Recipient::Shell {
+        shell: tab.shell_proc(),
+        at_shell: tab.at_prompt() || matches!(tab.front(), agent::Front::Shell),
+    };
+    if let Err(why) = final_look(
+        tab,
+        message,
+        now,
+        shell_recipient,
+        LastLook::BeforeFirstByte {
+            expected_writes: now.typed,
+            from_queue: message.guard.has_check(),
+        },
+        course,
+    ) {
+        return Ok(Err(why));
+    }
     if !message.call.begin() {
         return Ok(Err(Why::Gone));
     }
+    let all = steps(&message.text, message.paste, true, now);
+    let last_idx = all.len().saturating_sub(1);
+    let last_is_enter = all.len() > 1 && all.last().is_some_and(|(_, b)| b == ENTER);
     course.typed = true;
-    for (pause, bytes) in steps(&message.text, message.paste, true, now) {
+    for (idx, (pause, bytes)) in all.into_iter().enumerate() {
         tab.pause(pause)?;
-        write_to_submit(tab, &bytes, course)?;
-        course.written = true;
+        if last_is_enter && idx == last_idx {
+            if let Err(error) = tab.write(&bytes) {
+                course.entered = error.kind() != io::ErrorKind::Interrupted || may_arrive(&error);
+                return Err(error);
+            }
+            course.entered = true;
+        } else {
+            write_to_submit(tab, &bytes, course)?;
+            course.written = true;
+        }
     }
     if now.screen.scroll_offset > 0 {
         tab.to_bottom();
@@ -1725,6 +2151,18 @@ impl Tab for Direct<'_> {
     }
     fn front(&mut self) -> agent::Front {
         agent::front(self.agents(), self.to.pid())
+    }
+    fn recipient_proc(&mut self) -> Option<ProcIdentity> {
+        agent::front_proc(self.to.pid())
+    }
+    fn shell_proc(&mut self) -> Option<ProcIdentity> {
+        self.to.pid().and_then(agent::proc_identity)
+    }
+    fn check_proc(&mut self, expected: ProcIdentity) -> ProcCheck {
+        agent::check_front_proc(self.to.pid(), expected)
+    }
+    fn check_shell_proc(&mut self, expected: ProcIdentity) -> ProcCheck {
+        agent::check_shell_proc(self.to.pid(), expected)
     }
 }
 
@@ -1822,6 +2260,10 @@ mod agy_tests;
 #[cfg(test)]
 #[path = "deliver_agent_tests.rs"]
 mod agent_tests;
+
+#[cfg(test)]
+#[path = "deliver_states_tests.rs"]
+mod states_tests;
 
 #[cfg(test)]
 #[path = "../tests/support/fake_claude.rs"]
@@ -2034,13 +2476,60 @@ mod tests {
 
     fn not(why: Why) -> Answer {
         Answer::Not {
+            stage: default_test_stage(why, false),
             why,
             stashed: false,
         }
     }
 
     fn not_and_stashed(why: Why) -> Answer {
-        Answer::Not { why, stashed: true }
+        Answer::Not {
+            stage: default_test_stage(why, true),
+            why,
+            stashed: true,
+        }
+    }
+
+    fn default_test_stage(why: Why, stashed: bool) -> Stage {
+        if stashed
+            && matches!(
+                why,
+                Why::NoAnswer
+                    | Why::Ended
+                    | Why::Slow
+                    | Why::OtherInput
+                    | Why::NoStash
+                    | Why::TakesNothing
+                    | Why::KeepsBlank
+                    | Why::LostFirst
+                    | Why::QuestionFirst
+                    | Why::OtherFirst
+                    | Why::EndedBlank
+            )
+        {
+            return Stage::Prepared { clean: false };
+        }
+        match why {
+            Why::NoStash
+            | Why::TakesNothing
+            | Why::KeepsBlank
+            | Why::LostFirst
+            | Why::QuestionFirst
+            | Why::OtherFirst
+            | Why::OtherInput
+            | Why::EndedBlank => Stage::Prepared { clean: false },
+            Why::NotShown
+            | Why::NotRead
+            | Why::NotReady
+            | Why::QuestionCame
+            | Why::QuestionBehind
+            | Why::ShellBehind
+            | Why::MenuBehind
+            | Why::TypedBehind
+            | Why::EndedTyped => Stage::InBox,
+            Why::StillThere | Why::Unknown => Stage::Entered,
+            _ => Stage::Untouched,
+        }
     }
 
     impl Tab for Model {
@@ -2508,7 +2997,7 @@ mod tests {
             let start = tab.time;
             let answer = tab.send("hi");
             assert!(tab.writes.is_empty(), "{keys:?}: {:?}", tab.writes);
-            let Answer::Not { why, stashed } = answer else {
+            let Answer::Not { why, stashed, .. } = answer else {
                 panic!("sent");
             };
             assert!(why.passes() && !stashed, "{keys:?}: {why:?}");
@@ -2796,7 +3285,14 @@ mod tests {
             claude.enter_completes = true;
             let mut tab = Model::new(claude);
             let why = Why::StillThere;
-            assert_eq!(tab.send("hi"), Answer::Not { why, stashed });
+            assert_eq!(
+                tab.send("hi"),
+                Answer::Not {
+                    stage: Stage::Entered,
+                    why,
+                    stashed
+                }
+            );
             assert!(tab.claude.sent.is_empty());
         }
     }
@@ -3039,7 +3535,7 @@ mod tests {
         let typed = String::from_utf8(tab.writes.concat()).unwrap();
         let sign = typed.replace("\x1b[200~ \x1b[201~", "").replace('\x7f', "");
         assert_eq!(sign, "", "{what}");
-        let Answer::Not { why, stashed } = answer else {
+        let Answer::Not { why, stashed, .. } = answer else {
             panic!("{what}: {answer:?}");
         };
         // A new try would only add another blank.
@@ -3733,7 +4229,7 @@ mod tests {
         ] {
             let mut tab = Model::new(FakeClaude::with_draft(draft));
             tab.other_after = Some(writes);
-            let Answer::Not { why, stashed } = tab.send("hi") else {
+            let Answer::Not { why, stashed, .. } = tab.send("hi") else {
                 panic!("sent");
             };
             assert_eq!((why, stashed), (reason, !draft.is_empty()));
@@ -3761,7 +4257,14 @@ mod tests {
             let mut tab = Model::new(claude);
             let why = Why::StillThere;
             let answer = tab.send("hi");
-            assert_eq!(answer, Answer::Not { why, stashed });
+            assert_eq!(
+                answer,
+                Answer::Not {
+                    stage: Stage::Entered,
+                    why,
+                    stashed
+                }
+            );
             // Claude Code can still take it.
             let (_, outcome) = answer.not_sent().expect("a reason");
             assert_eq!(outcome, Outcome::Unknown);
@@ -3797,11 +4300,24 @@ mod tests {
         tab.broken_after = Some(0);
         assert_eq!(tab.send("hi"), not(Why::NoAnswer));
         assert!(tab.writes.is_empty());
-        // After Ctrl+S the message is still not typed, later nobody knows.
-        for (writes, why) in [(1, Why::NoAnswer), (2, Why::Unknown), (3, Why::Unknown)] {
+        // After Ctrl+S the message is still not typed, after paste it is InBox,
+        // and after Enter nobody knows.
+        for (writes, stage, why) in [
+            (1, Stage::Prepared { clean: false }, Why::NoAnswer),
+            (2, Stage::InBox, Why::Unknown),
+            (3, Stage::Entered, Why::Unknown),
+        ] {
             let mut tab = Model::new(FakeClaude::with_draft("my draft"));
             tab.broken_after = Some(writes);
-            assert_eq!(tab.send("hi"), not_and_stashed(why), "{writes}");
+            assert_eq!(
+                tab.send("hi"),
+                Answer::Not {
+                    stage,
+                    why,
+                    stashed: true,
+                },
+                "{writes}"
+            );
         }
     }
 
@@ -3816,11 +4332,19 @@ mod tests {
         assert_eq!(tab.send("hi"), Answer::Sent(Draft::None));
         assert_eq!(tab.writes, [&b"hi"[..], b"\r"]);
 
-        // The text, or its Enter, can have arrived.
-        for write in [1, 2] {
+        // The text (InBox), or its Enter (Entered), can have arrived.
+        for (write, stage) in [(1, Stage::InBox), (2, Stage::Entered)] {
             let mut tab = other("idle");
             tab.lost_write = Some(write);
-            assert_eq!(tab.send("hi"), not(Why::Unknown), "{write}");
+            assert_eq!(
+                tab.send("hi"),
+                Answer::Not {
+                    stage,
+                    why: Why::Unknown,
+                    stashed: false,
+                },
+                "{write}"
+            );
             assert_eq!(tab.writes.len(), write);
         }
 
