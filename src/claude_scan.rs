@@ -139,11 +139,21 @@ struct AgyTabs {
     shells: HashMap<SessionId, Option<u32>>,
 }
 
+#[derive(PartialEq)]
+struct UnknownKey {
+    stamp: Stamp,
+    claudes: Vec<(u32, Option<i64>)>,
+    not_now: Vec<SessionId>,
+}
+
 /// What is kept from one pass to the next.
 #[derive(Default)]
 struct State {
     /// The stamp of the last pass, if it could answer for every tab.
     complete: Option<Stamp>,
+    /// Transient `Says::NotNow` results from the last pass, allowed one early
+    /// retry before the unchanged failure is remembered as complete.
+    retried_unknown: Option<UnknownKey>,
     walked: Option<Instant>,
     files: Files,
     transcripts: Transcripts,
@@ -452,6 +462,7 @@ impl Scanner {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(std::thread::current().id());
+        let prev_retried = state.retried_unknown.take();
         state.complete = None;
         state.walked = Some(Instant::now());
         state.transcripts.start_pass();
@@ -480,7 +491,7 @@ impl Scanner {
         let mut children = None;
         let without = Children::default();
         let mut found_all = Vec::new();
-        let mut all = true;
+        let mut not_now = Vec::new();
         for (dir, tabs) in folders {
             let folder = Folder::load_with(&dir, &mut state.files);
             // Before the table is read: one that ends after it must differ.
@@ -553,7 +564,7 @@ impl Scanner {
             let next = match says {
                 Says::Has(next) => next,
                 Says::NotNow => {
-                    all = false;
+                    not_now.push(session);
                     pass.unsure.push(session);
                     continue;
                 }
@@ -575,7 +586,23 @@ impl Scanner {
                 pass.changed.push(session);
             }
         }
-        state.complete = all.then_some(stamp);
+        if not_now.is_empty() {
+            state.complete = Some(stamp);
+        } else {
+            let mut claudes = state.claudes.clone();
+            claudes.sort_unstable();
+            not_now.sort_unstable();
+            let key = UnknownKey {
+                stamp,
+                claudes,
+                not_now,
+            };
+            if prev_retried.as_ref() == Some(&key) {
+                state.complete = Some(key.stamp);
+            } else {
+                state.retried_unknown = Some(key);
+            }
+        }
         Some(pass)
     }
 
