@@ -1107,4 +1107,110 @@ mod tests {
         assert_eq!(client.program_status(0).unwrap().user_input_seq, 1);
         server.shutdown();
     }
+
+    #[test]
+    fn transient_guard_look_error_keeps_user_keys_and_retries_message() {
+        let socket = |end: &str| {
+            std::path::PathBuf::from(format!("/tmp/rt-in-{}-glook{end}.sock", std::process::id()))
+        };
+        let (real, path) = (socket("-real"), socket(""));
+        let server = DaemonServer::start(&real).unwrap();
+        let fail_once = Arc::new(AtomicBool::new(true));
+        let fail_flag = Arc::clone(&fail_once);
+        let listener = UnixListener::bind(&path).unwrap();
+        thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let real = real.clone();
+                let fail_flag = Arc::clone(&fail_flag);
+                thread::spawn(move || {
+                    let Ok(mut upstream) = UnixStream::connect(&real) else {
+                        return;
+                    };
+                    let mut from_client = BufReader::new(client.try_clone().unwrap());
+                    let mut from_server = BufReader::new(upstream.try_clone().unwrap());
+                    let mut client = client;
+                    let (mut req, mut resp) = (String::new(), String::new());
+                    loop {
+                        if from_client.read_line(&mut req).unwrap() == 0 {
+                            return;
+                        }
+                        if req.contains(r#""op":"snapshot""#)
+                            && fail_flag.swap(false, Ordering::AcqRel)
+                        {
+                            let err = "{\"ok\":false,\"error\":\"temporary read error\"}\n";
+                            if client.write_all(err.as_bytes()).is_err() {
+                                return;
+                            }
+                            req.clear();
+                            continue;
+                        }
+                        if upstream.write_all(req.as_bytes()).is_err() {
+                            return;
+                        }
+                        if from_server.read_line(&mut resp).unwrap() == 0
+                            || client.write_all(resp.as_bytes()).is_err()
+                        {
+                            return;
+                        }
+                        req.clear();
+                        resp.clear();
+                    }
+                });
+            }
+        });
+
+        let client = Arc::new(DaemonClient::connect(&path).unwrap());
+        let request = SpawnSessionRequest::from_options(
+            "w".into(),
+            SpawnOptions::new("/bin/cat", "/"),
+            false,
+        );
+        let id = client.spawn_session(request).unwrap().id;
+        let told = Arc::<Told>::default();
+        let queue = Queue::new(&client, id, Arc::clone(&told) as Arc<dyn Heard>);
+
+        // Force order: Hold -> guarded Message -> Write("k1") -> Write("k2").
+        let (go, wait_rx) = sync_channel::<()>(1);
+        queue
+            .put(Change::Hold(Box::new(move |_| {
+                let _ = wait_rx.recv();
+            })))
+            .unwrap();
+        let (reply, answer_rx) = sync_channel(1);
+        let message = Message {
+            text: "hi".to_owned(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now(),
+            whom: Default::default(),
+            met: Default::default(),
+            guard: deliver::TurnGuard {
+                empty_only: true,
+                before_send: Some(Arc::new(|_| None)),
+            },
+        };
+        queue.put(Change::Message { message, reply }).unwrap();
+        queue.put(Change::Write(b"k1".to_vec())).unwrap();
+        queue.put(Change::Write(b"k2".to_vec())).unwrap();
+        drop(go);
+
+        let answer = answer_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(queue.flush(end()));
+        assert_eq!(
+            answer,
+            Answer::Not {
+                why: deliver::Why::Slow,
+                stashed: false,
+            },
+            "transient guard look error must stay retryable, got {answer:?}"
+        );
+        assert!(
+            lock(&told.0).is_empty(),
+            "user keys must not be dropped: {:?}",
+            *lock(&told.0)
+        );
+        let seq = client.program_status(id).unwrap().user_input_seq;
+        assert_eq!(seq, 2, "both k1 and k2 must arrive in order");
+        server.shutdown();
+    }
 }

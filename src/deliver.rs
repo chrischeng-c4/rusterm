@@ -3977,4 +3977,28 @@ mod tests {
         let mut normal_stashed = Model::new(c);
         assert_eq!(normal_stashed.send("hello"), Answer::Sent(Draft::None));
     }
+
+    #[test]
+    fn background_guard_rechecks_after_settling_before_first_byte() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_in = Arc::clone(&calls);
+        let msg = Message {
+            guard: TurnGuard {
+                empty_only: true,
+                before_send: Some(Arc::new(move |_| {
+                    calls_in.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    Some(Why::Working)
+                })),
+            },
+            ..message("hello")
+        };
+        let mut tab = Model::new(FakeClaude::default());
+        assert_eq!(try_now(&mut tab, &msg), not(Why::Working));
+        assert!(
+            calls.load(std::sync::atomic::Ordering::Acquire) >= 1,
+            "before_send must run after settled() and before the first byte"
+        );
+        assert!(tab.writes.is_empty(), "must write nothing when guard refuses");
+        assert!(tab.claude.sent.is_empty());
+    }
 }

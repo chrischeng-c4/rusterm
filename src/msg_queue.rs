@@ -1417,6 +1417,8 @@ pub(crate) struct MsgQueue {
     watch_results: WatchResults,
     watcher_running: Arc<AtomicBool>,
     #[cfg(test)]
+    watch_exit_gate: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    #[cfg(test)]
     pub(crate) turn_over_dir_override: Option<PathBuf>,
     #[cfg(test)]
     pub(crate) sessions_dir_override: Option<PathBuf>,
@@ -2319,6 +2321,8 @@ impl Rusterm {
         let watch_targets = Arc::clone(&self.msg_queue.watch_targets);
         let watch_results = Arc::clone(&self.msg_queue.watch_results);
         let running = Arc::clone(&self.msg_queue.watcher_running);
+        #[cfg(test)]
+        let exit_gate = Arc::clone(&self.msg_queue.watch_exit_gate);
         let tx = self.starts.tx.clone();
         let spawned = std::thread::Builder::new()
             .name("msg-queue-turn-watch".into())
@@ -2338,6 +2342,10 @@ impl Rusterm {
                         .map(|list| list.clone())
                         .unwrap_or_default();
                     if snapshot_targets.is_empty() {
+                        #[cfg(test)]
+                        if let Some(gate) = exit_gate.lock().ok().and_then(|mut g| g.take()) {
+                            gate();
+                        }
                         return;
                     }
                     last.retain(|id, _| snapshot_targets.iter().any(|t| &t.tab_id == id));

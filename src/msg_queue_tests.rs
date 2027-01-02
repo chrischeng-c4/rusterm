@@ -5122,3 +5122,82 @@ fn claude_empty_box_with_indented_row_is_empty_and_draft_with_menu_waits() {
         "empty box with stashed draft"
     );
 }
+
+#[test]
+fn watcher_exit_race_does_not_strand_new_message() {
+    let mut tab = crate::Session::new("/tmp", None, Program::Claude, Status::Running);
+    tab.tab_id = "tab-exit-race".to_owned();
+    tab.reported = true;
+    tab.live = Some(10);
+    let rusterm = Rusterm {
+        profiles: vec![crate::profiles::ProfileState {
+            workspaces: vec![crate::Workspace::new("demo", vec![tab])],
+            ..crate::profiles::ProfileState::default()
+        }],
+        ..Rusterm::default()
+    };
+    let transport = Arc::new(FakeTransport {
+        calls: AtomicUsize::new(0),
+        working: AtomicBool::new(true),
+        flip_working_after_first: false,
+        answer: deliver::Answer::Not {
+            why: deliver::Why::NoBox,
+            stashed: false,
+        },
+    });
+    let (_harness, state, sessions) =
+        crate::resume_guard::tests::open_with(rusterm, None, move |_, _| {});
+    sessions.insert_test_transport(
+        10,
+        "tab-exit-race",
+        Arc::clone(&transport) as Arc<dyn SessionTransport>,
+    );
+
+    let (at_exit_tx, at_exit_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    state.1.update(|r| {
+        *r.msg_queue.watch_exit_gate.lock().unwrap() = Some(Box::new(move || {
+            let _ = at_exit_tx.send(());
+            let _ = release_rx.recv();
+        }));
+        r.msg_queue
+            .enqueue(sample(1, "tab-exit-race", Some(1), "first"))
+            .unwrap();
+        r.sync_turn_over_watcher(&sessions);
+        // Clear targets so the watcher sees empty on its first iteration.
+        r.msg_queue.tabs.clear();
+        r.sync_turn_over_watcher(&sessions);
+    });
+
+    at_exit_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("watcher saw empty list and paused before exiting");
+
+    // A new message arrives while the old watcher is about to exit.
+    state.1.update(|r| {
+        r.msg_queue
+            .enqueue(sample(2, "tab-exit-race", Some(1), "second"))
+            .unwrap();
+        r.sync_turn_over_watcher(&sessions);
+    });
+    let _ = release_tx.send(());
+    // Wait briefly for the exiting watcher thread to finish its exit step.
+    std::thread::sleep(Duration::from_millis(50));
+
+    let (has_targets, is_running) = state.0.with(|r| {
+        (
+            !r.msg_queue.watch_targets.lock().unwrap().is_empty(),
+            r.msg_queue.watcher_running.load(Ordering::Acquire),
+        )
+    });
+    assert!(has_targets);
+    assert!(
+        is_running,
+        "new message must not be stranded with no watcher running"
+    );
+    // Clean up watcher thread.
+    state.1.update(|r| {
+        r.msg_queue.tabs.clear();
+        r.sync_turn_over_watcher(&sessions);
+    });
+}

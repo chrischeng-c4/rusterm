@@ -196,6 +196,35 @@ fn a_message_that_ends_in_a_backslash_is_sent_as_it_is() {
     assert_eq!(tab.codex.sent, ["C:\\"]);
 }
 
+#[test]
+fn agent_background_guard_rechecks_after_rests_before_first_byte() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_in = Arc::clone(&calls);
+    let message = Message {
+        text: "hello".into(),
+        paste: false,
+        call: Call::default(),
+        came: Instant::now(),
+        whom: For::Anyone,
+        met: Met::default(),
+        guard: TurnGuard {
+            empty_only: true,
+            before_send: Some(Arc::new(move |_| {
+                calls_in.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Some(Why::Working)
+            })),
+        },
+    };
+    let mut tab = CodexTab::new(FakeCodex::default());
+    assert_eq!(try_now(&mut tab, &message), not(Why::Working));
+    assert!(
+        calls.load(std::sync::atomic::Ordering::Acquire) >= 1,
+        "before_send must run after rests() and before the first byte"
+    );
+    assert!(tab.writes.is_empty(), "must write nothing when guard refuses");
+    assert!(tab.codex.sent.is_empty());
+}
+
 /// "Yes, proceed" is selected: an Enter approves.
 #[test]
 fn a_question_gets_neither_the_text_nor_an_enter() {
