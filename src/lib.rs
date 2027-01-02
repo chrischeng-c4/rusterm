@@ -7731,6 +7731,7 @@ fn resolve_tab_refs(
     params: &serde_json::Value,
 ) -> Result<Resolved, String> {
     let mut params = params.clone();
+    state.with(|rusterm| resolve_caller_workspace_name(rusterm, &params))?;
     let Some(object) = params.as_object_mut() else {
         return Ok(Resolved::Now(params));
     };
@@ -8073,6 +8074,20 @@ fn caller_session_workspace_index(rusterm: &Rusterm, params: &serde_json::Value)
     find_session_location(rusterm, sid).map(|(ws_idx, _)| ws_idx)
 }
 
+fn require_caller_workspace_index(
+    rusterm: &Rusterm,
+    params: &serde_json::Value,
+    flag: &str,
+) -> Result<usize, String> {
+    caller_session_workspace_index(rusterm, params).ok_or_else(|| {
+        if params.get("_caller").is_some() {
+            "calling tab not found; cannot determine its current workspace".to_owned()
+        } else {
+            format!("missing caller identity for {flag}; cannot determine its current workspace")
+        }
+    })
+}
+
 /// Resolves the target workspace index for a control request.
 ///
 /// `workspace_from_env = true` (set by the CLI/MCP when the workspace came from
@@ -8089,35 +8104,32 @@ fn resolve_request_workspace_index(
         .and_then(serde_json::Value::as_bool)
         == Some(true)
     {
-        return caller_session_workspace_index(rusterm, params).ok_or_else(|| {
-            if params.get("_caller").is_some() {
-                "calling tab not found; cannot determine its current workspace".to_owned()
-            } else {
-                "missing caller identity for workspace_from_env; cannot determine its current workspace".to_owned()
-            }
-        });
+        return require_caller_workspace_index(rusterm, params, "workspace_from_env");
     }
     resolve_workspace_index(rusterm, params.get("workspace"))
 }
 
 /// Resolves `caller_workspace`, preferring the tab's current workspace when
-/// `caller_workspace_from_env = true` and `_caller.session_id` is present.
-fn resolve_caller_workspace_name(rusterm: &Rusterm, params: &serde_json::Value) -> Option<String> {
+/// `caller_workspace_from_env = true`. Without `_caller` or when the tab is no
+/// longer in this window, fails instead of falling back to the stale name.
+fn resolve_caller_workspace_name(
+    rusterm: &Rusterm,
+    params: &serde_json::Value,
+) -> Result<Option<String>, String> {
     if params
         .get("caller_workspace_from_env")
         .and_then(serde_json::Value::as_bool)
         == Some(true)
     {
-        if let Some(ws_idx) = caller_session_workspace_index(rusterm, params) {
-            return rusterm.workspaces.get(ws_idx).map(|w| w.name.clone());
-        }
+        let ws_idx = require_caller_workspace_index(rusterm, params, "caller_workspace_from_env")?;
+        return Ok(rusterm.workspaces.get(ws_idx).map(|w| w.name.clone()));
     }
-    params
+    Ok(params
         .get("caller_workspace")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+        .map(str::to_owned))
 }
 
 fn find_session_location(rusterm: &Rusterm, session_id: SessionId) -> Option<(usize, usize)> {
@@ -8975,6 +8987,7 @@ fn locate(
     rusterm: &Rusterm,
     params: &serde_json::Value,
 ) -> Result<(usize, usize, Option<SessionId>), String> {
+    let caller_ws = resolve_caller_workspace_name(rusterm, params)?;
     let numbered = |id| {
         let (ws_idx, tab_idx) =
             find_session_location(rusterm, id).ok_or_else(|| format!("session {id} not found"))?;
@@ -9006,7 +9019,6 @@ fn locate(
     if let Some(found) = by_id(target) {
         return Ok(found);
     }
-    let caller_ws = resolve_caller_workspace_name(rusterm, params);
     let (ws_filter, tab_name) = match target.split_once(':') {
         Some((ws, tab)) => (Some(ws.to_owned()), tab),
         None => (caller_ws, target),
@@ -9277,7 +9289,7 @@ fn rpc_msg_send(
             state.with(|rusterm| sender_tab_name(rusterm, sessions, sid))
         })
         .unwrap_or_else(|| crate::names::CLI.to_owned());
-    let caller_ws = state.with(|rusterm| resolve_caller_workspace_name(rusterm, params));
+    let caller_ws = state.with(|rusterm| resolve_caller_workspace_name(rusterm, params))?;
 
     let mut skipped = 0;
     let targets: Vec<Target> = if to == "@all" {

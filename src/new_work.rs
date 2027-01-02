@@ -907,11 +907,7 @@ pub(crate) fn start(
         if let Some(prompt) = &prompt {
             check_prompt(agent, prompt)?;
         }
-        let caller_id = if request.workspace_from_env {
-            crate::caller_identity(&env.socket)?
-        } else {
-            None
-        };
+        let caller_id = crate::caller_identity(&env.socket)?.filter(|_| request.workspace_from_env);
         let valid = Command::new("git")
             .args(["check-ref-format", &format!("refs/heads/{branch}")])
             .status()
@@ -951,11 +947,7 @@ pub(crate) fn start(
             request.prompt.as_deref(),
             request.prompt_file.as_deref(),
         )?;
-        let caller_id = if request.workspace_from_env {
-            crate::caller_identity(&env.socket)?
-        } else {
-            None
-        };
+        let caller_id = crate::caller_identity(&env.socket)?.filter(|_| request.workspace_from_env);
         let selection = resolve_selection(
             request.role.as_deref(),
             request.agent.as_deref(),

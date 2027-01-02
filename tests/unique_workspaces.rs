@@ -1841,7 +1841,9 @@ fn caller_workspace_from_env_without_caller_is_refused_for_msg_and_tabs() {
     ] {
         let err = win.rpc_raw(method, params).unwrap_err();
         assert!(
-            err.contains("caller") || err.contains("calling tab"),
+            err.contains("caller")
+                || err.contains("calling tab")
+                || err.contains("Unknown originating session"),
             "expected missing/unknown caller error on {method}, got: {err}"
         );
     }
