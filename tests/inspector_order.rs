@@ -1080,7 +1080,11 @@ fn round_3_cmd_w_and_workspace_switch_mid_drag_and_first_new_drag_works() {
     wait_saved_order(&file, &["overview", "messages", "processes", "questions"]);
     std::thread::sleep(Duration::from_millis(500));
     h.draw();
-    assert_eq!(counter1.finish(), 1, "first new drag after Cmd+W saves once");
+    assert_eq!(
+        counter1.finish(),
+        1,
+        "first new drag after Cmd+W saves once"
+    );
 
     // 2. Workspace switch mid-drag.
     rpc(

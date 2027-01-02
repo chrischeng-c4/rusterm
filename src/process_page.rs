@@ -330,12 +330,21 @@ pub(crate) fn insertion_slot(
 }
 
 /// Transient state of an in-progress Inspector section drag (#539 PR 3).
+/// The record belongs to `session` and counts only while it matches the
+/// current session returned by [`Rusterm::current_drag_session`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SectionDrag {
     pub section: InspectorSection,
-    pub tab_id: String,
-    pub pin_key: Option<PinKey>,
+    pub session: PointDragSession,
     pub target_slot: usize,
+}
+
+/// Everything that ends an active Inspector section gesture when it changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SectionDragOwner {
+    tab_id: String,
+    pin_key: Option<PinKey>,
+    movable: Vec<InspectorSection>,
 }
 
 /// Identifies the waiting question, forwarded card, or notice currently pinned
@@ -767,47 +776,113 @@ impl Rusterm {
         order
     }
 
-    /// Returns the active drag if it still belongs to the shown Inspector,
-    /// `session.tab_id`, and current `pin_key`.
-    pub(crate) fn active_section_drag(&self, session: &Session) -> Option<&SectionDrag> {
-        let drag = self.inspector_section_drag.as_ref()?;
-        let shown = self.inspected()?;
-        if shown.tab_id != session.tab_id
-            || drag.tab_id != session.tab_id
-            || drag.pin_key != pin_key(self, session)
-        {
-            return None;
-        }
-        Some(drag)
+    /// Returns the active drag if its session matches the current one.
+    pub(crate) fn active_section_drag(&self, _session: &Session) -> Option<&SectionDrag> {
+        let current = self.current_drag_session()?;
+        self.inspector_section_drag
+            .as_ref()
+            .filter(|drag| drag.session == current)
     }
 
-    /// Whether a live drag is currently active on the shown tab.
+    /// Whether a live drag is currently active for the current session.
     pub(crate) fn has_active_section_drag(&self) -> bool {
-        self.inspected()
-            .is_some_and(|session| self.active_section_drag(session).is_some())
+        let Some(current) = self.current_drag_session() else {
+            return false;
+        };
+        self.inspector_section_drag
+            .as_ref()
+            .is_some_and(|drag| drag.session == current)
     }
 }
 
-/// Retained pointer drag session scoped to the shown `(tab_id, pin_key)` so
-/// any tab, workspace, profile, or pin change invalidates pending gestures.
+/// Retained pointer drag session scoped to [`SectionDragOwner`] so any change
+/// of Inspector visibility, shown tab, waiting question, or movable section list
+/// invalidates pending and recorded gestures immediately.
 #[derive(Default)]
 pub(crate) struct SectionDragSession {
-    owner: Option<(String, Option<PinKey>)>,
+    owner: Option<SectionDragOwner>,
     session: PointDragSession,
 }
 
 impl Rusterm {
-    /// Returns the pointer drag session for `session`, rotating it whenever the
-    /// shown `(tab_id, pin_key)` changes so pending gestures end immediately
-    /// even before the first pointer move.
-    pub(crate) fn drag_session_for(&self, session: &Session) -> PointDragSession {
-        let key = Some((session.tab_id.clone(), pin_key(self, session)));
+    /// Returns the current pointer drag session, replacing it whenever what the
+    /// Inspector shows changes (visibility, tab, waiting question, or movable
+    /// sections).
+    pub(crate) fn current_drag_session(&self) -> Option<PointDragSession> {
+        let next = self.inspected().map(|session| SectionDragOwner {
+            tab_id: session.tab_id.clone(),
+            pin_key: pin_key(self, session),
+            movable: self.movable_section_order(session),
+        });
         let mut slot = self.section_drag_session.borrow_mut();
-        if slot.owner != key {
-            slot.owner = key;
+        if slot.owner != next {
+            slot.owner = next;
             slot.session = PointDragSession::new();
         }
-        slot.session.clone()
+        slot.owner.is_some().then(|| slot.session.clone())
+    }
+
+    /// Applies a `Move` event for `handler_session`. Stale sessions are ignored;
+    /// a current session updates its own record or replaces any older record
+    /// without cancelling the running gesture.
+    pub(crate) fn record_section_drag_move(
+        &mut self,
+        section: InspectorSection,
+        handler_session: &PointDragSession,
+        slot: usize,
+    ) {
+        let Some(current) = self.current_drag_session() else {
+            return;
+        };
+        if *handler_session != current {
+            return;
+        }
+        match self.inspector_section_drag.as_mut() {
+            Some(existing)
+                if existing.session == *handler_session && existing.section == section =>
+            {
+                existing.target_slot = slot;
+            }
+            _ => {
+                self.inspector_section_drag = Some(SectionDrag {
+                    section,
+                    session: handler_session.clone(),
+                    target_slot: slot,
+                });
+            }
+        }
+    }
+
+    /// Applies an `End` event for `handler_session`, committing only when the
+    /// recorded drag belongs to this exact session and section.
+    pub(crate) fn finish_section_drag(
+        &mut self,
+        section: InspectorSection,
+        handler_session: &PointDragSession,
+        slot: usize,
+    ) {
+        let Some(current) = self.current_drag_session() else {
+            return;
+        };
+        if *handler_session != current {
+            return;
+        }
+        let matches = self
+            .inspector_section_drag
+            .as_ref()
+            .is_some_and(|existing| {
+                existing.session == *handler_session && existing.section == section
+            });
+        if !matches {
+            return;
+        }
+        self.inspector_section_drag = None;
+        if let Some(session) = self.inspected().cloned() {
+            let movable = self.movable_section_order(&session);
+            let _ = self
+                .inspector_sections
+                .move_section_to_slot(section, &movable, slot);
+        }
     }
 
     /// Cancels any active or pending drag and replaces the drag session so
@@ -815,19 +890,6 @@ impl Rusterm {
     pub(crate) fn cancel_section_drag(&mut self) {
         self.inspector_section_drag = None;
         self.section_drag_session.borrow_mut().session = PointDragSession::new();
-    }
-
-    /// Cancels the active drag if the shown tab or its pin state changed.
-    pub(crate) fn clear_stale_section_drag(&mut self) {
-        let stale = match self.inspector_section_drag.as_ref() {
-            None => false,
-            Some(drag) => self.inspected().is_none_or(|session| {
-                drag.tab_id != session.tab_id || drag.pin_key != pin_key(self, session)
-            }),
-        };
-        if stale {
-            self.cancel_section_drag();
-        }
     }
 
     /// Drops transient pin overrides whose waiting item has ended or changed.
@@ -1124,6 +1186,7 @@ fn section_header(
     }
 
     let (_, set_state) = state;
+    let handler_session = drag_session.clone();
     let grip = V::new(
         Node::new(Role::Group, GRIP_LABEL)
             .id(section.grip_id())
@@ -1153,66 +1216,31 @@ fn section_header(
         card_bounds.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
         match drag {
             PointDrag::Tap { .. } => None,
-            PointDrag::Cancel => Some(action(move || {
-                set_state.update(Rusterm::cancel_section_drag);
-            })),
-            PointDrag::Move { position, .. } => {
-                let slot = insertion_slot(position.1, &card_bounds);
+            PointDrag::Cancel => {
+                let session_token = handler_session.clone();
                 Some(action(move || {
                     set_state.update(|rusterm| {
-                        let Some(session) = rusterm.inspected().cloned() else {
+                        if rusterm.current_drag_session().as_ref() == Some(&session_token) {
                             rusterm.cancel_section_drag();
-                            return;
-                        };
-                        let key = pin_key(rusterm, &session);
-                        if section == InspectorSection::Questions && key.is_some() {
-                            rusterm.cancel_section_drag();
-                            return;
                         }
-                        if let Some(existing) = rusterm.inspector_section_drag.as_mut() {
-                            if existing.section != section
-                                || existing.tab_id != session.tab_id
-                                || existing.pin_key != key
-                            {
-                                rusterm.cancel_section_drag();
-                                return;
-                            }
-                            existing.target_slot = slot;
-                        } else {
-                            rusterm.inspector_section_drag = Some(SectionDrag {
-                                section,
-                                tab_id: session.tab_id,
-                                pin_key: key,
-                                target_slot: slot,
-                            });
-                        }
+                    });
+                }))
+            }
+            PointDrag::Move { position, .. } => {
+                let slot = insertion_slot(position.1, &card_bounds);
+                let session_token = handler_session.clone();
+                Some(action(move || {
+                    set_state.update(|rusterm| {
+                        rusterm.record_section_drag_move(section, &session_token, slot);
                     });
                 }))
             }
             PointDrag::End { position, .. } => {
                 let slot = insertion_slot(position.1, &card_bounds);
+                let session_token = handler_session.clone();
                 Some(action(move || {
                     set_state.update(|rusterm| {
-                        let Some(existing) = rusterm.inspector_section_drag.take() else {
-                            return;
-                        };
-                        let Some(session) = rusterm.inspected().cloned() else {
-                            rusterm.cancel_section_drag();
-                            return;
-                        };
-                        let key = pin_key(rusterm, &session);
-                        if existing.section != section
-                            || existing.tab_id != session.tab_id
-                            || existing.pin_key != key
-                            || (section == InspectorSection::Questions && key.is_some())
-                        {
-                            rusterm.cancel_section_drag();
-                            return;
-                        }
-                        let movable = rusterm.movable_section_order(&session);
-                        let _ = rusterm
-                            .inspector_sections
-                            .move_section_to_slot(section, &movable, slot);
+                        rusterm.finish_section_drag(section, &session_token, slot);
                     });
                 }))
             }

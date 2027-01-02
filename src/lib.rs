@@ -2143,7 +2143,6 @@ impl Rusterm {
     /// Selects a workspace. An index out of range does nothing.
     pub fn select_workspace(&mut self, index: usize) {
         if index < self.workspaces.len() {
-            self.cancel_section_drag();
             let seq = self.next_activity_seq();
             self.workspaces[index].last_active_seq = seq;
             self.selected = index;
@@ -2159,7 +2158,6 @@ impl Rusterm {
             .get(self.selected)
             .is_some_and(|w| index < w.sessions.len())
         {
-            self.cancel_section_drag();
             let seq = self.next_activity_seq();
             let ws_idx = self.selected;
             let workspace = &mut self.workspaces[ws_idx];

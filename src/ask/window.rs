@@ -919,7 +919,6 @@ fn mark(app: &mut Rusterm, id: SessionId) {
         }
     });
     app.clear_stale_inspector_pin_overrides();
-    app.clear_stale_section_drag();
     app.asks.news.push(id);
 }
 

@@ -1252,6 +1252,7 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
         .map(|s| format!("inspector-card-{}", s.id()))
         .collect();
 
+    let drag_session = app.current_drag_session().unwrap_or_default();
     let mut cards = Vec::with_capacity(order.len() + 1);
     for &section in &order {
         let open = app.section_open(session, section);
@@ -1310,7 +1311,7 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
                 waiting,
                 pinned,
                 dragging,
-                drag_session: app.drag_session_for(session),
+                drag_session: drag_session.clone(),
                 movable_ids: Rc::clone(&movable_ids),
                 grow,
                 min_height,

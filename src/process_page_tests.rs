@@ -854,3 +854,80 @@ fn insertion_slot_uses_card_vertical_midpoints() {
     assert_eq!(crate::process_page::insertion_slot(211., &cards), 2);
     assert_eq!(crate::process_page::insertion_slot(250., &cards), 3);
 }
+
+#[test]
+fn stale_drag_session_is_inactive_for_every_owner_change_and_move_replaces_it() {
+    use InspectorSection::{Messages, Overview};
+
+    let make_app = || {
+        let mut s1 = Session::new("~/a", Some("main"), Program::Claude, Status::Running);
+        s1.live = Some(10);
+        let mut s2 = Session::new("~/b", Some("dev"), Program::Claude, Status::Running);
+        s2.live = Some(20);
+        let mut app = Rusterm::new(vec![Workspace::new("w", vec![s1, s2])]);
+        app.window = (1280., 800.);
+        app.inspector_open = true;
+        app
+    };
+
+    // 1. Inspector closed and reopened.
+    let mut app = make_app();
+    let s_old = app.current_drag_session().expect("open");
+    app.record_section_drag_move(Messages, &s_old, 0);
+    assert!(app.has_active_section_drag());
+    app.inspector_open = false;
+    assert_eq!(app.current_drag_session(), None);
+    assert!(!app.has_active_section_drag());
+    app.inspector_open = true;
+    let s_new = app.current_drag_session().expect("reopened");
+    assert_ne!(s_new, s_old);
+    assert!(!app.has_active_section_drag());
+    let shown = app.workspaces[0].sessions[0].clone();
+    assert!(app.active_section_drag(&shown).is_none());
+    // A Move of the new session replaces the stale record.
+    app.record_section_drag_move(Overview, &s_new, 2);
+    assert!(app.has_active_section_drag());
+    assert_eq!(
+        app.active_section_drag(&shown)
+            .map(|d| (d.section, d.target_slot)),
+        Some((Overview, 2))
+    );
+
+    // 2. Shown tab changed.
+    let mut app = make_app();
+    let s_old = app.current_drag_session().expect("tab 0");
+    app.record_section_drag_move(Messages, &s_old, 0);
+    app.workspaces[0].selected = 1;
+    let s_new = app.current_drag_session().expect("tab 1");
+    assert_ne!(s_new, s_old);
+    assert!(!app.has_active_section_drag());
+    app.record_section_drag_move(Messages, &s_new, 1);
+    assert!(app.has_active_section_drag());
+
+    // 3. Waiting question pinned.
+    let mut app = make_app();
+    let s_old = app.current_drag_session().expect("unpinned");
+    app.record_section_drag_move(Messages, &s_old, 0);
+    app.asks.push_test_waiting("tok-1", 10);
+    app.workspaces[0].sessions[0].asking = true;
+    let s_new = app.current_drag_session().expect("pinned");
+    assert_ne!(s_new, s_old);
+    assert!(!app.has_active_section_drag());
+    app.record_section_drag_move(Messages, &s_new, 0);
+    assert!(app.has_active_section_drag());
+
+    // 4. Movable section list changed (agent tab becomes shell, losing Processes).
+    let mut app = make_app();
+    let s_old = app.current_drag_session().expect("agent");
+    app.record_section_drag_move(Messages, &s_old, 0);
+    app.workspaces[0].sessions[0].program = Program::Shell;
+    let s_new = app.current_drag_session().expect("shell");
+    assert_ne!(s_new, s_old);
+    assert!(!app.has_active_section_drag());
+    // A stale Move from s_old does nothing.
+    app.record_section_drag_move(Messages, &s_old, 1);
+    assert!(!app.has_active_section_drag());
+    // A Move from s_new replaces the old record.
+    app.record_section_drag_move(Messages, &s_new, 0);
+    assert!(app.has_active_section_drag());
+}
