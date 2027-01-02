@@ -866,6 +866,7 @@ fn type_line(
     line: Line,
     expected_input_seq: u64,
     debounce_ms: u64,
+    tell_notice: bool,
 ) {
     let Some(transport) = state.get_transport(id) else {
         return;
@@ -908,7 +909,7 @@ fn type_line(
             if ended() || stop.load(Ordering::Relaxed) || state.is_shutting_down() {
                 return;
             }
-            if held_transport.send_control_input("", true).is_ok() {
+            if held_transport.send_control_input("", true).is_ok() && tell_notice {
                 state.notify_auto_nudge_fired(id, line.reason.clone(), debounce_ms);
             }
         };
@@ -962,6 +963,13 @@ fn ask_judge(
             input_seq,
             answer,
         );
+        // Emit the one-time failure warning before queueing the fallback line
+        // and suppress the fallback notice so the warning stays even when the
+        // fallback is typed later or skipped.
+        let failed = judged.failed;
+        if let Some(why) = failed {
+            state.notify_auto_nudge_fired(id, Notice::Failed(why).reason(), debounce_ms);
+        }
         if let Some(line) = judged.line {
             type_line(
                 Arc::clone(&state),
@@ -971,12 +979,8 @@ fn ask_judge(
                 line,
                 input_seq,
                 debounce_ms,
+                failed.is_none(),
             );
-        }
-        // After the line, whose notice this one takes the place of. Also when
-        // nothing could be typed: it comes only once.
-        if let Some(why) = judged.failed {
-            state.notify_auto_nudge_fired(id, Notice::Failed(why).reason(), debounce_ms);
         }
     };
     // Without a thread the question stays unanswered, which types nothing.
@@ -1238,6 +1242,7 @@ fn attach(
                             line,
                             current_input_seq,
                             debounce_ms,
+                            true,
                         );
                     }
                     Due::Ask(ticket) => ask_judge(

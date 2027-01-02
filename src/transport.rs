@@ -9,7 +9,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::deliver::{half_written_after, try_now, Answer, Direct, Message};
@@ -259,11 +259,26 @@ pub struct InProcessTransport {
     /// What was typed last through this transport.
     last_keys: Arc<Mutex<crate::last_keys::LastKeys>>,
     /// The input behind a [`SessionTransport::hold_input`] that goes on.
-    held: Arc<Mutex<Option<VecDeque<Later>>>>,
+    held: Arc<(Mutex<Held>, Condvar)>,
     #[cfg(test)]
-    before_in_turn_runs: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    before_in_turn_runs: InTurnGate,
     #[cfg(test)]
-    hold_spawn_hook: Arc<Mutex<Option<Box<dyn FnOnce() -> io::Result<()> + Send>>>>,
+    hold_spawn_hook: HoldSpawnHook,
+}
+
+#[cfg(test)]
+type InTurnGate = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+#[cfg(test)]
+type HoldSpawnHook = Arc<Mutex<Option<Box<dyn FnOnce() -> io::Result<()> + Send>>>>;
+
+#[derive(Default)]
+struct Held {
+    /// Writes that passed the empty-queue check and are running outside the
+    /// lock. Holds wait for these to finish before starting.
+    running: usize,
+    /// `Some` while a hold is active or queued. Holds and later writes wait
+    /// here in FIFO order.
+    queue: Option<VecDeque<Later>>,
 }
 
 type Later = Box<dyn FnOnce(&InProcessTransport) -> io::Result<()> + Send>;
@@ -303,12 +318,26 @@ impl InProcessTransport {
     /// Runs it now, or behind the input that waits.
     fn in_turn(&self, later: Later) -> io::Result<()> {
         {
-            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(held) = &mut *held {
-                held.push_back(later);
+            let (lock, _) = &*self.held;
+            let mut held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(queue) = &mut held.queue {
+                queue.push_back(later);
                 return Ok(());
             }
+            held.running += 1;
         }
+        struct Running<'a>(&'a (Mutex<Held>, Condvar));
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                let (lock, cv) = self.0;
+                let mut held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                held.running -= 1;
+                if held.running == 0 && held.queue.is_some() {
+                    cv.notify_all();
+                }
+            }
+        }
+        let _running = Running(&self.held);
         #[cfg(test)]
         if let Some(gate) = self
             .before_in_turn_runs
@@ -319,6 +348,25 @@ impl InProcessTransport {
             gate();
         }
         later(self)
+    }
+
+    fn drain_held(&self) {
+        let (lock, cv) = &*self.held;
+        loop {
+            let next = {
+                let mut held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                while held.running > 0 {
+                    held = cv.wait(held).unwrap_or_else(PoisonError::into_inner);
+                }
+                let next = held.queue.as_mut().and_then(VecDeque::pop_front);
+                if next.is_none() {
+                    held.queue = None;
+                }
+                next
+            };
+            let Some(next) = next else { return };
+            let _ = next(self);
+        }
     }
 
     fn write_now(&self, bytes: &[u8]) -> io::Result<()> {
@@ -575,26 +623,16 @@ impl SessionTransport for InProcessTransport {
             Ok(())
         });
         {
-            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(held) = &mut *held {
-                held.push_back(hold);
+            let (lock, _) = &*self.held;
+            let mut held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(queue) = &mut held.queue {
+                queue.push_back(hold);
                 return;
             }
-            *held = Some(VecDeque::from([hold]));
+            held.queue = Some(VecDeque::from([hold]));
         }
         let to = self.clone();
-        let run = move || loop {
-            let next = {
-                let mut held = to.held.lock().unwrap_or_else(PoisonError::into_inner);
-                let next = held.as_mut().and_then(VecDeque::pop_front);
-                if next.is_none() {
-                    *held = None;
-                }
-                next
-            };
-            let Some(next) = next else { return };
-            let _ = next(&to);
-        };
+        let run = move || to.drain_held();
         let thread = std::thread::Builder::new().name("rusterm-held-input".into());
         #[cfg(test)]
         let spawned = if let Some(hook) = self
@@ -610,15 +648,18 @@ impl SessionTransport for InProcessTransport {
         #[cfg(not(test))]
         let spawned = thread.spawn(run).map(|_| ());
         if spawned.is_err() {
-            *self.held.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            // Do not discard holds or acknowledged keys; drain them in order.
+            self.drain_held();
         }
     }
 
     /// Only what waits behind a copy was not sent.
     fn drop_input(&self) {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(held) = &mut *held {
-            held.clear();
+        let (lock, cv) = &*self.held;
+        let mut held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(queue) = &mut held.queue {
+            queue.clear();
+            cv.notify_all();
         }
     }
 
@@ -656,10 +697,8 @@ mod tests {
     use std::sync::mpsc;
 
     fn cat_transport() -> InProcessTransport {
-        let mut opts = SpawnOptions::new("/bin/sh", "/tmp").args([
-            "-c",
-            "stty raw -echo; printf '\\033[?2004h'; exec cat -v",
-        ]);
+        let mut opts = SpawnOptions::new("/bin/sh", "/tmp")
+            .args(["-c", "stty raw -echo; printf '\\033[?2004h'; exec cat -v"]);
         opts.alone();
         let term = Terminal::spawn(opts, || {}).unwrap();
         let transport = InProcessTransport::new(term);
