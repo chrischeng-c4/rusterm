@@ -990,10 +990,82 @@ pub fn claude_read_only_resume_args(settings_file: &std::path::Path) -> String {
     format!("--permission-mode dontAsk --tools Read,Glob,Grep,Bash --settings {quoted}")
 }
 
-/// Resolves the `--settings` file path for resuming a Claude Code tab.
-/// When `read_only` is `false`, returns `Ok(None)`. When `read_only` is `true`,
-/// fails closed if `folder` or `data_dir` is missing or the file cannot be
-/// written so a read-only tab is never resumed with write access (#515, Rule 6).
+/// Runs `<program> --version` with a 5-second timeout and null stdin (#515,
+/// Rule 5). Shared by `wt new`, `tab open`, `wt exec`, and resume paths.
+pub fn probe_program_version(
+    program: &std::path::Path,
+    path_env: Option<&std::ffi::OsStr>,
+    extra_env: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(program);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(path) = path_env {
+        cmd.env("PATH", path);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().map_err(|err| {
+        format!(
+            "--role reviewer refused: cannot run `{} --version`: {err}. Pass --writable (MCP: writable: true) if the user explicitly agreed to write access.",
+            program.display()
+        )
+    })?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_end(&mut stdout);
+                }
+                if let Some(mut err) = child.stderr.take() {
+                    let _ = err.read_to_end(&mut stderr);
+                }
+                if !status.success() {
+                    return Err(format!(
+                        "--role reviewer refused: `{} --version` exited with {status}. Pass --writable (MCP: writable: true) if the user explicitly agreed to write access.",
+                        program.display()
+                    ));
+                }
+                return Ok(format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&stdout),
+                    String::from_utf8_lossy(&stderr)
+                ));
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "--role reviewer refused: `{} --version` timed out. Pass --writable (MCP: writable: true) if the user explicitly agreed to write access.",
+                        program.display()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "--role reviewer refused: failed waiting for `{} --version`: {err}. Pass --writable (MCP: writable: true) if the user explicitly agreed to write access.",
+                    program.display()
+                ));
+            }
+        }
+    }
+}
+
+/// Resolves and verifies the `--settings` file path for resuming a Claude Code
+/// tab. When `read_only` is `true`, also checks the actual `claude` binary
+/// version (`>= 2.1.358, < 3`) and fails closed on any error so a read-only
+/// conversation never resumes weaker or writable (#515, Rules 5 and 6).
 pub fn resolve_claude_read_only_settings(
     read_only: bool,
     folder: Option<&std::path::Path>,
@@ -1006,6 +1078,48 @@ pub fn resolve_claude_read_only_settings(
     let folder = folder.ok_or("read-only tab has no working folder for denyWrite")?;
     let data_dir = data_dir.ok_or("no channel data folder for read-only settings file")?;
     write_claude_read_only_settings_file(data_dir, folder, control_socket).map(Some)
+}
+
+/// Full read-only resume check for Claude Code: verifies the actual executable
+/// version against Rule 5 before returning the `0600` settings file path.
+pub fn resolve_claude_read_only_resume(
+    read_only: bool,
+    folder: Option<&std::path::Path>,
+    data_dir: Option<&std::path::Path>,
+    control_socket: &std::path::Path,
+    auth_source: Option<&str>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let path_env = std::env::var_os("PATH");
+    resolve_claude_read_only_resume_with_path(
+        read_only,
+        folder,
+        data_dir,
+        control_socket,
+        auth_source,
+        path_env.as_deref(),
+    )
+}
+
+pub(crate) fn resolve_claude_read_only_resume_with_path(
+    read_only: bool,
+    folder: Option<&std::path::Path>,
+    data_dir: Option<&std::path::Path>,
+    control_socket: &std::path::Path,
+    auth_source: Option<&str>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    if !read_only {
+        return Ok(None);
+    }
+    let program = if auth_source.is_some_and(|s| s != "native") {
+        crate::auth::binary()?
+    } else {
+        agent_catalog::lookup_program("claude", path_env, auth_source, None)
+            .ok_or("claude is not installed (not found in PATH)")?
+    };
+    let output = probe_program_version(&program, path_env, &[])?;
+    check_read_only_version(AgentKind::Claude, &output)?;
+    resolve_claude_read_only_settings(true, folder, data_dir, control_socket)
 }
 
 /// Writes the Claude Code read-only `--settings` JSON into the channel's data

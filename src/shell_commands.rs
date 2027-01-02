@@ -92,6 +92,8 @@ struct Open {
     name: Option<String>,
     /// Whether this tab's agent runs read-only (`--role reviewer`, #515).
     read_only: bool,
+    /// Agent launched read-only (used to clear `read_only_launch` when Codex exits).
+    read_only_agent: Option<crate::agent_catalog::AgentKind>,
 }
 
 /// What the thread of `tab open` found.
@@ -151,6 +153,8 @@ pub(crate) fn tab_open(
             .map(|name| crate::pane_name::checked(&name))
             .transpose()?,
         read_only: flag("read_only", false),
+        read_only_agent: text("read_only_agent")
+            .and_then(|name| crate::agent_catalog::AgentKind::parse(&name)),
     };
     // The folders of the tabs that could be used again. To resolve them asks
     // the disk, so the thread does it.
@@ -337,6 +341,7 @@ fn add_tab_here(
     )?;
     tab.read_only = open.read_only;
     tab.read_only_launch = open.read_only;
+    tab.read_only_agent = open.read_only.then_some(open.read_only_agent).flatten();
     let number = tab.live.ok_or("failed to assign session id")?;
     let folder = tab.folder.clone();
     let path = tab.path.as_ref().map(|p| p.to_string_lossy().into_owned());

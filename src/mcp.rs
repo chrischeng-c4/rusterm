@@ -210,9 +210,17 @@ fn handle_tools_call(id: Value, params: Option<&Value>, socket: &Path) -> Value 
     };
 
     if tool_name == "rusterm_open_tab"
-        && ["agent", "role", "model", "effort", "prompt", "prompt_file"]
-            .iter()
-            .any(|key| args_obj.get(*key).is_some_and(|v| !v.is_null()))
+        && [
+            "agent",
+            "role",
+            "writable",
+            "model",
+            "effort",
+            "prompt",
+            "prompt_file",
+        ]
+        .iter()
+        .any(|key| args_obj.get(*key).is_some_and(|v| !v.is_null()))
     {
         return jsonrpc_result(id, open_agent_tab(&args_obj, socket));
     }

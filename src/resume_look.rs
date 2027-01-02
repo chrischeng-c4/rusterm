@@ -726,6 +726,8 @@ fn copy_conversation(from: Session, to: &mut Session) {
     to.resume_pending = from.resume_pending;
     to.read_only = from.read_only;
     to.read_only_launch = from.read_only_launch;
+    to.read_only_agent = from.read_only_agent;
+    to.read_only_saw_agent = from.read_only_saw_agent;
     to.read_only_sessions = from.read_only_sessions;
     to.changes = from.changes;
 }

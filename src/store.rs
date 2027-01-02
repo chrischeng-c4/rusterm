@@ -332,16 +332,56 @@ pub(crate) struct SavedTab {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_summary: Option<String>,
     /// Whether this tab's agent was launched read-only (`--role reviewer`, #515).
-    /// A file without this field loads as `false`; an older version drops it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// A file without this field loads as `false`; an unknown value also loads
+    /// as `false` without quarantining the file; an older version drops it.
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "lenient_bool"
+    )]
     pub read_only: bool,
     /// Conversation IDs belonging to read-only launches in this tab (Claude IDs
     /// or `agy:<id>` keys, #515 Rule 7). Hand-started conversations are not added.
-    /// A file without this field loads empty; an older version drops it.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    /// A file without this field or with an unknown value loads safely; an older
+    /// version drops it.
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeSet::is_empty",
+        deserialize_with = "lenient_string_set"
+    )]
     pub read_only_sessions: std::collections::BTreeSet<String>,
     #[serde(default, skip_serializing_if = "FeatureOverrides::is_default")]
     pub features: FeatureOverrides,
+}
+
+/// Accepts a boolean; any unrecognized value loads as `false` so a newer or
+/// damaged optional field never quarantines `workspaces.json`.
+fn lenient_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_bool().unwrap_or(false))
+}
+
+/// Accepts an array of strings, ignoring non-array or non-string entries so
+/// unknown future shapes never quarantine `workspaces.json`.
+fn lenient_string_set<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::BTreeSet<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let mut set = std::collections::BTreeSet::new();
+    if let Some(items) = value.as_array() {
+        for item in items {
+            if let Some(s) = item.as_str() {
+                set.insert(s.to_owned());
+            }
+        }
+    }
+    Ok(set)
 }
 
 /// A folder as the file writes it: its text, or its bytes when it is not
@@ -1155,6 +1195,17 @@ mod tests {
         let back_ids: SavedTab = serde_json::from_value(written_ids).unwrap();
         assert!(back_ids.read_only_sessions.contains("conv-ro"));
         assert!(back_ids.read_only_sessions.contains("agy:a1"));
+
+        // Unknown values in optional read-only fields must load without error.
+        let unknown: SavedTab = serde_json::from_value(serde_json::json!({
+            "folder": "/tmp",
+            "read_only": "maybe",
+            "read_only_sessions": ["valid-id", 42, null, {"nested": true}]
+        }))
+        .expect("unknown read-only field values load leniently");
+        assert!(!unknown.read_only);
+        assert_eq!(unknown.read_only_sessions.len(), 1);
+        assert!(unknown.read_only_sessions.contains("valid-id"));
     }
 
     #[test]

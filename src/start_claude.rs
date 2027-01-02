@@ -151,7 +151,7 @@ pub(crate) fn resume_now(rusterm: &Rusterm, tab_id: &str, id: &str) -> Option<Cl
         places: Places::current(),
         typed: rusterm.typed.clone(),
         efforts: tab.efforts.clone(),
-        read_only: tab.is_claude_read_only(id),
+        read_only: rusterm.is_claude_conversation_read_only(tab, id),
         folder: tab.path.clone(),
     })
 }
@@ -189,11 +189,12 @@ impl Click {
         }
         let data_dir = crate::restart_window::data_dir();
         let socket = crate::control::default_socket_path();
-        let read_only_settings = crate::roles::resolve_claude_read_only_settings(
+        let read_only_settings = crate::roles::resolve_claude_read_only_resume(
             self.read_only,
             self.folder.as_deref(),
             data_dir.as_deref(),
             &socket,
+            Some(self.binding.auth_source.as_str()),
         )
         .map_err(|_| guard.unknown(&self.id))?;
         let line = match read_only_settings {

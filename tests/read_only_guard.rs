@@ -204,7 +204,7 @@ fn live_window_refuses_mutating_calls_from_read_only_tab_and_keeps_guard_after_r
 
     let start_win = |store_file: PathBuf, socket: PathBuf| {
         let sock_for_app = socket.clone();
-        let harness = Harness::open(900., 600., move |wake| {
+        Harness::open(900., 600., move |wake| {
             rusterm::live_app_with_control(
                 move || wake.wake(),
                 || {
@@ -219,8 +219,7 @@ fn live_window_refuses_mutating_calls_from_read_only_tab_and_keeps_guard_after_r
                 Some(store_file.clone()),
                 sock_for_app,
             )
-        });
-        harness
+        })
     };
 
     let rpc = |harness: &mut Harness, socket: &PathBuf, method: &str, params: Value| -> Value {
@@ -229,7 +228,9 @@ fn live_window_refuses_mutating_calls_from_read_only_tab_and_keeps_guard_after_r
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut stream = UnixStream::connect(&sock).expect("connect ctl");
-            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
             writeln!(stream, "{req}").unwrap();
             let mut line = String::new();
             BufReader::new(stream).read_line(&mut line).unwrap();
@@ -266,7 +267,12 @@ fn live_window_refuses_mutating_calls_from_read_only_tab_and_keeps_guard_after_r
     let caller = json!({"session_id": ro_sid, "profile_id": profile_id});
 
     // Allowed calls succeed.
-    let list_ok = rpc(&mut harness, &socket, "tab.list", json!({"_caller": caller}));
+    let list_ok = rpc(
+        &mut harness,
+        &socket,
+        "tab.list",
+        json!({"_caller": caller}),
+    );
     assert!(list_ok["error"].is_null(), "{list_ok}");
     let hist_ok = rpc(
         &mut harness,
@@ -280,14 +286,22 @@ fn live_window_refuses_mutating_calls_from_read_only_tab_and_keeps_guard_after_r
     let tabs_before = list_ok["result"]["tabs"].clone();
     for (method, mut params) in [
         ("tab.open", json!({"cwd": &dir})),
-        ("tab.rename", json!({"session_id": ro_sid, "session_name": "hijacked"})),
-        ("tab.send", json!({"session_id": ro_sid, "text": "echo bad"})),
+        (
+            "tab.rename",
+            json!({"session_id": ro_sid, "session_name": "hijacked"}),
+        ),
+        (
+            "tab.send",
+            json!({"session_id": ro_sid, "text": "echo bad"}),
+        ),
         ("workspace.create", json!({"folder": &dir, "name": "evil"})),
     ] {
         params["_caller"] = caller.clone();
         let resp = rpc(&mut harness, &socket, method, params);
         assert!(
-            resp["error"].as_str().is_some_and(|e| e.contains("read-only")),
+            resp["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("read-only")),
             "{method} must be refused for read-only tab: {resp}"
         );
     }
@@ -322,7 +336,9 @@ fn live_window_refuses_mutating_calls_from_read_only_tab_and_keeps_guard_after_r
         json!({"session_id": restored_sid, "session_name": "after-restart", "_caller": caller2}),
     );
     assert!(
-        refused2["error"].as_str().is_some_and(|e| e.contains("read-only")),
+        refused2["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("read-only")),
         "guard must persist after restart: {refused2}"
     );
     let _ = fs::remove_dir_all(&dir);

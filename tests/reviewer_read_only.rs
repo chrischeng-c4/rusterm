@@ -96,6 +96,7 @@ struct MockState {
     status: String,
     tab_env: Vec<(String, String)>,
     run_line: bool,
+    caller_read_only: bool,
     children: Vec<std::process::Child>,
 }
 
@@ -166,7 +167,7 @@ impl MockApp {
                                 "workspace.list" => json!({"workspaces": s.workspaces}),
                                 "tab.list" => json!({"tabs": s.tabs}),
                                 "tab.status" => {
-                                    json!({"session_id": params["session_id"], "program": s.program, "status": s.status})
+                                    json!({"session_id": params["session_id"], "program": s.program, "status": s.status, "read_only": s.caller_read_only})
                                 }
                                 "tab.open" => {
                                     let cwd = params["cwd"].as_str().unwrap_or(".").to_owned();
@@ -1855,6 +1856,7 @@ fn tab_open_codex_relative_cwd_checks_target_workspace_rules() {
     let w = World::new();
     let ws_dir = w.dir.join("target-ws");
     let sub = ws_dir.join("sub");
+    fs::create_dir_all(ws_dir.join(".git")).unwrap();
     fs::create_dir_all(ws_dir.join(".codex/rules")).unwrap();
     fs::create_dir_all(&sub).unwrap();
     fs::write(
@@ -1871,15 +1873,14 @@ fn tab_open_codex_relative_cwd_checks_target_workspace_rules() {
     let out = w.cli(
         &app.socket,
         &[
-            "tab",
-            "open",
-            "--cwd",
-            "sub",
-            "--role",
-            "reviewer",
+            "tab", "open", "--cwd", "sub", "--role", "reviewer", "--agent", "codex",
         ],
     );
-    assert_ne!(out.status.code(), Some(0), "must refuse relative cwd in workspace with disallowed rules");
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "must refuse relative cwd in workspace with disallowed rules"
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("local.rules"), "{stderr}");
     assert!(!app.methods().iter().any(|m| m == "tab.open"));
@@ -1912,6 +1913,8 @@ fn wt_new_codex_checks_target_repo_rules_not_caller_cwd() {
             "main",
             "--role",
             "reviewer",
+            "--agent",
+            "codex",
         ])
         .current_dir(&caller_dir)
         .env("HOME", &w.home)
@@ -1924,11 +1927,20 @@ fn wt_new_codex_checks_target_repo_rules_not_caller_cwd() {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .unwrap();
-    assert_ne!(out.status.code(), Some(0), "must check target repo rules, not caller cwd");
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "must check target repo rules, not caller cwd"
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("repo.rules"), "{stderr}");
     assert!(!app.methods().iter().any(|m| m == "tab.open"));
-    assert!(!w.repo.parent().unwrap().join("target-repo-blocked").exists());
+    assert!(!w
+        .repo
+        .parent()
+        .unwrap()
+        .join("target-repo-blocked")
+        .exists());
 }
 
 #[test]
@@ -1961,8 +1973,15 @@ fn wt_exec_checks_actual_program_version_and_read_only_metadata() {
         .env("RUSTERM_AGENT_CONTEXT", "0")
         .output()
         .unwrap();
-    assert_ne!(out.status.code(), Some(0), "must refuse outdated agent in wt exec");
-    assert!(!w.out.join("ran").exists(), "must not execute outdated agent");
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "must refuse outdated agent in wt exec"
+    );
+    assert!(
+        !w.out.join("ran").exists(),
+        "must not execute outdated agent"
+    );
 
     // Corrupted read_only file must fail closed instead of starting writable.
     let bad_dir = w.dir.join("exec-ro-bad");
@@ -1991,7 +2010,10 @@ fn help_tab_main_and_worktree_stay_synced_with_read_only_reviewer() {
         ("Tab", help_text(HelpTopic::Tab)),
         ("Worktree", help_text(HelpTopic::Worktree)),
     ] {
-        assert!(text.contains("--writable"), "{name} help missing --writable");
+        assert!(
+            text.contains("--writable"),
+            "{name} help missing --writable"
+        );
     }
     let wt = help_text(HelpTopic::Worktree);
     assert!(
@@ -2020,4 +2042,117 @@ fn read_only_table_has_one_entry_per_agent_and_no_bypass_flags() {
         }
         let _ = rusterm::roles::read_only_support(agent);
     }
+}
+
+#[test]
+fn wt_new_from_read_only_caller_refuses_before_creating_branch_or_worktree() {
+    let w = World::new();
+    let app = MockApp::start(
+        &w.dir,
+        json!({"profile_id": "default", "name": "Default", "auth_source": "native"}),
+        &w.repo,
+        "claude",
+    );
+    app.state.lock().unwrap().caller_read_only = true;
+    let before_branches = String::from_utf8(
+        Command::new("git")
+            .args(["branch", "--list"])
+            .current_dir(&w.repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .alone()
+        .args([
+            "wt",
+            "new",
+            "blocked-by-caller",
+            "--base",
+            "main",
+            "--role",
+            "worker",
+        ])
+        .current_dir(&w.repo)
+        .env("HOME", &w.home)
+        .env("PATH", w.path_env())
+        .env("RUSTERM_SOCKET", &app.socket)
+        .env("RUSTERM_TAB_SOCKET", &app.socket)
+        .env("RUSTERM_SESSION_ID", "42")
+        .env("RUSTERM_PROFILE_ID", "default")
+        .output()
+        .unwrap();
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "read-only caller must be refused before creating a worktree"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("read-only"),
+        "expected read-only refusal message, got: {stderr}"
+    );
+    assert!(
+        !app.methods().iter().any(|m| m == "tab.open"),
+        "must not call tab.open: {:?}",
+        app.methods()
+    );
+    let after_branches = String::from_utf8(
+        Command::new("git")
+            .args(["branch", "--list"])
+            .current_dir(&w.repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(before_branches, after_branches, "must not create a branch");
+    assert!(
+        !w.repo.parent().unwrap().join("blocked-by-caller").exists(),
+        "must not create a worktree"
+    );
+}
+
+#[test]
+fn exec_refuses_when_read_only_file_is_unreadable_or_lacks_socket() {
+    let w = World::new();
+    // Unreadable `read_only` (directory where a file is expected) fails closed.
+    let dir_bad = w.dir.join("exec-ro-dir");
+    fs::create_dir_all(dir_bad.join("read_only")).unwrap();
+    fs::write(dir_bad.join("agent"), "claude").unwrap();
+    fs::write(dir_bad.join("launch.json"), "[]").unwrap();
+    let out_unreadable = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .alone()
+        .args(["wt", "exec", dir_bad.to_str().unwrap()])
+        .env("HOME", &w.home)
+        .env("PATH", w.path_env())
+        .env("OUT", &w.out)
+        .env("RUSTERM_AGENT_CONTEXT", "0")
+        .output()
+        .unwrap();
+    assert_ne!(out_unreadable.status.code(), Some(0));
+    assert!(!w.out.join("ran").exists());
+
+    // Valid JSON missing `socket` fails closed.
+    let dir_nosock = w.dir.join("exec-ro-nosock");
+    fs::create_dir_all(&dir_nosock).unwrap();
+    fs::write(dir_nosock.join("agent"), "claude").unwrap();
+    fs::write(
+        dir_nosock.join("read_only"),
+        json!({"worktree": w.repo}).to_string(),
+    )
+    .unwrap();
+    fs::write(dir_nosock.join("launch.json"), "[]").unwrap();
+    let out_nosock = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .alone()
+        .args(["wt", "exec", dir_nosock.to_str().unwrap()])
+        .env("HOME", &w.home)
+        .env("PATH", w.path_env())
+        .env("OUT", &w.out)
+        .env("RUSTERM_AGENT_CONTEXT", "0")
+        .output()
+        .unwrap();
+    assert_ne!(out_nosock.status.code(), Some(0));
+    assert!(!w.out.join("ran").exists());
 }

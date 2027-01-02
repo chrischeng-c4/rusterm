@@ -1442,3 +1442,87 @@ fn stale_press_typed_reply_does_not_offset_user_key_in_new_shell() {
         crate::held_text::TextFor::Goes
     );
 }
+
+#[test]
+fn resumes_propagates_read_only_mark_from_another_tab_to_continuation() {
+    let _home = Home::new();
+    let mut tab_a = tab(Some("ro-old"), None);
+    tab_a.read_only_sessions.insert("ro-old".to_owned());
+    let tab_b = tab(None, None);
+    let b_id = tab_b.tab_id.clone();
+    let mut shown = rusterm(vec![tab_a, tab_b]);
+
+    assert!(shown.is_claude_conversation_read_only(&shown.workspaces[0].sessions[1], "ro-old"));
+    shown.resumes(&b_id, "ro-old", "ro-new".to_owned());
+    let b = &shown.workspaces[0].sessions[1];
+    assert!(b.read_only, "target tab must be marked read_only");
+    assert!(
+        b.read_only_sessions.contains("ro-old") && b.read_only_sessions.contains("ro-new"),
+        "both old and continued conversation ids must stay read_only: {:?}",
+        b.read_only_sessions
+    );
+}
+
+#[test]
+fn read_only_agy_notice_disables_resume_button() {
+    let home = Home::new();
+    home.held("agy-shell");
+    let mut ro_tab = tab(Some("agy-shell"), None);
+    ro_tab.read_only = true;
+    ro_tab
+        .read_only_sessions
+        .insert(crate::agy_resume::key("agy-ro-1"));
+    let (mut window, state, sessions, log) = window(&home, vec![ro_tab]);
+    let tab_id = state.0.with(|h| first(h).tab_id.clone());
+    at_prompt(state, &sessions, 0);
+    for notice_state in [State::Unknown { end: None }, State::Free] {
+        state.1.update(|h| {
+            h.workspaces[0].sessions[0].program = Program::Shell;
+            h.workspaces[0].sessions[0].claude_session_id = None;
+            let mut notice = Notice::new(
+                "agy-ro-1",
+                notice_state.clone(),
+                &binding(DEFAULT),
+                home.places().home.as_deref(),
+            );
+            notice.agy = true;
+            h.notices.insert(tab_id.clone(), notice);
+        });
+        redraw(&mut window);
+        assert!(
+            !is_on(&window, "resume-now"),
+            "read-only agy Resume button must be disabled for {notice_state:?}"
+        );
+        // Pressing Resume directly through press_agy must also type nothing.
+        state.1.update(|h| {
+            h.press_agy(Kind::Resume, &tab_id, "agy-ro-1".to_owned(), &sessions);
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        redraw(&mut window);
+        assert_eq!(typed(&log), "", "read-only agy must never type a line");
+    }
+}
+
+#[test]
+fn resolve_claude_read_only_resume_rejects_outdated_binary() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let bin = home.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    fs::write(&claude, "#!/bin/sh\necho \"2.1.100 (Claude Code)\"\n").unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let res = crate::roles::resolve_claude_read_only_resume_with_path(
+        true,
+        Some(&home.root),
+        Some(&home.root),
+        &home.root.join("ctl.sock"),
+        Some("native"),
+        Some(bin.as_os_str()),
+    );
+    assert!(
+        res.is_err(),
+        "outdated claude binary must be refused on read-only resume"
+    );
+}

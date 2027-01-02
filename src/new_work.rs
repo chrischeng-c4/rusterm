@@ -515,67 +515,11 @@ fn probe_program_version(
     program: &Path,
     catalog_env: &crate::agent_catalog::Env,
 ) -> Result<String, String> {
-    let mut cmd = Command::new(program);
-    cmd.arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    if let Some(path) = &catalog_env.path {
-        cmd.env("PATH", path);
-    }
-    for (k, v) in &catalog_env.extra_env {
-        cmd.env(k, v);
-    }
-    let mut child = cmd.spawn().map_err(|err| {
-        format!(
-            "--role reviewer refused: cannot run `{} --version`: {err}. Pass --writable (MCP: writable: true) if the user explicitly agreed to write access.",
-            program.display()
-        )
-    })?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut stdout = Vec::new();
-                let mut stderr = Vec::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = out.read_to_end(&mut stdout);
-                }
-                if let Some(mut err) = child.stderr.take() {
-                    let _ = err.read_to_end(&mut stderr);
-                }
-                if !status.success() {
-                    return Err(format!(
-                        "--role reviewer refused: `{} --version` exited with {status}. Pass --writable (MCP: writable: true) if the user explicitly agreed to write access.",
-                        program.display()
-                    ));
-                }
-                let text = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&stdout),
-                    String::from_utf8_lossy(&stderr)
-                );
-                return Ok(text);
-            }
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "--role reviewer refused: `{} --version` timed out. Pass --writable (MCP: writable: true) if the user explicitly agreed to write access.",
-                        program.display()
-                    ));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(err) => {
-                return Err(format!(
-                    "--role reviewer refused: failed waiting for `{} --version`: {err}. Pass --writable (MCP: writable: true) if the user explicitly agreed to write access.",
-                    program.display()
-                ));
-            }
-        }
-    }
+    crate::roles::probe_program_version(
+        program,
+        catalog_env.path.as_deref(),
+        &catalog_env.extra_env,
+    )
 }
 
 fn codex_home_for_check(extra_env: &[(OsString, OsString)]) -> Option<PathBuf> {
@@ -1182,6 +1126,38 @@ pub(crate) fn start(
     let repo = repository(&env.cwd, &workspace, &request.name)?;
     let in_repo = |why: String| format!("{why}\nRepository: {}", repo.display());
 
+    // Check Codex project rules against the actual target repository (not caller cwd)
+    // before making any branch, worktree, or tab.
+    if checked.read_only == Some(true) && checked.agent == Agent::Codex {
+        let codex_home = codex_home_for_check(&env.catalog.extra_env);
+        let project_dirs = crate::roles::codex_project_dirs(&repo);
+        if let Some(reason) = crate::roles::codex_rules_refusal_in(
+            codex_home.as_deref(),
+            &project_dirs,
+            Some(Path::new(crate::roles::CODEX_SYSTEM_RULES_DIR)),
+        ) {
+            return Err(in_repo(reason).into());
+        }
+    }
+
+    // Rule 12 preflight: refuse a read-only caller before creating any branch or worktree.
+    if let Ok(Some((sid, _))) = crate::caller_identity(&env.socket) {
+        if let Ok(status) = ask(
+            &env.socket,
+            "tab.status",
+            pin(json!({ "session_id": sid })),
+            patience,
+        ) {
+            if status["read_only"].as_bool() == Some(true) {
+                return Err(
+                    crate::roles::check_read_only_caller_method("tab.open", &json!({}))
+                        .unwrap_err()
+                        .into(),
+                );
+            }
+        }
+    }
+
     let (_, target) =
         discover::worktree_target(&repo, &request.name, workspace.layout).map_err(in_repo)?;
     if target.parent().is_some_and(Path::is_symlink) {
@@ -1241,6 +1217,7 @@ pub(crate) fn start(
         }
         if checked.read_only == Some(true) {
             params["read_only"] = json!(true);
+            params["read_only_agent"] = json!(checked.agent.name());
         }
         let opened = ask(&env.socket, "tab.open", params, patience)?;
         // An older window does not know the name: then only `claude` has it.
@@ -1341,14 +1318,18 @@ fn report(dir: &Path, status: &str) {
 /// `wt exec <dir>`, in the new tab: becomes the agent. Returns only when it
 /// cannot.
 pub fn exec(dir: &Path) -> i32 {
-    // Read `agent` before consuming `launch.json`: `Launch::new` writes `agent`
-    // first and `Launch::drop` removes `launch.json` first, so timeout cleanup
-    // can never make `exec` see a missing `agent` with a live `launch.json` and
-    // fall back to `claude`. An older `rusterm mcp` (pre-#413) writes no
-    // `agent` file at all, so `NotFound` still means `claude`.
+    // Read `agent` and `read_only` BEFORE reading/removing `launch.json`:
+    // `Launch::new` writes `agent` and `read_only` before `launch.json`, and
+    // `Launch::drop` removes `launch.json` first, so timeout cleanup can never
+    // strip `read_only` while `launch.json` is still present.
     let agent_name = match fs::read_to_string(dir.join(AGENT)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => CLAUDE.to_owned(),
         read => read.unwrap_or_default(),
+    };
+    let ro_raw = match fs::read_to_string(dir.join(READ_ONLY)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(text) => Some(Ok(text)),
+        Err(e) => Some(Err(e)),
     };
     let file = dir.join(ARGUMENTS);
     let args = fs::read(&file)
@@ -1356,9 +1337,11 @@ pub fn exec(dir: &Path) -> i32 {
         .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok());
     // Read once.
     let Some(mut args) = args.filter(|_| fs::remove_file(&file).is_ok()) else {
+        let _ = fs::remove_file(dir.join(READ_ONLY));
         eprintln!("{CLI} {GROUP}: nothing to start; the command gave up.");
         return 1;
     };
+    let _ = fs::remove_file(dir.join(READ_ONLY));
     let Some(agent) = Agent::parse(&agent_name) else {
         let why = format!("{agent_name:?} is not an agent that this {CLI} starts.");
         report(dir, &format!("error {why}"));
@@ -1373,14 +1356,6 @@ pub fn exec(dir: &Path) -> i32 {
         report(dir, &format!("error {why}"));
         eprintln!("{CLI} {GROUP}: {why}");
         return 127;
-    };
-    let ro_raw = match fs::read_to_string(dir.join(READ_ONLY)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Ok(text) => {
-            let _ = fs::remove_file(dir.join(READ_ONLY));
-            Some(Ok(text))
-        }
-        Err(e) => Some(Err(e)),
     };
     let read_only_meta: Option<Value> = match ro_raw {
         None => None,
@@ -1401,6 +1376,33 @@ pub fn exec(dir: &Path) -> i32 {
             return 1;
         }
     };
+    // Verify the version of the actual executable that will run here (Rule 5).
+    if read_only_meta.is_some() {
+        let Some(kind) = crate::agent_catalog::AgentKind::parse(agent.name()) else {
+            let why = format!(
+                "--role reviewer with {} is refused: unknown agent.",
+                agent.name()
+            );
+            report(dir, &format!("error {why}"));
+            eprintln!("{CLI} {GROUP}: {why}");
+            return 1;
+        };
+        let path_env = std::env::var_os("PATH");
+        let ver_out = match crate::roles::probe_program_version(&program, path_env.as_deref(), &[])
+        {
+            Ok(out) => out,
+            Err(why) => {
+                report(dir, &format!("error {why}"));
+                eprintln!("{CLI} {GROUP}: {why}");
+                return 1;
+            }
+        };
+        if let Err(why) = crate::roles::check_read_only_version(kind, &ver_out) {
+            report(dir, &format!("error {why}"));
+            eprintln!("{CLI} {GROUP}: {why}");
+            return 1;
+        }
+    }
     // Rush adds these to a `claude` that it runs. It does not run this one, and
     // these arguments have no settings of their own.
     let brief = std::env::var_os(var!("AGENT_CONTEXT")).as_deref() != Some(OsStr::from_bytes(b"0"));
@@ -1818,6 +1820,60 @@ pub(crate) fn start_in_folder(
             &env.catalog,
             local_cwd.as_deref(),
         )?;
+        // When `--cwd` is relative and Codex runs read-only, resolve the target
+        // workspace's folder and check project `.codex/rules` there before tab.open.
+        if read_only == Some(true) && selection.agent == Agent::Codex && local_cwd.is_none() {
+            let mut ws_params = Map::new();
+            if let Some(id) = &selection.pinned_profile_id {
+                ws_params.insert("profile_id".into(), json!(id));
+            }
+            let listed = ask(
+                &env.socket,
+                "workspace.list",
+                Value::Object(ws_params),
+                patience,
+            )?;
+            let target_base = listed["workspaces"]
+                .as_array()
+                .and_then(|list| {
+                    if let Some(sel) = &request.workspace {
+                        if let Some(idx) = sel.as_u64() {
+                            return list.get(idx as usize);
+                        }
+                        if let Some(name) = sel.as_str() {
+                            return list.iter().find(|w| w["name"].as_str() == Some(name));
+                        }
+                    }
+                    list.iter().find(|w| w["selected"].as_bool() == Some(true))
+                })
+                .and_then(|w| w["folder"].as_str())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    env.catalog
+                        .extra_env
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == "HOME")
+                        .map(|(_, v)| PathBuf::from(v))
+                        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                });
+            let Some(base) = target_base else {
+                return Err(
+                    "--role reviewer with codex is refused: cannot resolve target folder to inspect project .codex/rules. Pass an absolute --cwd or --writable."
+                        .into(),
+                );
+            };
+            let target_dir = base.join(&request.cwd);
+            let codex_home = codex_home_for_check(&env.catalog.extra_env);
+            let project_dirs = crate::roles::codex_project_dirs(&target_dir);
+            if let Some(reason) = crate::roles::codex_rules_refusal_in(
+                codex_home.as_deref(),
+                &project_dirs,
+                Some(Path::new(crate::roles::CODEX_SYSTEM_RULES_DIR)),
+            ) {
+                return Err(reason.into());
+            }
+        }
         (
             selection,
             prompt,
@@ -1875,6 +1931,7 @@ pub(crate) fn start_in_folder(
     }
     if read_only == Some(true) {
         params.insert("read_only".into(), json!(true));
+        params.insert("read_only_agent".into(), json!(agent.name()));
     }
     if request.focus == Some(false) {
         params.insert("focus".into(), json!(false));

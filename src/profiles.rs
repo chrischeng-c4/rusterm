@@ -20,6 +20,13 @@ impl AuthSource {
     pub fn native(&self) -> bool {
         *self == Self::Native
     }
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::OAuth => "oauth",
+            Self::ApiKey => "api_key",
+        }
+    }
     /// The word that starts Claude Code in a tab. A profile tab names the
     /// program of its profile: a login shell may put another `claude` first.
     pub(crate) fn claude_command(self) -> &'static str {

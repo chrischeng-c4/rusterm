@@ -890,6 +890,22 @@ impl SessionUpdate {
         restart_status_clock(session, &self, now);
         session.exit = self.exit;
         session.program = self.program;
+        // If a read-only Codex launch exits back to shell (or another agent starts),
+        // clear `read_only_launch` so a hand-started Claude/agy never inherits it.
+        if session.read_only_launch
+            && session.read_only_agent == Some(crate::agent_catalog::AgentKind::Codex)
+        {
+            if session.program == Program::Codex {
+                session.read_only_saw_agent = true;
+            } else if session.read_only_saw_agent
+                || matches!(session.program, Program::Claude | Program::Agy)
+            {
+                session.read_only_launch = false;
+                session.read_only_agent = None;
+                session.read_only_saw_agent = false;
+                session.read_only = false;
+            }
+        }
         session.status = self.status;
         session.block_kind = self.block_kind;
         session.task_title = self.task_title;
@@ -1088,6 +1104,10 @@ pub struct Session {
     /// True right after `tab.open(..., read_only: true)` until the tab sees its
     /// first conversation ID and binds it into `read_only_sessions` (#515 Rule 7).
     pub(crate) read_only_launch: bool,
+    /// Which agent owns `read_only_launch` (so exiting Codex clears it).
+    pub(crate) read_only_agent: Option<crate::agent_catalog::AgentKind>,
+    /// True once `read_only_agent` has been observed running in this tab.
+    pub(crate) read_only_saw_agent: bool,
     /// Conversation IDs belonging to read-only launches in this tab (Claude IDs
     /// or `agy:<id>` keys, #515 Rule 7). Hand-started conversations are not added.
     pub read_only_sessions: std::collections::BTreeSet<String>,
@@ -1203,6 +1223,8 @@ impl Session {
             auto_nudge_notice: None,
             read_only: false,
             read_only_launch: false,
+            read_only_agent: None,
+            read_only_saw_agent: false,
             read_only_sessions: Default::default(),
             features: FeatureOverrides::default(),
             exit: None,
@@ -2628,6 +2650,8 @@ impl Rusterm {
                 attached.pinned = tab.pinned;
                 attached.read_only = tab.read_only;
                 attached.read_only_launch = tab.read_only_launch;
+                attached.read_only_agent = tab.read_only_agent;
+                attached.read_only_saw_agent = tab.read_only_saw_agent;
                 attached.read_only_sessions = std::mem::take(&mut tab.read_only_sessions);
                 attached.features = tab.features;
                 attached.claude_session_id = tab.claude_session_id.take();
@@ -2699,6 +2723,8 @@ impl Rusterm {
                         attached.pinned = tab.pinned;
                         attached.read_only = tab.read_only;
                         attached.read_only_launch = tab.read_only_launch;
+                        attached.read_only_agent = tab.read_only_agent;
+                        attached.read_only_saw_agent = tab.read_only_saw_agent;
                         attached.read_only_sessions = std::mem::take(&mut tab.read_only_sessions);
                         attached.other_agent = tab.other_agent.take();
                         *tab = attached;
@@ -2904,22 +2930,9 @@ impl Rusterm {
                 Some(&session.conversations().collect::<Vec<_>>()),
             ),
             read_only: session.read_only,
-            read_only_sessions: {
-                let mut kept: std::collections::BTreeSet<String> = session
-                    .conversations()
-                    .filter(|id| session.read_only_sessions.contains(*id))
-                    .cloned()
-                    .collect();
-                if let Some(agent) = &session.other_agent {
-                    if agent.kind == other_agent::AGY {
-                        let key = agy_resume::key(&agent.session_id);
-                        if session.read_only_sessions.contains(&key) {
-                            kept.insert(key);
-                        }
-                    }
-                }
-                kept
-            },
+            // Keep remembered read-only IDs even after a conversation ends so
+            // resuming it later (including across restarts) stays read-only.
+            read_only_sessions: session.read_only_sessions.clone(),
             features: session.features,
         };
         // The ids that wait for the disk are decided first, when they must be.
@@ -3045,6 +3058,18 @@ impl Rusterm {
             apply_desk_sort(&mut rusterm, saved.workspace_sort);
         }
         rusterm
+    }
+
+    /// Single window-wide check: whether Claude conversation `id` is read-only
+    /// on `tab` or remembered on any tab across workspaces/profiles (#515, Rule 7).
+    pub(crate) fn is_claude_conversation_read_only(&self, tab: &Session, id: &str) -> bool {
+        tab.is_claude_read_only(id)
+            || self
+                .profiles
+                .iter()
+                .flat_map(|p| &p.workspaces)
+                .flat_map(|w| &w.sessions)
+                .any(|s| s.read_only_sessions.contains(id))
     }
 
     fn resume_command(
@@ -6067,6 +6092,8 @@ pub(crate) fn restore_closed_tab(
             s.claude_name.clone_from(&entry.session.claude_name);
             s.read_only = entry.session.read_only;
             s.read_only_launch = entry.session.read_only_launch;
+            s.read_only_agent = entry.session.read_only_agent;
+            s.read_only_saw_agent = entry.session.read_only_saw_agent;
             s.read_only_sessions
                 .clone_from(&entry.session.read_only_sessions);
             s.features = entry.session.features;
@@ -8177,6 +8204,7 @@ fn tab_info_json(
         "auto_nudge": session.features.auto_nudge.as_str(),
         "auto_nudge_effective": auto_nudge_effective,
         "auto_nudge_source": auto_nudge_source.as_str(),
+        "read_only": session.read_only,
     }))
 }
 
@@ -11407,6 +11435,41 @@ mod tests {
         assert!(!tab.read_only);
         assert!(!tab.is_agy_read_only("hand-a2"));
         assert!(tab.is_agy_read_only("ro-a1"));
+    }
+
+    #[test]
+    fn codex_read_only_launch_clears_when_returning_to_shell() {
+        let mut tab = Session::new("~", None, Program::Shell, Status::Idle);
+        tab.read_only = true;
+        tab.read_only_launch = true;
+        tab.read_only_agent = Some(agent_catalog::AgentKind::Codex);
+
+        let snap = |program: Program| SessionUpdate {
+            exit: None,
+            program,
+            status: Status::Idle,
+            block_kind: None,
+            task_title: None,
+            task_message: None,
+            task_summary: None,
+            progress: None,
+            subtasks: 0,
+            claude_session_id: None,
+            session_name: None,
+            restored_status_pending: false,
+            reported: false,
+        };
+        let now = Instant::now();
+        snap(Program::Codex).show_in(&mut tab, now);
+        assert!(tab.read_only);
+        assert!(tab.read_only_launch);
+        assert!(tab.read_only_saw_agent);
+
+        // Codex exits back to shell -> next hand-started agent must NOT inherit read_only.
+        snap(Program::Shell).show_in(&mut tab, now);
+        assert!(!tab.read_only);
+        assert!(!tab.read_only_launch);
+        assert!(tab.read_only_agent.is_none());
     }
 
     #[test]

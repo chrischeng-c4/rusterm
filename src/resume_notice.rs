@@ -520,7 +520,7 @@ impl Rusterm {
             places: Places::current(),
             typed: self.typed.clone(),
             efforts: self.tab(tab_id)?.1.efforts.clone(),
-            read_only: tab.is_claude_read_only(id),
+            read_only: self.is_claude_conversation_read_only(tab, id),
             folder: tab.path.clone(),
         })
     }
@@ -692,6 +692,8 @@ impl Rusterm {
         };
         let mut binding = desk.profile.binding();
         binding.auth_source = tab.auth_source;
+        let is_ro = self.is_claude_conversation_read_only(tab, &id);
+        let folder = tab.path.clone();
         let (live, places) = (tab.live, Places::current());
         let tab_id = tab_id.to_owned();
         let (copying, clipboard) = sessions.copy_on_its_way();
@@ -699,8 +701,29 @@ impl Rusterm {
             let mut guard = Guard::transcripts_of(&places, &binding.profile_id);
             let end = guard.by_hand(&id);
             let state = State::Unknown { end };
-            // Empty when there is none: the clipboard stays as it is.
-            let line = command(&state, &binding, places.home.as_deref());
+            // Empty when there is none or a read-only command cannot be built safely.
+            let line = if is_ro {
+                let data_dir = crate::restart_window::data_dir();
+                let socket = crate::control::default_socket_path();
+                match crate::roles::resolve_claude_read_only_resume(
+                    true,
+                    folder.as_deref(),
+                    data_dir.as_deref(),
+                    &socket,
+                    Some(binding.auth_source.as_str()),
+                ) {
+                    Ok(Some(settings_file)) => command(&state, &binding, places.home.as_deref())
+                        .map(|cmd| {
+                            format!(
+                                "{cmd} {}",
+                                crate::roles::claude_read_only_resume_args(&settings_file)
+                            )
+                        }),
+                    _ => None,
+                }
+            } else {
+                command(&state, &binding, places.home.as_deref())
+            };
             copying.finish(&clipboard, Some(line.unwrap_or_default()));
             Told {
                 kind: Kind::Copy,
@@ -754,7 +777,10 @@ impl Rusterm {
     /// The same for a conversation of `agy`. "Resume" types also when it
     /// cannot be told whether something has it: the notice says so.
     fn press_agy(&mut self, kind: Kind, tab_id: &str, id: String, sessions: &Sessions) {
-        let live = self.tab(tab_id).and_then(|(_, tab)| tab.live);
+        let (live, agy_ro) = self
+            .tab(tab_id)
+            .map(|(_, tab)| (tab.live, tab.is_agy_read_only(&id)))
+            .unwrap_or((None, false));
         let transport = live.and_then(|id| Some(sessions.live(id)?.transport().clone()));
         let other = crate::agy_resume::holder(self, tab_id, &id).is_some();
         // What was seen before the line says nothing of it.
@@ -776,19 +802,20 @@ impl Rusterm {
                 true => State::Elsewhere,
                 false => crate::agy_resume::check(home.as_deref(), &id),
             };
-            let types =
-                kind == Kind::Resume && matches!(state, State::Free | State::Unknown { .. });
-            let outcome = match (types, transport) {
-                (true, Some(transport)) => Outcome::Ready(Line {
-                    end: crate::agy_resume::key(&id),
-                    line: crate::agy_resume::line(&id),
-                    typed,
-                    transport,
-                    seq,
-                }),
-                (true, None) => Outcome::NotTyped,
-                (false, _) if state == State::Free => Outcome::Free,
-                (false, _) => Outcome::Refused(state),
+            let resume_cmd = crate::agy_resume::line_for_mode(&id, agy_ro);
+            let outcome = match (kind == Kind::Resume, state, resume_cmd, transport) {
+                (true, State::Free | State::Unknown { .. }, Some(cmd), Some(transport)) => {
+                    Outcome::Ready(Line {
+                        end: crate::agy_resume::key(&id),
+                        line: cmd,
+                        typed,
+                        transport,
+                        seq,
+                    })
+                }
+                (true, State::Free | State::Unknown { .. }, Some(_), None) => Outcome::NotTyped,
+                (_, State::Free, Some(_), _) => Outcome::Free,
+                (_, state, _, _) => Outcome::Refused(state),
             };
             Told {
                 kind,
@@ -1028,6 +1055,12 @@ impl Rusterm {
     fn resumes(&mut self, tab_id: &str, id: &str, end: String) {
         let profile = self.tab(tab_id).map(|(desk, _)| desk.profile.id.clone());
         let signed_in = profile.is_some_and(|profile| self.is_signed_in(&profile));
+        let ro_anywhere = self
+            .profiles
+            .iter()
+            .flat_map(|p| &p.workspaces)
+            .flat_map(|w| &w.sessions)
+            .any(|s| s.read_only_sessions.contains(id));
         let tab = self
             .profiles
             .iter_mut()
@@ -1035,6 +1068,11 @@ impl Rusterm {
             .flat_map(|workspace| &mut workspace.sessions)
             .find(|tab| tab.tab_id == tab_id);
         let Some(tab) = tab else { return };
+        if ro_anywhere || tab.is_claude_read_only(id) {
+            tab.read_only_sessions.insert(id.to_owned());
+            tab.read_only_sessions.insert(end.clone());
+            tab.read_only = true;
+        }
         // A second conversation of the tab waits on.
         let other = [&tab.claude_session_id, &tab.waiting_claude_session_id]
             .into_iter()
@@ -1077,7 +1115,7 @@ pub(crate) enum Button {
 /// The bar of a notice alone, as its tests draw it.
 #[cfg(test)]
 pub(crate) fn bar(notice: &Notice, off: Option<&str>, on: &dyn Fn(Button) -> Action) -> V {
-    bar_naming(notice, off, None, on)
+    bar_naming(notice, off, None, false, on)
 }
 
 /// The approved bar, with the tab that has the conversation, when one does.
@@ -1088,6 +1126,7 @@ fn bar_naming(
     notice: &Notice,
     off: Option<&str>,
     other: Option<&Says>,
+    agy_read_only: bool,
     on: &dyn Fn(Button) -> Action,
 ) -> V {
     let theme = crate::dialog::theme();
@@ -1113,9 +1152,11 @@ fn bar_naming(
         let press = Some(on(Button::Copy));
         buttons.push(button("resume-copy", "Copy command", action, press));
     }
-    // Of `agy` there is no command to copy: "Resume" runs it.
+    // Of `agy` there is no command to copy: "Resume" runs it only when allowed.
     if notice.agy && unsure && !notice.checking {
-        let press = off.is_none().then(|| on(Button::Resume));
+        let press = (off.is_none()
+            && crate::agy_resume::line_for_mode(&notice.id, agy_read_only).is_some())
+        .then(|| on(Button::Resume));
         buttons.push(button(
             "resume-check",
             "Check again",
@@ -1127,7 +1168,9 @@ fn bar_naming(
     let check = match (notice.checking, &notice.state) {
         (true, _) => button("resume-check", "Checking…", action, None),
         (false, State::Free) => {
-            let press = off.is_none().then(|| on(Button::Resume));
+            let blocked_agy =
+                notice.agy && crate::agy_resume::line_for_mode(&notice.id, agy_read_only).is_none();
+            let press = (off.is_none() && !blocked_agy).then(|| on(Button::Resume));
             button("resume-now", "Resume", action, press)
         }
         (false, _) => {
@@ -1305,7 +1348,14 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
             sessions.focus(live);
         })
     };
-    Some(banner_inset(bar_naming(notice, off, other.as_ref(), &on)))
+    let agy_read_only = notice.agy && session.is_agy_read_only(&notice.id);
+    Some(banner_inset(bar_naming(
+        notice,
+        off,
+        other.as_ref(),
+        agy_read_only,
+        &on,
+    )))
 }
 
 /// Where the answers of the presses come from.

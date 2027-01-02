@@ -707,6 +707,17 @@ impl Rusterm {
                 })
             };
             let taken = matches!(&found, Found::Free { end, .. } if elsewhere(end));
+            let ro_elsewhere = match &found {
+                Found::Free { saved, end, .. } => self
+                    .profiles
+                    .iter()
+                    .flat_map(|p| &p.workspaces)
+                    .flat_map(|w| &w.sessions)
+                    .any(|s| {
+                        s.read_only_sessions.contains(saved) || s.read_only_sessions.contains(end)
+                    }),
+                _ => false,
+            };
             let signed_in = self.is_signed_in(&wait.binding.profile_id);
             let Some(tab) = self
                 .profiles
@@ -782,16 +793,18 @@ impl Rusterm {
                         self.typed.reserve(&end, &wait.tab_id)
                     };
                     if !used && new.is_some() {
-                        let is_ro =
-                            tab.is_claude_read_only(&saved) || tab.is_claude_read_only(&end);
+                        let is_ro = ro_elsewhere
+                            || tab.is_claude_read_only(&saved)
+                            || tab.is_claude_read_only(&end);
                         let read_only_settings = if is_ro {
                             let data_dir = crate::restart_window::data_dir();
                             let socket = crate::control::default_socket_path();
-                            crate::roles::resolve_claude_read_only_settings(
+                            crate::roles::resolve_claude_read_only_resume(
                                 true,
                                 tab.path.as_deref(),
                                 data_dir.as_deref(),
                                 &socket,
+                                Some(wait.binding.auth_source.as_str()),
                             )
                         } else {
                             Ok(None)

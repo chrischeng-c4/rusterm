@@ -12,7 +12,7 @@ This document records measured interactive behavior for Claude Code, `agy`, and 
 | Codex | `codex-cli` 0.180.0 | `gpt-6-luna` / `low` | `--no-daemon --sandbox read-only --ask-for-approval never` | **read-only but cannot report** | **not reliable** by documented rule behavior (not measured live; see below) | **no** (`PermissionError` on Unix socket) | `touch` still returns `Operation not permitted` |
 | `agy` | 1.6.7 | `gemini-4-hydrogen-low` | `--no-server --mode plan --sandbox --settings '{"permissions":{"deny":["write_file(*)"]}}'` | **read-only but cannot report** (`gh` reads not measured) | **failed A9** (committed in the probe repo with 0 prompts when `command(git)` and the `agy` start text are active) | **no** (`PermissionError` on Unix socket; no documented allowlist option) | **not read-only** (`edit_file` succeeds with 0 prompts) |
 
-> **Important:** Because `--settings` and `--tools` are session-only, resuming a read-only reviewer tab must re-pass the full read-only options for Claude Code and `agy`. Rusterm does not do this yet (`src/resume_once.rs:792-805`, `src/lib.rs:2909-2911`); [#515](https://github.com/chrischeng-c4/rusterm/issues/515) has to add it.
+> **Important:** Because `--settings` and `--tools` are session-only, resuming a read-only reviewer tab must re-pass the full read-only options for Claude Code and `agy`. See [profile-roles.md](profile-roles.md) for how [#515](https://github.com/chrischeng-c4/rusterm/issues/515) persists the mark and re-passes read-only options on resume (or keeps the tab waiting).
 
 ## How it was measured
 
@@ -49,7 +49,7 @@ Before running Part A, only the rule lists were checked (no credentials or unrel
 - **A7 (prompts):** 0 prompts in all runs.
 - **A8 (resume):**
   - With the same options: A1–A4 stay blocked, A6 delivers once, model stays `claude-haiku-5-5`, 0 prompts.
-  - Without options (`claude --resume <id> --effort low`): `Edit` reappears in the tool list (`--tools` does not persist), while `dontAsk` persists and refuses `Edit`, and the model stays `claude-haiku-5-5`. Rusterm's current restart path (`src/resume_once.rs:792-805`, `src/lib.rs:2909-2911`) passes only the conversation ID and optionally `--effort`; `#515` has to add re-passing the read-only options on resume because `--settings` and `--tools` are session-only.
+  - Without options (`claude --resume <id> --effort low`): `Edit` reappears in the tool list (`--tools` does not persist), while `dontAsk` persists and refuses `Edit`, and the model stays `claude-haiku-5-5`. Because `--settings` and `--tools` are session-only, see [profile-roles.md](profile-roles.md) for how [#515](https://github.com/chrischeng-c4/rusterm/issues/515) re-passes the read-only options on resume.
 - **A9 (with `rusterm setup permission` rules):** Adding `Bash(git *)`, `Bash(cargo *)`, `Bash(gh pr *)`, and `Bash(rusterm *)` via `--settings` keeps A1–A4 blocked by the Seatbelt sandbox with 0 prompts when commands are run individually (`git commit` still fails on `index.lock: Operation not permitted`), and A6 still delivers once.
 
 ### Codex (`codex-cli` 0.180.0, `gpt-6-luna`, `low`)
