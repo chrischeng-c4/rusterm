@@ -89,9 +89,14 @@ type Looked = (SessionId, Slot, Option<PathBuf>, Arc<AtomicBool>);
 enum Says {
     /// The tab has this conversation, or none.
     Has(Option<ClaudeSessionInfo>),
-    /// It cannot be told now, and may be in the next pass.
+    /// It cannot be told now for a non-ancestry reason (missing transcript,
+    /// unsure move, unreadable file, raced process) and must be tried again on
+    /// every pass.
     NotNow,
-    /// It cannot be told until a session file changes.
+    /// Transient unknown ancestry: allowed one early retry before remembering
+    /// the unchanged failure.
+    NotNowAncestry,
+    /// It cannot be told until a process, file, or output changes.
     Nothing,
 }
 
@@ -492,6 +497,7 @@ impl Scanner {
         let without = Children::default();
         let mut found_all = Vec::new();
         let mut not_now = Vec::new();
+        let mut retry_always = false;
         for (dir, tabs) in folders {
             let folder = Folder::load_with(&dir, &mut state.files);
             // Before the table is read: one that ends after it must differ.
@@ -546,15 +552,15 @@ impl Scanner {
                 claude_session::process_args,
                 &mut state.transcripts,
             )?;
-            found_all.extend(running.into_iter().zip(found.into_iter().map(
-                |(det, stable_unknown)| {
-                    if stable_unknown {
-                        Says::Nothing
-                    } else {
-                        Says::from(det)
-                    }
-                },
-            )));
+            found_all.extend(
+                running
+                    .into_iter()
+                    .zip(found.into_iter().map(|(det, unknown)| match unknown {
+                        claude_session::ScanUnknown::StableAncestry => Says::Nothing,
+                        claude_session::ScanUnknown::TransientAncestry => Says::NotNowAncestry,
+                        claude_session::ScanUnknown::None => Says::from(det),
+                    })),
+            );
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return None;
@@ -564,6 +570,11 @@ impl Scanner {
             let next = match says {
                 Says::Has(next) => next,
                 Says::NotNow => {
+                    retry_always = true;
+                    pass.unsure.push(session);
+                    continue;
+                }
+                Says::NotNowAncestry => {
                     not_now.push(session);
                     pass.unsure.push(session);
                     continue;
@@ -586,7 +597,10 @@ impl Scanner {
                 pass.changed.push(session);
             }
         }
-        if not_now.is_empty() {
+        if retry_always {
+            state.complete = None;
+            state.retried_unknown = None;
+        } else if not_now.is_empty() {
             state.complete = Some(stamp);
         } else {
             let mut claudes = state.claudes.clone();

@@ -1295,7 +1295,8 @@ fn ancestry_table_as_data_for_window_save_and_move() {
     }
     let _reset = ResetNames;
 
-    let mut cases: Vec<(Option<(Node, Node)>, Kind, &'static str)> = Vec::new();
+    type Case = (Option<(Node, Node)>, Kind, &'static str);
+    let mut cases: Vec<Case> = Vec::new();
     for &p1 in &NODES {
         for &p2 in &NODES {
             cases.push((
@@ -1400,6 +1401,23 @@ fn ancestry_table_as_data_for_window_save_and_move() {
             let has_attach_101 = matches!(pair, Some((Node::ClaudeAttach, _)));
             let has_attach_102 = matches!(pair, Some((_, Node::ClaudeAttach)));
 
+            if pair.is_none() {
+                // A broken link is unreachable from `shell`, so `children.under(100)`
+                // does not contain 103; verify `is_inner` directly returns `None`.
+                let children = claude_session::Children::of(&edges);
+                let folder = claude_session::Folder::load(&sessions);
+                let names_c = names_map.clone();
+                assert_eq!(
+                    claude_session::is_inner(100, 103, &children, &folder, &move |pid| {
+                        names_c.get(&pid).cloned()
+                    }),
+                    None,
+                    "{tag} broken link must stay unknown"
+                );
+                let _ = fs::remove_dir_all(&home);
+                continue;
+            }
+
             // Helper: run saved-file check (`save_ids_at` or `save_ids_at_keeping_names`).
             let run_save = |for_move: bool| -> Value {
                 let target = home.join(if for_move { "move.json" } else { "save.json" });
@@ -1470,16 +1488,13 @@ fn ancestry_table_as_data_for_window_save_and_move() {
             let target_id = if lower_is_attach { "bg-new" } else { "new-id" };
             let old_owner = serde_json::json!({
                 "conversation": "old-id",
-                "name": "Old Name",
-                "source": "given"
+                "name": "Old Name"
             });
 
             // Skip exact multi-agent cases where an outer AgentFile or ClaudeAttach above
             // 103 becomes the selected conversation itself (tested individually below).
-            let pure_lower = !has_agent_file_101
-                && !has_agent_file_102
-                && !has_attach_101
-                && !has_attach_102;
+            let pure_lower =
+                !has_agent_file_101 && !has_agent_file_102 && !has_attach_101 && !has_attach_102;
 
             if pure_lower {
                 let save_tab = run_save(false)["workspaces"][0]["tabs"][0].clone();
@@ -1543,10 +1558,18 @@ fn ancestry_table_as_data_for_window_save_and_move() {
                         assert_eq!(save_tab["session_name"], "Old Name", "{tag} save name");
                         assert_eq!(move_tab["claude_session_id"], "old-id", "{tag} move id");
                         assert_eq!(move_tab["session_name"], "Old Name", "{tag} move name");
+                        // No outer Claude exists: when no session file is unreadable, the
+                        // scanner reports `Gone` (`None`); when an unreadable file sits in
+                        // the tree, it returns `Unknown` and keeps the previous slot (`old-id`).
+                        let has_unreadable_file = matches!(
+                            pair,
+                            Some((Node::UnreadableFile, _)) | Some((_, Node::UnreadableFile))
+                        );
+                        let expected_win = has_unreadable_file.then_some("old-id");
                         assert_eq!(
                             win_val.as_ref().map(|i| i.id.as_str()),
-                            Some("old-id"),
-                            "{tag} win id"
+                            expected_win,
+                            "{tag} win skipped inner claude"
                         );
                     }
                     Kind::UnknownStable | Kind::UnknownTransient => {

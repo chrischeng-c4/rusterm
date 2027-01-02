@@ -424,9 +424,22 @@ pub(crate) fn detect_trees_for_move(
     .map(|found| found.into_iter().map(|(det, _)| det).collect())
 }
 
+/// What kind of unknown-ancestry result a scan saw for one tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScanUnknown {
+    /// Not an unknown-ancestry result (either decided, or another `NotNow`
+    /// reason such as a missing transcript, unsure move, unreadable file, or
+    /// raced process that must be tried again on every pass).
+    None,
+    /// Unknown ancestry that stays so until a process, file, or output changes.
+    StableAncestry,
+    /// Unknown ancestry that may pass (allowed one early retry before remembering).
+    TransientAncestry,
+}
+
 /// Like [`detect_trees`], also reporting whether an `Unknown` result comes
-/// from unreadable ancestry (stable until a process, file, or output changes)
-/// rather than a transient pass failure.
+/// from unreadable ancestry (stable or transient) rather than another `NotNow`
+/// reason.
 #[cfg(not(test))]
 pub(crate) fn detect_trees_for_scan(
     shell_pids: &[u32],
@@ -434,7 +447,7 @@ pub(crate) fn detect_trees_for_scan(
     children: &Children,
     args: impl Fn(u32) -> Vec<String>,
     transcripts: &mut Transcripts,
-) -> Option<Vec<(Detection, bool)>> {
+) -> Option<Vec<(Detection, ScanUnknown)>> {
     detect_trees_with_lookup_scan(
         shell_pids,
         folder,
@@ -454,7 +467,7 @@ pub(crate) fn detect_trees_for_scan_with_names(
     args: impl Fn(u32) -> Vec<String>,
     names: impl Fn(u32) -> Option<Vec<u8>>,
     transcripts: &mut Transcripts,
-) -> Option<Vec<(Detection, bool)>> {
+) -> Option<Vec<(Detection, ScanUnknown)>> {
     detect_trees_with_lookup_scan(
         shell_pids,
         folder,
@@ -494,7 +507,7 @@ fn detect_trees_with_lookup_scan(
     names: impl Fn(u32) -> Option<Vec<u8>>,
     on_unknown: OnUnknown,
     transcripts: &mut Transcripts,
-) -> Option<Vec<(Detection, bool)>> {
+) -> Option<Vec<(Detection, ScanUnknown)>> {
     let nothing = folder.is_empty();
     if !nothing && !children.read {
         return None;
@@ -504,9 +517,9 @@ fn detect_trees_with_lookup_scan(
             .iter()
             .map(|&shell| {
                 if shell == 0 || folder.unreadable {
-                    (Detection::Unknown, false)
+                    (Detection::Unknown, ScanUnknown::None)
                 } else if nothing {
-                    (Detection::Gone, false)
+                    (Detection::Gone, ScanUnknown::None)
                 } else {
                     detect_in_table(
                         folder,
@@ -1247,38 +1260,79 @@ fn classify_inner(
     let Some(ancestors) = children.ancestors_up_to(shell, pid) else {
         return Inner::UnknownStable;
     };
+    let mut unknown: Option<Inner> = None;
+    let mark_unknown = |slot: &mut Option<Inner>, next: Inner| {
+        if !matches!(*slot, Some(Inner::UnknownTransient)) {
+            *slot = Some(next);
+        }
+    };
     for ancestor in ancestors {
         match folder.files.get(&ancestor) {
-            Some(Err(())) => return Inner::UnknownStable,
-            Some(Ok(Some(file))) if !file.spare => {
-                let Some(start) = (folder.starts)(ancestor) else {
-                    return Inner::UnknownTransient;
-                };
-                match file.fits(start) {
+            Some(Err(())) => mark_unknown(&mut unknown, Inner::UnknownStable),
+            Some(Ok(Some(file))) if !file.spare => match (folder.starts)(ancestor) {
+                None => mark_unknown(&mut unknown, Inner::UnknownTransient),
+                Some(start) => match file.fits(start) {
                     Some(true) => return Inner::Yes,
                     Some(false) => {}
-                    None => return Inner::UnknownTransient,
-                }
-            }
+                    None => mark_unknown(&mut unknown, Inner::UnknownTransient),
+                },
+            },
             None | Some(Ok(_)) => {}
-        }
-        let Some(proc_name) = names(ancestor) else {
-            return Inner::UnknownStable;
-        };
-        if is_agent_process_name(&proc_name) {
-            return Inner::Yes;
         }
         let anc_args = args(ancestor);
         if attached_to(&anc_args).is_some() {
             return Inner::Yes;
         }
-        // A `claude` ancestor with no session file whose arguments could not
-        // be read once may be `claude attach` (which writes no session file).
-        if anc_args.is_empty() && proc_name == b"claude" {
-            return Inner::UnknownTransient;
+        match names(ancestor) {
+            None => mark_unknown(&mut unknown, Inner::UnknownStable),
+            Some(proc_name) => {
+                if is_agent_process_name(&proc_name) {
+                    return Inner::Yes;
+                }
+                // A `claude` ancestor with no session file whose arguments could not
+                // be read once may be `claude attach` (which writes no session file).
+                if anc_args.is_empty() && proc_name == b"claude" {
+                    mark_unknown(&mut unknown, Inner::UnknownTransient);
+                }
+            }
         }
     }
-    Inner::No
+    unknown.unwrap_or(Inner::No)
+}
+
+enum AncestryUse {
+    Skip,
+    Use { inner: bool },
+    Unknown(ScanUnknown),
+}
+
+/// Single decision table for both a `claude` with a session file and a
+/// `claude attach` candidate.
+fn check_ancestry(
+    ancestry: Ancestry<'_>,
+    pid: u32,
+    folder: &Folder,
+    args: &dyn Fn(u32) -> Vec<String>,
+) -> AncestryUse {
+    let Some((shell, children, names, on_unknown)) = ancestry else {
+        return AncestryUse::Use { inner: false };
+    };
+    match (
+        classify_inner(shell, pid, children, folder, args, names),
+        on_unknown,
+    ) {
+        (Inner::Yes, _) => AncestryUse::Skip,
+        (Inner::No, _) => AncestryUse::Use { inner: false },
+        (Inner::UnknownStable, OnUnknown::Keep) => {
+            AncestryUse::Unknown(ScanUnknown::StableAncestry)
+        }
+        (Inner::UnknownTransient, OnUnknown::Keep) => {
+            AncestryUse::Unknown(ScanUnknown::TransientAncestry)
+        }
+        (Inner::UnknownStable | Inner::UnknownTransient, OnUnknown::Take) => {
+            AncestryUse::Use { inner: true }
+        }
+    }
 }
 
 fn is_agent_process_name(name: &[u8]) -> bool {
@@ -1310,9 +1364,9 @@ fn detect_in_table(
     names: &dyn Fn(u32) -> Option<Vec<u8>>,
     on_unknown: OnUnknown,
     transcripts: &mut Transcripts,
-) -> (Detection, bool) {
+) -> (Detection, ScanUnknown) {
     let wrote = |pid, file: &SessionFile| folder.wrote(pid, file);
-    let (detection, _, stable_unknown) = detect_if_with_pid(
+    let (detection, _, unknown) = detect_if_with_pid(
         folder,
         tree,
         args,
@@ -1320,7 +1374,7 @@ fn detect_in_table(
         &wrote,
         Some((shell, children, names, on_unknown)),
     );
-    (detection, stable_unknown)
+    (detection, unknown)
 }
 
 type Ancestry<'a> = Option<(
@@ -1352,7 +1406,7 @@ fn detect_if_with_pid(
     transcripts: &mut Transcripts,
     wrote: &dyn Fn(u32, &SessionFile) -> bool,
     ancestry: Ancestry<'_>,
-) -> (Detection, Option<u32>, bool) {
+) -> (Detection, Option<u32>, ScanUnknown) {
     let mut candidates: Vec<((u64, usize), u32, &SessionFile)> = Vec::new();
     let mut helpers = Vec::new();
     let mut unreadable = false;
@@ -1370,44 +1424,41 @@ fn detect_if_with_pid(
         }
     }
     candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-    let mut own: Option<(u32, &SessionFile, Option<String>)> = None;
+    let mut own: Option<(u32, &SessionFile, Option<String>, bool)> = None;
     for (_, pid, file) in candidates {
         let resumed = opened_session(&args(pid));
         // After its arguments, so that these are of the same process.
         if !wrote(pid, file) {
-            return (Detection::Unknown, None, false);
+            return (Detection::Unknown, None, ScanUnknown::None);
         }
-        if let Some((shell, children, names, on_unknown)) = ancestry {
-            match (
-                classify_inner(shell, pid, children, folder, args, names),
-                on_unknown,
-            ) {
-                (Inner::Yes, _) => continue,
-                (Inner::No, _)
-                | (Inner::UnknownStable | Inner::UnknownTransient, OnUnknown::Take) => {}
-                (Inner::UnknownStable, OnUnknown::Keep) => return (Detection::Unknown, None, true),
-                (Inner::UnknownTransient, OnUnknown::Keep) => {
-                    return (Detection::Unknown, None, false);
-                }
-            }
-        }
-        own = Some((pid, file, resumed));
+        let inner = match check_ancestry(ancestry, pid, folder, args) {
+            AncestryUse::Skip => continue,
+            AncestryUse::Use { inner } => inner,
+            AncestryUse::Unknown(kind) => return (Detection::Unknown, None, kind),
+        };
+        own = Some((pid, file, resumed, inner));
         break;
     }
-    if let Some((pid, file, resumed)) = own {
+    if let Some((pid, file, resumed, inner)) = own {
         let found = |info: ClaudeSessionInfo| {
             (
                 Detection::Found(ClaudeSessionInfo {
                     resumed: resumed.clone(),
-                    inner: false,
+                    inner,
                     ..info
                 }),
                 Some(pid),
-                false,
+                ScanUnknown::None,
             )
         };
         let parked = file.parked.as_deref();
-        let unsure = || (Detection::Unsure(Some(file.info.clone())), None, false);
+        let unsure = || {
+            (
+                Detection::Unsure(Some(file.info.clone())),
+                None,
+                ScanUnknown::None,
+            )
+        };
         let Some(chain) = transcripts.moves(&folder.projects, &file.info.id, parked.is_some())
         else {
             return unsure();
@@ -1431,30 +1482,19 @@ fn detect_if_with_pid(
         };
     }
     // A terminal attached to a job writes no file of its own.
-    let mut attached: Option<(u32, Target)> = None;
+    let mut attached: Option<(u32, Target, bool)> = None;
     for &pid in tree.iter().filter(|pid| !folder.files.contains_key(pid)) {
         if let Some(target) = attached_to(&args(pid)) {
-            if let Some((shell, children, names, on_unknown)) = ancestry {
-                match (
-                    classify_inner(shell, pid, children, folder, args, names),
-                    on_unknown,
-                ) {
-                    (Inner::Yes, _) => continue,
-                    (Inner::No, _)
-                    | (Inner::UnknownStable | Inner::UnknownTransient, OnUnknown::Take) => {}
-                    (Inner::UnknownStable, OnUnknown::Keep) => {
-                        return (Detection::Unknown, None, true);
-                    }
-                    (Inner::UnknownTransient, OnUnknown::Keep) => {
-                        return (Detection::Unknown, None, false);
-                    }
-                }
-            }
-            attached = Some((pid, target));
+            let inner = match check_ancestry(ancestry, pid, folder, args) {
+                AncestryUse::Skip => continue,
+                AncestryUse::Use { inner } => inner,
+                AncestryUse::Unknown(kind) => return (Detection::Unknown, None, kind),
+            };
+            attached = Some((pid, target, inner));
             break;
         }
     }
-    if let Some((pid, target)) = attached {
+    if let Some((pid, target, inner)) = attached {
         let job = folder
             .jobs()
             .filter(|job| match &target {
@@ -1464,16 +1504,26 @@ fn detect_if_with_pid(
             .filter(|job| transcripts.place(&folder.projects, &job.info.id).is_some())
             .max_by_key(|job| job.started_at);
         let chain = job.and_then(|job| transcripts.moves(&folder.projects, &job.info.id, true));
-        return chain.map_or((Detection::Unsure(None), None, false), |chain| {
-            (Detection::Found(end_of(folder, &chain)), Some(pid), false)
-        });
+        return chain.map_or(
+            (Detection::Unsure(None), None, ScanUnknown::None),
+            |chain| {
+                (
+                    Detection::Found(ClaudeSessionInfo {
+                        inner,
+                        ..end_of(folder, &chain)
+                    }),
+                    Some(pid),
+                    ScanUnknown::None,
+                )
+            },
+        );
     }
     if unreadable {
-        (Detection::Unknown, None, false)
+        (Detection::Unknown, None, ScanUnknown::None)
     } else if helpers.is_empty() {
-        (Detection::Gone, None, false)
+        (Detection::Gone, None, ScanUnknown::None)
     } else {
-        (Detection::Helpers(helpers), None, false)
+        (Detection::Helpers(helpers), None, ScanUnknown::None)
     }
 }
 

@@ -792,7 +792,7 @@ fn claude_attach_with_unreadable_args_keeps_saved_id() {
         301 => Some(b"claude".to_vec()),
         _ => None,
     };
-    let (det, stable_unknown) = detect_trees_for_scan_with_names(
+    let (det, unknown) = detect_trees_for_scan_with_names(
         &[300],
         &folder,
         &children,
@@ -807,9 +807,10 @@ fn claude_attach_with_unreadable_args_keeps_saved_id() {
         Detection::Unknown,
         "claude ancestor with unreadable args may be claude attach"
     );
-    assert!(
-        !stable_unknown,
-        "unreadable args should retry on the next pass"
+    assert_eq!(
+        unknown,
+        ScanUnknown::TransientAncestry,
+        "unreadable args should retry once before remembering"
     );
 
     // 2. Once args come back readable as `claude attach aaaa`, the attached job wins.
@@ -825,7 +826,7 @@ fn claude_attach_with_unreadable_args_keeps_saved_id() {
     // 3. Same when `exec claude` replaced shell PID 300 and args are unreadable once.
     let exec_edges = vec![(300, 1), (302, 300), (111, 1)];
     let exec_children = Children::of(&exec_edges);
-    let (exec_det, exec_stable) = detect_trees_for_scan_with_names(
+    let (exec_det, exec_unknown) = detect_trees_for_scan_with_names(
         &[300],
         &folder,
         &exec_children,
@@ -840,7 +841,7 @@ fn claude_attach_with_unreadable_args_keeps_saved_id() {
         Detection::Unknown,
         "exec claude with unreadable args may be exec claude attach"
     );
-    assert!(!exec_stable);
+    assert_eq!(exec_unknown, ScanUnknown::TransientAncestry);
 
     fs::remove_dir_all(&root).unwrap();
 }

@@ -4035,10 +4035,7 @@ mod tests {
 
     #[test]
     fn move_in_unknown_ancestry_takes_id_but_keeps_name_and_owner() {
-        let dir = std::env::temp_dir().join(format!(
-            "rusterm-move-point1-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("rusterm-move-point1-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let sessions_dir = dir.join("sessions");
         fs::create_dir_all(&sessions_dir).unwrap();
@@ -4117,20 +4114,16 @@ mod tests {
             tab["claude_name"],
             serde_json::json!({
                 "conversation": "conv-a",
-                "name": "named-old",
-                "source": "given"
+                "name": "named-old"
             }),
-            "unknown ancestry must keep name owner on conv-a"
+            "unknown ancestry must keep name owner on conv-a (source omitted for Given)"
         );
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn move_in_outer_agent_past_unreadable_middle_keeps_outer_and_excludes_inner() {
-        let dir = std::env::temp_dir().join(format!(
-            "rusterm-move-point2-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("rusterm-move-point2-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let sessions_dir = dir.join("sessions");
         fs::create_dir_all(&sessions_dir).unwrap();
