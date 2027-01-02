@@ -1228,29 +1228,30 @@ fn wt_new_fails_when_caller_lookup_fails_and_keeps_workspace_from_env() {
                     let _ = writeln!(s, "{}", json!({"id": id, "ok": true, "result": {}}));
                     break;
                 }
-                "workspace.list" => json!({
-                    "id": id,
-                    "ok": true,
-                    "result": {
-                        "workspaces": [
-                            { "index": 0, "name": "api", "folder": repo_for_mock, "selected": true, "worktree_layout": "grouped" },
-                            { "index": 1, "name": "service", "folder": repo_for_mock, "selected": false, "worktree_layout": "grouped" }
-                        ]
-                    }
-                }),
-                "tab.list" => {
+                "workspace.list" => {
                     if fail_flag.load(Ordering::Relaxed) {
-                        json!({ "id": id, "ok": false, "error": "tab list unavailable" })
+                        json!({ "id": id, "ok": false, "error": "workspace list unavailable" })
                     } else {
                         json!({
                             "id": id,
                             "ok": true,
                             "result": {
-                                "tabs": [{ "session_id": 42, "workspace": "service" }]
+                                "caller_workspace": {
+                                    "index": 1,
+                                    "name": "service",
+                                    "folder": repo_for_mock,
+                                    "selected": false,
+                                    "worktree_layout": "grouped"
+                                },
+                                "workspaces": [
+                                    { "index": 0, "name": "api", "folder": repo_for_mock, "selected": true, "worktree_layout": "grouped" },
+                                    { "index": 1, "name": "service", "folder": repo_for_mock, "selected": false, "worktree_layout": "grouped" }
+                                ]
                             }
                         })
                     }
                 }
+                "tab.list" => json!({ "id": id, "ok": true, "result": { "tabs": [] } }),
                 "tab.open" => {
                     seen_clone.lock().unwrap().push(req["params"].clone());
                     json!({
@@ -1393,4 +1394,235 @@ fn settings_dialog_tracks_workspace_key_across_sort_reorder_and_close() {
         Path::new(alpha["folder"].as_str().unwrap()),
         fs::canonicalize(&f_alpha).unwrap()
     );
+}
+
+#[test]
+fn wt_new_uses_single_workspace_list_answer_and_never_reads_name_as_index() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::Mutex;
+
+    let dir = Scratch::new("uw-single-list");
+    let repo_wrong = dir.folder("wrong");
+    let repo_right = dir.folder("right");
+    for repo in [&repo_wrong, &repo_right] {
+        let out = Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &dir.0)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        fs::write(repo.join("README.md"), "probe\n").unwrap();
+        for args in [
+            vec!["add", "README.md"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        ] {
+            let out = Command::new("git")
+                .args(&args)
+                .current_dir(repo)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", &dir.0)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+    }
+
+    let sock = PathBuf::from(format!("/tmp/rt-uw-single-{}.sock", std::process::id()));
+    let _ = fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).unwrap();
+    let seen_methods = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let seen_clone = Arc::clone(&seen_methods);
+    let wrong_for_mock = repo_wrong.clone();
+    let right_for_mock = repo_right.clone();
+    let include_caller_ws = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let include_flag = Arc::clone(&include_caller_ws);
+
+    let server = std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let method = req["method"].as_str().unwrap_or_default().to_owned();
+            let id = req["id"].clone();
+            if method == "__stop" {
+                let mut s = stream;
+                let _ = writeln!(s, "{}", json!({"id": id, "ok": true, "result": {}}));
+                break;
+            }
+            seen_clone
+                .lock()
+                .unwrap()
+                .push((method.clone(), req["params"].clone()));
+            let resp = match method.as_str() {
+                "workspace.list" => {
+                    let mut result = json!({
+                        "workspaces": [
+                            { "index": 0, "name": "wrong", "folder": wrong_for_mock, "selected": true, "worktree_layout": "grouped" },
+                            { "index": 1, "name": "0", "folder": right_for_mock, "selected": false, "worktree_layout": "grouped" }
+                        ]
+                    });
+                    if include_flag.load(Ordering::Relaxed) {
+                        result["caller_workspace"] = json!({
+                            "index": 1,
+                            "name": "0",
+                            "folder": right_for_mock,
+                            "selected": false,
+                            "worktree_layout": "grouped"
+                        });
+                    }
+                    json!({ "id": id, "ok": true, "result": result })
+                }
+                "tab.list" => json!({ "id": id, "ok": true, "result": { "tabs": [] } }),
+                "tab.open" => {
+                    json!({ "id": id, "ok": false, "error": "stop after capturing tab.open" })
+                }
+                other => json!({ "id": id, "ok": false, "error": format!("unexpected {other}") }),
+            };
+            let mut s = stream;
+            let _ = writeln!(s, "{resp}");
+        }
+    });
+
+    // Sub-case 1: single `workspace.list` answer gives workspace "0" (index 1, repo_right).
+    let _out = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .alone()
+        .args(["wt", "new", "probe-zero", "--agent", "agy", "--json"])
+        .current_dir(&repo_right)
+        .env("RUSTERM_SOCKET", &sock)
+        .env("RUSTERM_TAB_SOCKET", &sock)
+        .env("RUSTERM_SESSION_ID", "42")
+        .env("RUSTERM_PROFILE_ID", "default")
+        .env("RUSTERM_WORKSPACE", "old-name")
+        .env("HOME", &dir.0)
+        .output()
+        .unwrap();
+    let seen = seen_methods.lock().unwrap().clone();
+    assert_eq!(seen[0].0, "workspace.list");
+    assert_eq!(seen[0].1["workspace_from_env"], json!(true));
+    assert_eq!(
+        seen[1].0, "tab.list",
+        "must not make a separate tab.list before git checks for caller lookup: {seen:?}"
+    );
+    let open = seen
+        .iter()
+        .find(|(m, _)| m == "tab.open")
+        .map(|(_, p)| p)
+        .expect("expected tab.open");
+    assert_eq!(open["workspace_from_env"], json!(true));
+    assert!(
+        open["cwd"]
+            .as_str()
+            .unwrap()
+            .contains("right-wt/probe-zero"),
+        "picked wrong repository: {open}"
+    );
+    assert!(!wrong_for_mock_exists(&repo_wrong, "probe-zero"));
+
+    // Sub-case 2: if `workspace.list` omits `caller_workspace`, fail cleanly with no git work.
+    seen_methods.lock().unwrap().clear();
+    include_caller_ws.store(false, Ordering::Relaxed);
+    let out2 = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .alone()
+        .args(["wt", "new", "probe-missing", "--agent", "agy", "--json"])
+        .current_dir(&repo_right)
+        .env("RUSTERM_SOCKET", &sock)
+        .env("RUSTERM_TAB_SOCKET", &sock)
+        .env("RUSTERM_SESSION_ID", "42")
+        .env("RUSTERM_PROFILE_ID", "default")
+        .env("RUSTERM_WORKSPACE", "0")
+        .env("HOME", &dir.0)
+        .output()
+        .unwrap();
+    assert!(!out2.status.success());
+    assert!(!repo_right
+        .parent()
+        .unwrap()
+        .join("right-wt/probe-missing")
+        .exists());
+
+    let _ = send_request(&sock, "__stop", json!({}));
+    server.join().unwrap();
+    let _ = fs::remove_file(&sock);
+}
+
+fn wrong_for_mock_exists(repo_wrong: &Path, name: &str) -> bool {
+    repo_wrong
+        .parent()
+        .unwrap()
+        .join(format!("wrong-wt/{name}"))
+        .exists()
+}
+
+#[test]
+fn incomplete_caller_identity_is_refused_and_external_shell_still_works() {
+    let dir = Scratch::new("uw-incomplete-id");
+    let f_alpha = dir.folder("alpha");
+    let mut win = ControlWin::open("uw-incomplete-id", None);
+    win.rpc(
+        "workspace.create",
+        json!({ "folder": f_alpha, "name": "alpha" }),
+    );
+    let ctl_sock = win.socket.to_string_lossy().into_owned();
+
+    // Missing RUSTERM_PROFILE_ID while RUSTERM_TAB_SOCKET matches this window.
+    let out_no_profile = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .alone()
+        .args(["ws", "update", "--auto-nudge", "on", "--json"])
+        .env("RUSTERM_SOCKET", &ctl_sock)
+        .env("RUSTERM_TAB_SOCKET", &ctl_sock)
+        .env("RUSTERM_SESSION_ID", "42")
+        .env("RUSTERM_WORKSPACE", "alpha")
+        .env("HOME", &dir.0)
+        .output()
+        .unwrap();
+    assert!(!out_no_profile.status.success());
+    let err_no_profile = String::from_utf8_lossy(&out_no_profile.stderr);
+    assert!(
+        err_no_profile.contains("RUSTERM_PROFILE_ID"),
+        "expected missing RUSTERM_PROFILE_ID error, got: {err_no_profile}"
+    );
+
+    // Missing RUSTERM_SESSION_ID while RUSTERM_TAB_SOCKET matches this window.
+    let out_no_session = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .alone()
+        .args(["ws", "update", "--auto-nudge", "on", "--json"])
+        .env("RUSTERM_SOCKET", &ctl_sock)
+        .env("RUSTERM_TAB_SOCKET", &ctl_sock)
+        .env("RUSTERM_PROFILE_ID", "default")
+        .env("RUSTERM_WORKSPACE", "alpha")
+        .env("HOME", &dir.0)
+        .output()
+        .unwrap();
+    assert!(!out_no_session.status.success());
+    let err_no_session = String::from_utf8_lossy(&out_no_session.stderr);
+    assert!(
+        err_no_session.contains("RUSTERM_SESSION_ID"),
+        "expected missing RUSTERM_SESSION_ID error, got: {err_no_session}"
+    );
+
+    // External shell (no RUSTERM_TAB_SOCKET) still works as before.
+    let ext = win.run_cli(
+        &["ws", "update", "--auto-nudge", "on", "--json"],
+        &[
+            ("RUSTERM_WORKSPACE", "alpha"),
+            ("HOME", dir.0.to_str().unwrap()),
+        ],
+        None,
+    );
+    assert_eq!(ext["name"], "alpha");
+    assert_eq!(ext["auto_nudge"], "on");
 }

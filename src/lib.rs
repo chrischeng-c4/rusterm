@@ -270,6 +270,50 @@ pub(crate) fn is_tab_owner(target: &Path, var: &str) -> bool {
     }
 }
 
+/// Resolves the calling tab identity for a request sent to `socket`.
+///
+/// - External shell (`RUSTERM_TAB_SOCKET` belongs to another window, or all
+///   three tab variables are unset): returns `Ok(None)`.
+/// - Calling tab with complete identity: returns `Ok(Some((session_id, profile_id)))`.
+/// - Incomplete calling tab identity (missing `RUSTERM_SESSION_ID` and/or
+///   `RUSTERM_PROFILE_ID`, or invalid session ID): returns `Err` naming what is
+///   missing so commands refuse before any RPC or Git work (`#561`).
+pub(crate) fn caller_identity(socket: &Path) -> Result<Option<(u64, String)>, String> {
+    if !is_tab_owner(socket, crate::names::var!("TAB_SOCKET")) {
+        return Ok(None);
+    }
+    let has_tab_socket =
+        std::env::var_os(crate::names::var!("TAB_SOCKET")).is_some_and(|v| !v.is_empty());
+    let session = std::env::var(crate::names::var!("SESSION_ID"))
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let profile = std::env::var(crate::names::var!("PROFILE_ID"))
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    if !has_tab_socket && session.is_none() && profile.is_none() {
+        return Ok(None);
+    }
+    match (session, profile) {
+        (Some(id), Some(profile)) => {
+            let id = id.parse::<u64>().map_err(|_| "Invalid calling session")?;
+            Ok(Some((id, profile)))
+        }
+        (None, Some(_)) => Err(format!(
+            "incomplete calling tab identity: missing {}",
+            crate::names::var!("SESSION_ID")
+        )),
+        (Some(_), None) => Err(format!(
+            "incomplete calling tab identity: missing {}",
+            crate::names::var!("PROFILE_ID")
+        )),
+        (None, None) => Err(format!(
+            "incomplete calling tab identity: missing {} and {}",
+            crate::names::var!("SESSION_ID"),
+            crate::names::var!("PROFILE_ID")
+        )),
+    }
+}
+
 pub type SessionId = u64;
 use daemon::{DaemonLayout, DaemonStatus, DaemonTabLayout, DaemonWorkspaceLayout};
 use daemon_client::DaemonClient;
@@ -7613,7 +7657,7 @@ fn answer_control(
             Ok(shared.0.with(|h| describe_profile(h)))
         }
         "config.auto_nudge" => rpc_config_auto_nudge(shared, sessions, params),
-        "workspace.list" => rpc_workspace_list(shared.0),
+        "workspace.list" => rpc_workspace_list(shared.0, params),
         "workspace.select" => rpc_workspace_select(shared, sessions, params),
         "workspace.pin" => rpc_workspace_pin(shared, sessions, params),
         "workspace.move" => rpc_workspace_move(shared, sessions, params),
@@ -8106,17 +8150,38 @@ pub(crate) fn expand_dir_path(
         .map_err(|err| format!("cannot resolve {}: {err}", expanded.display()))
 }
 
-fn rpc_workspace_list(state: ReadSignal<Rusterm>) -> Result<serde_json::Value, String> {
-    let (workspace_sort, workspaces) = state.with(|rusterm| {
+fn rpc_workspace_list(
+    state: ReadSignal<Rusterm>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let (workspace_sort, workspaces, caller_workspace) = state.with(|rusterm| {
+        let caller_workspace = if params
+            .get("workspace_from_env")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            let idx = resolve_request_workspace_index(rusterm, params)?;
+            workspace_info_json(rusterm, idx)
+        } else {
+            None
+        };
         let workspaces: Vec<serde_json::Value> = (0..rusterm.workspaces.len())
             .filter_map(|i| workspace_info_json(rusterm, i))
             .collect();
-        (rusterm.workspace_sort.as_str(), workspaces)
-    });
-    Ok(serde_json::json!({
+        Ok::<_, String>((
+            rusterm.workspace_sort.as_str(),
+            workspaces,
+            caller_workspace,
+        ))
+    })?;
+    let mut out = serde_json::json!({
         "workspace_sort": workspace_sort,
         "workspaces": workspaces,
-    }))
+    });
+    if let Some(ws) = caller_workspace {
+        out["caller_workspace"] = ws;
+    }
+    Ok(out)
 }
 
 fn requested_layout(

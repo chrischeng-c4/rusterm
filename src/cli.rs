@@ -62,16 +62,10 @@ pub(crate) fn add_caller(socket: &Path, params: &mut Value) -> Result<(), String
         // Session scope comes from the client process, not MCP arguments.
         obj.remove("_caller");
         // Another instance must treat this tab as an external client.
-        let owned = crate::is_tab_owner(socket, crate::names::var!("TAB_SOCKET"));
-        if let (true, Ok(profile), Ok(id)) = (
-            owned,
-            std::env::var(crate::names::var!("PROFILE_ID")),
-            std::env::var(crate::names::var!("SESSION_ID")),
-        ) {
-            let id = id.parse::<u64>().map_err(|_| "Invalid calling session")?;
+        if let Some((id, profile)) = crate::caller_identity(socket)? {
             obj.insert(
                 "_caller".into(),
-                json!({"session_id":id,"profile_id":profile}),
+                json!({"session_id": id, "profile_id": profile}),
             );
         }
     }

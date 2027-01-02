@@ -133,7 +133,7 @@ On start, after both `reattach_from_daemon` and `restored` have built the full w
 3. Apply the renames and flush `workspaces.json` (reverting in memory if flushing fails).
 4. Clear `"pending"` and rewrite `names-changed.json`.
 
-If `workspaces.json` is not writable or left alone, no workspace is renamed and an error is written to `stderr`. When a pending workspace entry is reconciled on the next start, it is cleared only if its `new` name is present in that profile; stale pending entries (for example after a failed flush or manual rename) are dropped. If a flush times out, memory reverts to the old names while `names-changed.json` keeps `pending: true`; if the queued flush still lands on disk afterwards, the next start verifies the new names and clears `pending`. When there are no faults and no pending entries, no file is written.
+If `workspaces.json` is not writable or left alone, no workspace is renamed and an error is written to `stderr`. While a workspace entry is pending, it also records `pending_workspace_tabs` (the workspace's tab IDs) so the next start clears `pending` only when that same workspace holds `new`; doubtful pending entries (without proof or whose `new` name was taken by another workspace) are dropped, and `pending_workspace_tabs` is removed once finalized. If a flush times out, memory reverts to the old names while `names-changed.json` keeps `pending: true`; if the queued flush still lands on disk afterwards, the next start verifies the new names and clears `pending`. When there are no faults and no pending entries, no file is written.
 
 `names-changed.json` format (version `1`):
 

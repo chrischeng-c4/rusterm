@@ -213,6 +213,11 @@ pub(crate) struct NameChange {
     /// True until the renamed state has been flushed to `workspaces.json`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pending: bool,
+    /// Stable tab IDs of the workspace being renamed while `pending` is true,
+    /// used on restart to prove `new` belongs to that same workspace rather
+    /// than another workspace that took the name later. Cleared once finalized.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_workspace_tabs: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +313,7 @@ pub(crate) fn plan_workspace_repairs(rusterm: &Rusterm) -> Vec<((usize, usize), 
                     new: new_name,
                     why,
                     pending: true,
+                    pending_workspace_tabs: ws.sessions.iter().map(|s| s.tab_id.clone()).collect(),
                 },
             ));
         }
@@ -392,7 +398,11 @@ fn same_change(a: &NameChange, b: &NameChange) -> bool {
 fn merge_changes(existing: &mut Vec<NameChange>, incoming: &[NameChange]) {
     for item in incoming {
         if let Some(prev) = existing.iter_mut().find(|e| same_change(e, item)) {
-            prev.pending = prev.pending || item.pending;
+            if item.pending {
+                prev.pending = true;
+                prev.pending_workspace_tabs
+                    .clone_from(&item.pending_workspace_tabs);
+            }
         } else {
             existing.push(item.clone());
         }
@@ -404,32 +414,45 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     store::replace(path, &bytes)
 }
 
-fn workspace_has_name(rusterm: &Rusterm, profile_name: &str, ws_name: &str) -> bool {
+fn workspace_matches_pending(rusterm: &Rusterm, change: &NameChange) -> bool {
+    if change.pending_workspace_tabs.is_empty() {
+        return false;
+    }
     rusterm
         .profiles
         .iter()
-        .filter(|desk| desk.profile.name == profile_name)
-        .any(|desk| desk.workspaces.iter().any(|ws| ws.name == ws_name))
+        .filter(|desk| desk.profile.name == change.profile)
+        .any(|desk| {
+            desk.workspaces.iter().any(|ws| {
+                ws.name == change.new
+                    && ws
+                        .sessions
+                        .iter()
+                        .any(|s| change.pending_workspace_tabs.contains(&s.tab_id))
+            })
+        })
 }
 
 /// Verifies pending entries against the current window state before clearing
-/// them: a pending workspace rename whose `new` name is not present (e.g. a
-/// failed flush or manual rename before the next start) is dropped so
-/// `names-changed.json` never reports a change that did not stay. Non-workspace
-/// pending entries are left untouched for step 2b.
+/// them: a pending workspace rename is kept only when its `new` name exists in
+/// that profile **and** still holds one of the recorded `pending_workspace_tabs`.
+/// Doubtful entries (missing proof or taken by a different workspace) are
+/// dropped so `names-changed.json` never claims a rename that did not stay.
+/// Non-workspace pending entries are left untouched for step 2b.
 fn reconcile_pending_entries(changes: &mut Vec<NameChange>, rusterm: &Rusterm) {
     changes.retain(|c| {
         if !c.pending {
             return true;
         }
         match c.kind {
-            ChangeKind::Workspace => workspace_has_name(rusterm, &c.profile, &c.new),
+            ChangeKind::Workspace => workspace_matches_pending(rusterm, c),
             ChangeKind::Tab => true,
         }
     });
     for c in changes.iter_mut() {
         if c.pending && c.kind == ChangeKind::Workspace {
             c.pending = false;
+            c.pending_workspace_tabs.clear();
         }
     }
 }
@@ -559,9 +582,12 @@ fn apply_first_start_repair_with(
         return Err(err);
     }
 
-    // Step 4: clear `pending` in `names-changed.json`.
+    // Step 4: clear `pending` (and internal proof field) in `names-changed.json`.
     for c in &mut existing.changes {
-        c.pending = false;
+        if c.kind == ChangeKind::Workspace {
+            c.pending = false;
+            c.pending_workspace_tabs.clear();
+        }
     }
     if let Err(err) =
         hook("before_clear_pending").and_then(|()| write_json_atomic(&changed_path, &existing))
@@ -863,8 +889,11 @@ mod tests {
         let dir = Dir::new("stale-pending");
         let file = dir.0.join("workspaces.json");
         // User renamed the duplicate by hand to "manual" before this start,
-        // while "real-2" actually landed.
-        let mut app = Rusterm::new(vec![ws("dup"), ws("manual"), ws("real"), ws("real-2")]);
+        // while "real-2" actually landed with its recorded tab id.
+        let mut real_tab = Session::new("~", None, Program::Shell, Status::Idle);
+        real_tab.tab_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned();
+        let real_ws = Workspace::new("real-2", vec![real_tab]);
+        let mut app = Rusterm::new(vec![ws("dup"), ws("manual"), ws("real"), real_ws]);
         store::write(&file, &app.saved()).unwrap();
         let saver = Saver::new(file.clone(), Some(app.saved())).unwrap();
         let pending_list = NamesChangedFile {
@@ -878,6 +907,7 @@ mod tests {
                     new: "dup-2".to_owned(),
                     why: ChangeReason::Taken,
                     pending: true,
+                    pending_workspace_tabs: vec!["bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_owned()],
                 },
                 NameChange {
                     kind: ChangeKind::Workspace,
@@ -887,6 +917,7 @@ mod tests {
                     new: "real-2".to_owned(),
                     why: ChangeReason::Taken,
                     pending: true,
+                    pending_workspace_tabs: vec!["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned()],
                 },
                 NameChange {
                     kind: ChangeKind::Tab,
@@ -896,6 +927,7 @@ mod tests {
                     new: "real:x".to_owned(),
                     why: ChangeReason::Taken,
                     pending: true,
+                    pending_workspace_tabs: Vec::new(),
                 },
             ],
         };
@@ -906,10 +938,11 @@ mod tests {
 
         let (changed, corrupt) = load_changed_file(&names_changed_path(&file)).unwrap();
         assert!(!corrupt);
-        // Stale `dup -> dup-2` dropped; real `real -> real-2` cleared; tab left pending.
+        // Stale `dup -> dup-2` dropped; real `real -> real-2` cleared (and proof removed); tab left pending.
         assert_eq!(changed.changes.len(), 2, "{changed:?}");
         assert_eq!(changed.changes[0].new, "real-2");
         assert!(!changed.changes[0].pending);
+        assert!(changed.changes[0].pending_workspace_tabs.is_empty());
         assert_eq!(changed.changes[1].kind, ChangeKind::Tab);
         assert!(changed.changes[1].pending);
     }
@@ -1086,5 +1119,65 @@ mod tests {
             }
         }
         drop(saver);
+    }
+
+    #[test]
+    fn pending_entry_with_new_name_taken_by_another_workspace_or_no_proof_is_dropped() {
+        let dir = Dir::new("pending-proof");
+        let file = dir.0.join("workspaces.json");
+        let mut t1 = Session::new("a", None, Program::Shell, Status::Idle);
+        t1.tab_id = "11111111-1111-4111-8111-111111111111".to_owned();
+        let mut t_other = Session::new("b", None, Program::Shell, Status::Idle);
+        t_other.tab_id = "22222222-2222-4222-8222-222222222222".to_owned();
+        let mut app = Rusterm::new(vec![
+            Workspace::new("dup", vec![t1]),
+            Workspace::new("dup-2", vec![t_other]),
+        ]);
+        store::write(&file, &app.saved()).unwrap();
+        let saver = Saver::new(file.clone(), Some(app.saved())).unwrap();
+
+        // A pending entry for `dup -> dup-2` without matching tab proof must
+        // be dropped even though a different workspace now has the name `dup-2`.
+        let list = json_pending_list(&[
+            serde_json::json!({
+                "kind": "workspace",
+                "profile": "Default",
+                "old": "dup",
+                "new": "dup-2",
+                "why": "taken",
+                "pending": true,
+                "pending_workspace_tabs": ["11111111-1111-4111-8111-111111111111"]
+            }),
+            serde_json::json!({
+                "kind": "workspace",
+                "profile": "Default",
+                "old": "old",
+                "new": "dup-2",
+                "why": "taken",
+                "pending": true
+            }),
+        ]);
+        fs::write(
+            names_changed_path(&file),
+            serde_json::to_vec(&list).unwrap(),
+        )
+        .unwrap();
+
+        apply_first_start_repair(&mut app, Some(&file), Some(&saver));
+        drop(saver);
+
+        let (after, corrupt) = load_changed_file(&names_changed_path(&file)).unwrap();
+        assert!(!corrupt);
+        assert!(
+            after.changes.is_empty(),
+            "doubtful pending entries must be dropped: {after:?}"
+        );
+    }
+
+    fn json_pending_list(entries: &[serde_json::Value]) -> serde_json::Value {
+        serde_json::json!({
+            "version": CHANGED_VERSION,
+            "changes": entries,
+        })
     }
 }

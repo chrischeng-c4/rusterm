@@ -959,38 +959,58 @@ pub(crate) fn start(
         }
         params
     };
-    let workspaces = ask(&env.socket, "workspace.list", pin(json!({})), patience)?;
-    let tab_owned = crate::is_tab_owner(&env.socket, crate::names::var!("TAB_SOCKET"));
-    let from_caller = request.workspace_from_env && tab_owned;
-    let caller_ws = if from_caller {
-        let sid_raw = std::env::var(crate::names::var!("SESSION_ID")).map_err(|_| {
-            "cannot verify calling tab workspace: missing RUSTERM_SESSION_ID".to_owned()
-        })?;
-        let sid = sid_raw.parse::<u64>().map_err(|_| {
-            format!("cannot verify calling tab workspace: invalid RUSTERM_SESSION_ID {sid_raw:?}")
-        })?;
-        let tabs = ask(&env.socket, "tab.list", pin(json!({})), patience).map_err(|failed| {
-            failed.explained(|why| format!("cannot verify calling tab #{sid} workspace: {why}"))
-        })?;
-        let ws_name = tabs["tabs"]
-            .as_array()
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|t| t["session_id"].as_u64() == Some(sid))
-                    .and_then(|t| t["workspace"].as_str())
-                    .filter(|s| !s.is_empty())
-            })
-            .ok_or_else(|| {
-                format!("cannot verify calling tab #{sid} workspace: tab not found in tab.list")
-            })?;
-        Some(ws_name.to_owned())
+    let caller_id = if request.workspace_from_env {
+        crate::caller_identity(&env.socket)?
     } else {
         None
     };
-    let workspace = workspace(
-        &workspaces,
-        caller_ws.as_deref().or(request.workspace.as_deref()),
-    )?;
+    let from_caller = caller_id.is_some();
+    let workspace = if let Some((sid, _)) = caller_id {
+        // Ask the window once so workspace name, folder and layout come from
+        // the same atomic read. Never parse the returned name as an index.
+        let listed = ask(
+            &env.socket,
+            "workspace.list",
+            pin(json!({ "workspace_from_env": true })),
+            patience,
+        )
+        .map_err(|failed| {
+            failed.explained(|why| format!("cannot verify calling tab #{sid} workspace: {why}"))
+        })?;
+        let entry = listed
+            .get("caller_workspace")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| {
+                format!(
+                    "cannot verify calling tab #{sid} workspace: window did not return caller_workspace"
+                )
+            })?;
+        let name = entry["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!("cannot verify calling tab #{sid} workspace: missing workspace name")
+            })?
+            .to_owned();
+        let folder = entry["folder"]
+            .as_str()
+            .ok_or_else(|| format!("workspace {name:?} has no folder"))?;
+        let layout = entry["worktree_layout"]
+            .as_str()
+            .map(discover::WorktreeLayout::parse)
+            .transpose()?
+            .unwrap_or(discover::WorktreeLayout::Grouped);
+        Workspace {
+            selector: json!(name),
+            name,
+            folder: fs::canonicalize(folder)
+                .map_err(|err| format!("folder {folder} is not accessible: {err}"))?,
+            layout,
+        }
+    } else {
+        let workspaces = ask(&env.socket, "workspace.list", pin(json!({})), patience)?;
+        workspace(&workspaces, request.workspace.as_deref())?
+    };
     let repo = repository(&env.cwd, &workspace, &request.name)?;
     let in_repo = |why: String| format!("{why}\nRepository: {}", repo.display());
 
