@@ -171,6 +171,9 @@ pub(crate) enum ScanOutcome {
     Unavailable,
 }
 
+#[cfg(test)]
+type Names = Arc<dyn Fn(u32) -> Option<Vec<u8>> + Send + Sync>;
+
 /// The tabs to look at, and the walk that serves them.
 pub(crate) struct Scanner {
     targets: Mutex<Vec<Target>>,
@@ -180,6 +183,8 @@ pub(crate) struct Scanner {
     table: Table,
     /// When the process with an id started.
     starts: Starts,
+    #[cfg(test)]
+    names: Mutex<Names>,
     walks: AtomicUsize,
     #[cfg(test)]
     pass_threads: Mutex<Vec<std::thread::ThreadId>>,
@@ -203,6 +208,8 @@ impl Scanner {
             shells,
             table,
             starts: claude_session::starts(),
+            #[cfg(test)]
+            names: Mutex::new(Arc::new(claude_session::process_name)),
             walks: AtomicUsize::new(0),
             #[cfg(test)]
             pass_threads: Mutex::default(),
@@ -216,6 +223,11 @@ impl Scanner {
     #[cfg(test)]
     pub(crate) fn set_dir(&self, dir: PathBuf) {
         *self.dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_names(&self, names: Names) {
+        *self.names.lock().unwrap_or_else(PoisonError::into_inner) = names;
     }
 
     /// Adds a tab of the default profile. The scanner forgets it once its slot
@@ -491,14 +503,35 @@ impl Scanner {
             };
             // Without a process table no tab is changed, as the window would not
             // be told of it. The next pass tries again.
-            let found = claude_session::detect_trees(
+            #[cfg(test)]
+            let found = {
+                let names = Arc::clone(&self.names.lock().unwrap_or_else(PoisonError::into_inner));
+                claude_session::detect_trees_for_scan_with_names(
+                    &pids,
+                    &folder,
+                    children,
+                    claude_session::process_args,
+                    |pid| names(pid),
+                    &mut state.transcripts,
+                )?
+            };
+            #[cfg(not(test))]
+            let found = claude_session::detect_trees_for_scan(
                 &pids,
                 &folder,
                 children,
                 claude_session::process_args,
                 &mut state.transcripts,
             )?;
-            found_all.extend(running.into_iter().zip(found.into_iter().map(Says::from)));
+            found_all.extend(running.into_iter().zip(found.into_iter().map(
+                |(det, stable_unknown)| {
+                    if stable_unknown {
+                        Says::Nothing
+                    } else {
+                        Says::from(det)
+                    }
+                },
+            )));
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return None;
@@ -1293,6 +1326,10 @@ mod tests {
     pub(super) fn scanner_for(dir: &std::path::Path, shells: Shells) -> Scanner {
         let scanner = Scanner::new(shells, three_trees());
         scanner.set_dir(dir.to_path_buf());
+        scanner.set_names(Arc::new(|pid| {
+            claude_session::process_name(pid)
+                .or_else(|| matches!(pid, 100 | 200 | 300).then(|| b"zsh".to_vec()))
+        }));
         scanner
     }
 
@@ -1554,6 +1591,9 @@ mod tests {
         })
         .unwrap();
         lp.scanner().set_dir(dir.clone());
+        lp.scanner().set_names(Arc::new(|pid| {
+            claude_session::process_name(pid).or_else(|| (pid == 100).then(|| b"zsh".to_vec()))
+        }));
         let a = slot(None);
         lp.scanner().register(1, Arc::clone(&a));
         // No request at all.
@@ -1710,6 +1750,9 @@ mod tests {
         })
         .unwrap();
         lp.scanner().set_dir(dir.clone());
+        lp.scanner().set_names(Arc::new(|pid| {
+            claude_session::process_name(pid).or_else(|| (pid == 100).then(|| b"zsh".to_vec()))
+        }));
         let a = slot(None);
         lp.scanner().register(1, Arc::clone(&a));
         lp.request();
@@ -1778,6 +1821,24 @@ mod tests {
         use crate::daemon::DaemonStatus;
         use serde_json::{json, Value};
         use std::path::Path;
+
+        fn save_ids(
+            status: &DaemonStatus,
+            file: &Path,
+            default_dir: &Path,
+            table: Table,
+        ) -> Result<Vec<String>, String> {
+            let mut names = HashMap::new();
+            for s in &status.sessions {
+                if let Some(pid) = s.pid {
+                    names.insert(pid, b"zsh".to_vec());
+                }
+            }
+            claude_session::set_test_process_names(Some(names));
+            let res = super::save_ids(status, file, default_dir, table);
+            claude_session::set_test_process_names(None);
+            res
+        }
 
         /// A session as protocol 1 reports it: no tab id and no binding.
         fn session(id: u64, pid: u32, folder: &str) -> Value {
@@ -1921,6 +1982,11 @@ mod tests {
                 ],
                 Some(layout(&[("/p", 1), ("/q", 2), ("/r", 3)])),
             );
+            let mut names = HashMap::new();
+            for pid in [100, 200, 300] {
+                names.insert(pid, b"zsh".to_vec());
+            }
+            claude_session::set_test_process_names(Some(names));
             let missing = save_ids_at(
                 &status,
                 &file,
@@ -1931,6 +1997,7 @@ mod tests {
                 // Only the third can be asked.
                 Arc::new(|pid| (pid == 301).then_some(0)),
             );
+            claude_session::set_test_process_names(None);
             assert_eq!(missing, Ok(vec!["fix it".to_owned()]));
             let tabs = tabs(&file);
             assert_eq!(tabs[0]["claude_session_id"], "sess-kept");

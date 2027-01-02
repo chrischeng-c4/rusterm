@@ -119,7 +119,13 @@ fn inner_claude_under_claude_code_agy_and_codex() {
             ),
         ],
     );
-    let found = detect_one(&dir, 100, vec![(100, 1), (101, 100), (102, 101)], &[], &[]);
+    let found = detect_one(
+        &dir,
+        100,
+        vec![(100, 1), (101, 100), (102, 101)],
+        &[(100, "zsh")],
+        &[],
+    );
     // #558: outer Claude Code is found even while an inner one runs.
     assert_eq!(found_id(&found), "outer");
     assert!(!is_inner_flag(&found), "outer claude kept while inner runs");
@@ -229,7 +235,7 @@ fn not_inner_cases_of_rule_7() {
         ],
     );
     // Direct child of shell.
-    let found = detect_one(&dir, 100, vec![(100, 1), (101, 100)], &[], &[]);
+    let found = detect_one(&dir, 100, vec![(100, 1), (101, 100)], &[(100, "zsh")], &[]);
     assert!(!is_inner_flag(&found), "direct in shell");
 
     // Started by a script (`bash`) or `make`.
@@ -238,24 +244,30 @@ fn not_inner_cases_of_rule_7() {
             &dir,
             100,
             vec![(100, 1), (200, 100), (101, 200)],
-            &[(200, wrapper)],
+            &[(100, "zsh"), (200, wrapper)],
             &[],
         );
         assert!(!is_inner_flag(&found), "behind {wrapper}");
     }
 
     // Second claude after the first has ended (only second in table).
-    let found = detect_one(&dir, 100, vec![(100, 1), (102, 100)], &[], &[]);
+    let found = detect_one(&dir, 100, vec![(100, 1), (102, 100)], &[(100, "zsh")], &[]);
     assert_eq!(found_id(&found), "second");
     assert!(!is_inner_flag(&found), "after first ended");
 
     // Second claude after the first was stopped with Ctrl+Z (both children of shell).
-    let found = detect_one(&dir, 100, vec![(100, 1), (101, 100), (102, 100)], &[], &[]);
+    let found = detect_one(
+        &dir,
+        100,
+        vec![(100, 1), (101, 100), (102, 100)],
+        &[(100, "zsh")],
+        &[],
+    );
     assert_eq!(found_id(&found), "second");
     assert!(!is_inner_flag(&found), "after first stopped with Ctrl+Z");
 
     // Started in a tab after its agy has ended (agy not in tree).
-    let found = detect_one(&dir, 100, vec![(100, 1), (102, 100)], &[], &[]);
+    let found = detect_one(&dir, 100, vec![(100, 1), (102, 100)], &[(100, "zsh")], &[]);
     assert!(!is_inner_flag(&found), "after agy ended");
     fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 
@@ -274,7 +286,7 @@ fn not_inner_cases_of_rule_7() {
         &dir,
         300,
         vec![(300, 1), (301, 300), (111, 1)],
-        &[(301, "claude")],
+        &[(300, "zsh"), (301, "claude")],
         &[(301, &["/x/bin/claude", "attach", "aaaa"])],
     );
     assert_eq!(found_id(&found), "bg-a");
@@ -376,7 +388,7 @@ fn unreadable_way_up_keeps_name_unchanged_rule_8() {
         &folder,
         300_200,
         vec![(300_200, 1), (300_201, 300_200), (300_202, 300_201)],
-        &[(300_201, "bash")],
+        &[(300_200, "zsh"), (300_201, "bash")],
         &[],
     );
     assert!(!is_inner_flag(&found), "stale file on bash ancestor");
@@ -455,20 +467,28 @@ fn ancestors_are_only_asked_when_an_interactive_claude_is_found_rule_9() {
     );
     fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 
-    // Interactive claude directly under shell -> 0 queries.
+    // Interactive claude directly under shell -> checks only shell pid 100
+    // (in case `exec agy`, `exec codex`, or `exec claude attach` replaced it).
     let dir = claude_folder(
         "cost-direct",
         &[(101, r#"{"sessionId":"own","startedAt":100}"#)],
     );
     let folder = Folder::load(&dir);
     assert_eq!(
-        run(&[100], &folder, vec![(100, 1), (101, 100)], &[], &[]),
-        Vec::<u32>::new(),
+        run(
+            &[100],
+            &folder,
+            vec![(100, 1), (101, 100)],
+            &[(100, "zsh")],
+            &[],
+        ),
+        vec![100],
         "direct child of shell"
     );
     fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 
-    // Interactive claude directly under interactive claude -> 0 name queries (seen in folder.files).
+    // Interactive claude directly under interactive claude: inner 102 stops at 101
+    // (seen in folder.files), and outer 101 checks shell pid 100 once.
     let dir = claude_folder(
         "cost-claude-parent",
         &[
@@ -482,10 +502,10 @@ fn ancestors_are_only_asked_when_an_interactive_claude_is_found_rule_9() {
             &[100],
             &folder,
             vec![(100, 1), (101, 100), (102, 101)],
-            &[],
+            &[(100, "zsh")],
             &[],
         ),
-        Vec::<u32>::new(),
+        vec![100],
         "direct claude parent"
     );
     fs::remove_dir_all(dir.parent().unwrap()).unwrap();
@@ -542,11 +562,12 @@ fn shown_under_and_pid_of_session_skip_inner_claude() {
     let children = Children::of(&edges);
     let tree = children.under(100);
     // `shown_under` (used by `for_process_tree_in`) returns outer, not inner.
-    assert_eq!(
-        shown_under(&folder, 100, &edges).map(|i| i.id),
-        Some("outer".to_owned())
-    );
+    set_test_process_names(Some(HashMap::from([(100, b"zsh".to_vec())])));
+    let seen = shown_under(&folder, 100, &edges).map(|i| i.id);
+    set_test_process_names(None);
+    assert_eq!(seen, Some("outer".to_owned()));
     // `pid_of_session_in_table` (used by `pid_of_session`) returns 101 for outer and None for inner.
+    let shell_names = |pid: u32| (pid == 100).then(|| b"zsh".to_vec());
     assert_eq!(
         pid_of_session_in_table(
             &folder,
@@ -554,7 +575,7 @@ fn shown_under_and_pid_of_session_skip_inner_claude() {
             &children,
             &tree,
             &|_| Vec::new(),
-            &|_| None,
+            &shell_names,
             "outer"
         ),
         Some(101)
@@ -566,7 +587,7 @@ fn shown_under_and_pid_of_session_skip_inner_claude() {
             &children,
             &tree,
             &|_| Vec::new(),
-            &|_| None,
+            &shell_names,
             "inner"
         ),
         None

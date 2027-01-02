@@ -564,7 +564,7 @@ fn outer_claude_rename_counts_immediately_while_inner_runs() {
         source: claude_session::NameSource::Given,
     });
     let mut win = Rusterm::new(vec![Workspace::new("ws", vec![s])]);
-    let det = detect_with(&sessions_dir, 100, edges.clone(), &[]);
+    let det = detect_with(&sessions_dir, 100, edges.clone(), &[(100, "zsh")]);
     let Says::Has(Some(found)) = Says::from(det) else {
         panic!("expected outer session while inner runs");
     };
@@ -592,7 +592,7 @@ fn outer_claude_rename_counts_immediately_while_inner_runs() {
         }),
         edges,
         vec![],
-        &[],
+        &[(100, "zsh")],
         false,
     );
     assert_eq!(res, Ok(Vec::new()));
@@ -630,7 +630,7 @@ fn waiting_conversations_are_unchanged_by_inner_claude() {
             s.own_waits = val;
         }
         let mut win = Rusterm::new(vec![Workspace::new("ws", vec![s])]);
-        let det = detect_with(&sessions_dir, 100, while_edges.clone(), &[]);
+        let det = detect_with(&sessions_dir, 100, while_edges.clone(), &[(100, "zsh")]);
         let Says::Has(c) = Says::from(det) else {
             panic!("expected Has");
         };
@@ -773,7 +773,7 @@ fn inner_claude_attach_is_ignored_while_outer_attach_still_works() {
         &folder,
         || vec![(300, 1), (303, 300), (111, 1)],
         args,
-        |_| None,
+        |pid| (pid == 300).then(|| b"zsh".to_vec()),
         &mut Transcripts::default(),
     )
     .and_then(|mut v| v.pop())
@@ -816,7 +816,7 @@ fn already_saved_inner_id_is_not_deleted_and_own_claude_recovers_it() {
         json!({ "tab_id": "t1", "folder": "/p", "claude_session_id": "sess-inner" }),
         vec![(100, 1), (101, 100), (102, 101)],
         vec![],
-        &[],
+        &[(100, "zsh")],
         false,
     );
     assert_eq!(res, Ok(Vec::new()));
@@ -876,7 +876,7 @@ fn inner_claude_does_not_steal_another_tabs_conversation() {
         }
     }))
     .unwrap();
-    let _names = ProcessNamesGuard::set(&[(101, "agy")]);
+    let _names = ProcessNamesGuard::set(&[(101, "agy"), (200, "zsh")]);
     let res = save_ids_at(
         &status,
         &file,
