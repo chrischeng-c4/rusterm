@@ -12,6 +12,7 @@
 - [System & Per-Session Agent Tree Metrics](docs/system-metrics.md)（零子行程 macOS 核心資源取樣與遙測面板）
 - [Tab Inspector](docs/inspector.md)（分頁右側 Inspector 的技術文件與設計：狀態、資料來源、後台資料契約、`Start Claude` 命名規則、還原與測試對照）
 - [Ember bridge](docs/ember-bridge.md)（本機 agent session 透過 Ember 接任務的設計；2026-12-20 核准，排在 0.7.0 之後實作）
+- [Agent mailbox](docs/agent-mailbox.md)（不同 profile、不同工具的 agent 在這台 Mac 上互相傳訊的設計；草稿，尚未核准，預計在 0.8.1 之後）
 
 ## 查看版本
 
