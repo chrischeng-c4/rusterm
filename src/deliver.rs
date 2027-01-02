@@ -225,11 +225,7 @@ impl Handover {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(crate) fn may_write_with_proc(
-        &self,
-        now: &Now,
-        current: Option<ProcessId>,
-    ) -> Option<Why> {
+    pub(crate) fn may_write_with_proc(&self, now: &Now, current: Option<ProcessId>) -> Option<Why> {
         if now.exit.is_some() {
             return Some(Why::Ended);
         }
@@ -336,11 +332,7 @@ impl TurnGuard {
             .and_then(|h| h.check_recipient(current))
     }
 
-    pub(crate) fn may_write_with_proc(
-        &self,
-        now: &Now,
-        current: Option<ProcessId>,
-    ) -> Option<Why> {
+    pub(crate) fn may_write_with_proc(&self, now: &Now, current: Option<ProcessId>) -> Option<Why> {
         if let Some(h) = &self.handover {
             return h.may_write_with_proc(now, current);
         }

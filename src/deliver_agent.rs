@@ -252,6 +252,7 @@ pub(super) fn has_box(agent: &Agent, now: &Now) -> bool {
 ///      `status.job` to exist and equal `front_job`;
 ///    - when not `strict` (normal `For::Anyone`), keep `main`'s behavior and
 ///      allow it as long as report and box are valid.
+///
 /// Distinguishes definitely ended / mismatched foreground processes (`Why::Ended`)
 /// from temporarily unreadable ones (`Why::Slow`, rule 1 / review 4 point 5).
 pub(super) fn check_front_agent(

@@ -476,14 +476,15 @@ impl Shared {
                 // right when this message gets its turn in the input queue.
                 let answer = if message.guard.has_check() {
                     match tab.look() {
-                        Ok(now) => match message.guard.may_write_with_proc(&now, tab.front_process())
-                        {
-                            Some(why) => Answer::Not {
-                                why,
-                                stashed: false,
-                            },
-                            None => try_now(&mut tab, &message),
-                        },
+                        Ok(now) => {
+                            match message.guard.may_write_with_proc(&now, tab.front_process()) {
+                                Some(why) => Answer::Not {
+                                    why,
+                                    stashed: false,
+                                },
+                                None => try_now(&mut tab, &message),
+                            }
+                        }
                         Err(error) => {
                             let gone = self.given_up(tab.course)
                                 || crate::window_transport::daemon_gone(&error);

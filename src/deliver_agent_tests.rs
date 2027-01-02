@@ -609,11 +609,7 @@ fn codex_front_rules_refuse_shell_unknown_and_wrong_agent_but_allow_other() {
         } else {
             Why::Ended
         };
-        assert_eq!(
-            try_now(&mut tab, &message),
-            not(expected_why),
-            "{front:?}"
-        );
+        assert_eq!(try_now(&mut tab, &message), not(expected_why), "{front:?}");
         assert!(tab.writes.is_empty(), "{front:?}: {:?}", tab.writes);
     }
 

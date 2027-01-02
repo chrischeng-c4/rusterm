@@ -11677,8 +11677,15 @@ mod no_claude_tests {
             let _ = held.recv();
         }));
         let call = control::Call::default();
-        let post =
-            Post::start_for(&live, "echo PWNED", true, false, deliver::For::Claude, &call).unwrap();
+        let post = Post::start_for(
+            &live,
+            "echo PWNED",
+            true,
+            false,
+            deliver::For::Claude,
+            &call,
+        )
+        .unwrap();
         // While input is held, the unreported agent ends and only the shell remains.
         drop(go);
         let message = Message {
