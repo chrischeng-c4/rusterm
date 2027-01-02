@@ -5199,3 +5199,95 @@ fn watcher_exit_race_does_not_strand_new_message() {
         r.sync_turn_over_watcher(&sessions);
     });
 }
+
+#[test]
+fn handover_that_already_saw_running_then_idle_does_not_wait_30s() {
+    let now = Instant::now();
+    let m1 = sample(1, "tab-fast-turn", Some(1), "one");
+    let m2 = sample(2, "tab-fast-turn", Some(1), "two");
+    let mut q = MsgQueue::default();
+    q.enqueue(m1).unwrap();
+    q.enqueue(m2).unwrap();
+
+    let idle = idle_claude();
+    let running = TabState {
+        status: Status::Running,
+        ..idle
+    };
+    let running_over = TabState {
+        status: Status::Running,
+        turn_over: true,
+        ..idle
+    };
+
+    // Move m1 to Phase::HandingOver.
+    let saved = start_next(&mut q, "tab-fast-turn", idle, now).unwrap();
+    assert_eq!(saved.id, 1);
+    assert!(matches!(
+        q.tabs.get("tab-fast-turn").unwrap().phase,
+        Phase::HandingOver(_)
+    ));
+
+    // A background handover still in (Running, turn_over=true) must NOT count as
+    // having seen the new turn start.
+    q.apply_event("tab-fast-turn", StepEvent::Tick, running_over, now);
+
+    // Real program / queue_560 interleaving: Running then Idle arrives BEFORE
+    // StepEvent::Delivered is processed.
+    q.apply_event("tab-fast-turn", StepEvent::Tick, running, now);
+    q.apply_event("tab-fast-turn", StepEvent::Tick, idle, now);
+
+    q.apply_event(
+        "tab-fast-turn",
+        StepEvent::Delivered {
+            msg_id: 1,
+            delivered: true,
+            retryable: false,
+            unclear: false,
+            reason: None,
+            to_session_id: Some(10),
+            reply_json: serde_json::json!({ "status": "delivered" }),
+        },
+        idle,
+        now,
+    );
+    let phase = &q.tabs.get("tab-fast-turn").unwrap().phase;
+    assert_eq!(
+        *phase,
+        Phase::Ready,
+        "after seeing Running then Idle during HandingOver, Delivered must not stall in AwaitStart for 30 s"
+    );
+    let front = q.tabs.get("tab-fast-turn").unwrap().messages.front();
+    assert!(phase_is_due(phase, front, idle, now));
+
+    // Safety check: if HandingOver only saw (Running, turn_over=true), Delivered
+    // while still (Running, turn_over=true) must NOT jump straight to Ready.
+    let mut q2 = MsgQueue::default();
+    q2.enqueue(sample(10, "tab-bg-fast", Some(1), "one"))
+        .unwrap();
+    q2.enqueue(sample(11, "tab-bg-fast", Some(1), "two"))
+        .unwrap();
+    let _ = start_next(&mut q2, "tab-bg-fast", running_over, now).unwrap();
+    q2.apply_event("tab-bg-fast", StepEvent::Tick, running_over, now);
+    q2.apply_event(
+        "tab-bg-fast",
+        StepEvent::Delivered {
+            msg_id: 10,
+            delivered: true,
+            retryable: false,
+            unclear: false,
+            reason: None,
+            to_session_id: Some(10),
+            reply_json: serde_json::json!({ "status": "delivered" }),
+        },
+        running_over,
+        now,
+    );
+    assert!(
+        matches!(
+            q2.tabs.get("tab-bg-fast").unwrap().phase,
+            Phase::AwaitStart { .. }
+        ),
+        "background handover that only saw turn_over=true must stay in AwaitStart"
+    );
+}
