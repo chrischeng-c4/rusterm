@@ -4,7 +4,7 @@
 
 ## 怎麼發版
 
-1. `Cargo.toml` 的版本、`rush.pair` 的標籤與 commit 都已更新並合併到 `main`，CI 通過。改到這些檔案的 PR 標為 ready 時就會先打包一次 DMG。
+1. `Cargo.toml` 的版本、`rush.pair` 的標籤與 commit 都已更新並合併到 `main`，而且在該 commit 上跑過完整的 clippy 與測試（`./scripts/check-local.sh` 或 `gh workflow run ci --ref main`，見 [ci.md](ci.md)）。
 2. 在那個 commit 建立標籤 `v<版本>` 並推送。
 3. workflow `dmg` 建置、打包、檢查，然後建立**草稿** release，附上 `Rusterm-<版本>-arm64.dmg` 與 `.sha256`。
 4. 使用者在草稿補上更新內容，然後發佈。workflow 不會發佈。
@@ -43,17 +43,14 @@
 
     gh workflow run dmg --ref main
 
-## 三種觸發方式
+## 兩種觸發方式
 
 | 觸發 | 建置與檢查 | artifact | 草稿 release |
 | --- | --- | --- | --- |
 | 標籤 `v*` | 有 | 有 | 有 |
 | 手動（分支） | 有 | 有 | 沒有 |
-| PR，只在改到打包相關檔案且不是草稿時 | 有 | 有 | 沒有，也沒有寫入權限 |
 
-PR 觸發的理由：`workflow_dispatch` 要等檔案進了 `main` 才能用，所以合併前只能靠 PR 執行來驗證。之後也保留，因為打包腳本或配對一改，就會在打標籤之前看到 DMG 是否還做得出來。
-
-草稿 PR 不打包，因為 macOS runner 很少（見 [ci.md](ci.md)）。標為 ready 時才執行。草稿需要時可以手動執行：`gh workflow run dmg --ref <分支>`。
+DMG workflow 不再由 pull request 觸發（見 [ci.md](ci.md)）。需要驗證打包改動時，手動執行：`gh workflow run dmg --ref <分支>`。
 
 ## 步驟與檢查
 
