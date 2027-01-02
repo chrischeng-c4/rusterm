@@ -723,38 +723,59 @@ const EVENTS: [&str; 4] = ["pull_request", "push", "workflow_dispatch", ""];
 const DRAFTS: [&str; 3] = ["true", "false", ""];
 const ANSWERS: [&str; 4] = ["yes", "no", "", "Yes"];
 const RESULTS: [&str; 5] = ["success", "failure", "cancelled", "skipped", ""];
+const STATUSES: [&str; 5] = ["success", "failure", "pending", "error", ""];
 
 /// The rule of docs/ci.md, written a second time on purpose.
-fn should_pass(facts: [&str; 7]) -> bool {
-    let [event, draft, documents, linux, files, lint, tests] = facts;
+fn should_pass(facts: [&str; 8]) -> bool {
+    let [event, draft, documents, linux, files, lint, tests, local_checks] = facts;
     if linux != "success" || files != "success" {
         return false;
     }
-    let ran = lint == "success" && tests == "success";
-    let good = |result: &str| result == "success" || result == "skipped";
-    let may_skip = event == "pull_request" && (draft == "true" || documents == "yes");
-    ran || (may_skip && good(lint) && good(tests))
+    let ok_or_skipped = |result: &str| result == "success" || result == "skipped";
+    match event {
+        "workflow_dispatch" => lint == "success" && tests == "success",
+        "push" => ok_or_skipped(lint) && ok_or_skipped(tests),
+        "pull_request" => {
+            ok_or_skipped(lint)
+                && ok_or_skipped(tests)
+                && (draft == "true" || documents == "yes" || local_checks == "success")
+        }
+        _ => false,
+    }
 }
 
 #[test]
 fn the_gate_is_right_for_every_combination() {
-    // All in one shell: a process for each of the 30000 would take minutes.
+    // All in one shell: a process for each combination would take minutes.
+    // Split into (1) every combination of event/draft/docs/lint/tests/status
+    // with linux=success & files=success, and (2) every (linux, files) pair
+    // across every event and representative passing shapes.
     let quoted = |values: &[&str]| {
         let all: Vec<_> = values.iter().map(|value| format!("'{value}'")).collect();
         all.join(" ")
     };
     let results = quoted(&RESULTS);
+    let statuses = quoted(&STATUSES);
     let script = format!(
         "source \"$1\" || exit 9
+        LINUX=success; FILES=success
         for EVENT in {}; do for DRAFT in {}; do for DOCUMENTS in {}; do
-        for LINUX in {results}; do for FILES in {results}; do
-        for LINT in {results}; do for TESTS in {results}; do
+        for LINT in {results}; do for TESTS in {results}; do for LOCAL_CHECKS in {statuses}; do
             if gate_passes; then word=pass; else word=fail; fi
-            echo \"$EVENT,$DRAFT,$DOCUMENTS,$LINUX,$FILES,$LINT,$TESTS,$word\"
-        done; done; done; done; done; done; done",
+            echo \"$EVENT,$DRAFT,$DOCUMENTS,$LINUX,$FILES,$LINT,$TESTS,$LOCAL_CHECKS,$word\"
+        done; done; done; done; done; done
+        for EVENT in {}; do
+        for shape in 'false,no,success,success,success' 'false,no,skipped,skipped,success' 'true,no,skipped,skipped,'; do
+            IFS=, read -r DRAFT DOCUMENTS LINT TESTS LOCAL_CHECKS <<<\"$shape\"
+            for LINUX in {results}; do for FILES in {results}; do
+                if gate_passes; then word=pass; else word=fail; fi
+                echo \"$EVENT,$DRAFT,$DOCUMENTS,$LINUX,$FILES,$LINT,$TESTS,$LOCAL_CHECKS,$word\"
+            done; done
+        done; done",
         quoted(&EVENTS),
         quoted(&DRAFTS),
         quoted(&ANSWERS),
+        quoted(&EVENTS),
     );
     let output = Command::new("/bin/bash")
         .args(["-c", &script, "test"])
@@ -763,23 +784,38 @@ fn the_gate_is_right_for_every_combination() {
         .unwrap();
     assert!(output.status.success(), "{}", text(&output));
     let mut seen = 0;
-    let mut passed = 0;
     for line in String::from_utf8(output.stdout).unwrap().lines() {
         let parts: Vec<&str> = line.split(',').collect();
-        let facts: [&str; 7] = parts[..7].try_into().unwrap();
+        let facts: [&str; 8] = parts[..8].try_into().unwrap();
         let wanted = if should_pass(facts) { "pass" } else { "fail" };
-        assert_eq!(parts[7], wanted, "{facts:?}");
+        assert_eq!(parts[8], wanted, "{facts:?}");
         seen += 1;
-        passed += u32::from(wanted == "pass");
     }
-    assert_eq!(seen, 4 * 3 * 4 * 5 * 5 * 5 * 5);
-    // Everything succeeded: 4 * 3 * 4. A draft with each answer: 3 more ways of
-    // skipping. No draft (`false` or no value) and "yes": the same 3.
-    assert_eq!(passed, 48 + 4 * 3 + 2 * 3);
+    assert_eq!(seen, 4 * 3 * 4 * 5 * 5 * 5 + 4 * 3 * 5 * 5);
 }
 
-/// The script as the workflow starts it.
-fn gate(facts: &[(&str, &str)]) -> Output {
+/// The script as the workflow starts it, with a stand-in `gh` on `PATH`.
+fn gate_with_gh(facts: &[(&str, &str)], status_reply: &str, gh_exit: i32) -> (Output, String) {
+    let dir = Scratch::new("gate-gh");
+    let gh_log = dir.0.join("gh.log");
+    let gh = dir.0.join("gh");
+    let body = format!(
+        "#!/bin/bash\n\
+         echo \"$*\" >> \"$FAKE_GH_LOG\"\n\
+         if [[ \"$FAKE_GH_EXIT\" != 0 ]]; then exit \"$FAKE_GH_EXIT\"; fi\n\
+         printf '%s\\n' \"$FAKE_GH_REPLY\"\n"
+    );
+    fs::write(&gh, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!(
+        "{}:{}",
+        dir.0.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     let mut command = Command::new(root().join("scripts/ci-gate.sh"));
     for name in [
         "EVENT",
@@ -789,24 +825,113 @@ fn gate(facts: &[(&str, &str)]) -> Output {
         "FILES",
         "LINT",
         "TESTS",
+        "HEAD_SHA",
+        "GH_REPO",
+        "GH_TOKEN",
+        "LOCAL_CHECKS",
     ] {
         command.env_remove(name);
     }
-    command.envs(facts.iter().copied()).output().unwrap()
+    let output = command
+        .env("PATH", path)
+        .env("FAKE_GH_LOG", &gh_log)
+        .env("FAKE_GH_EXIT", gh_exit.to_string())
+        .env("FAKE_GH_REPLY", status_reply)
+        .envs(facts.iter().copied())
+        .output()
+        .unwrap();
+    let calls = fs::read_to_string(&gh_log).unwrap_or_default();
+    (output, calls)
 }
 
 #[test]
 fn the_gate_fails_by_its_exit_code_and_says_every_result() {
-    let good = [
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let ready_pr = [
         ("EVENT", "pull_request"),
         ("DRAFT", "false"),
         ("DOCUMENTS", "no"),
         ("LINUX", "success"),
         ("FILES", "success"),
+        ("LINT", "skipped"),
+        ("TESTS", "skipped"),
+        ("HEAD_SHA", head),
+        ("GH_REPO", "owner/repo"),
+        ("GH_TOKEN", "token"),
+    ];
+
+    // Ready PR passes with local-checks=success and queries the PR head SHA.
+    let (output, calls) = gate_with_gh(&ready_pr, "success", 0);
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(
+        calls.contains(&format!("repos/owner/repo/commits/{head}/status")),
+        "gh calls: {calls}"
+    );
+
+    // Ready PR fails when local-checks is missing, failure, pending, error, or gh fails.
+    for (reply, code, label) in [
+        ("", 0, "missing"),
+        ("failure", 0, "failure"),
+        ("pending", 0, "pending"),
+        ("error", 0, "error"),
+        ("success", 1, "no-answer"),
+    ] {
+        let (output, _) = gate_with_gh(&ready_pr, reply, code);
+        assert!(!output.status.success(), "{label}: {}", text(&output));
+        assert!(
+            text(&output).contains("./scripts/check-local.sh"),
+            "{label}: {}",
+            text(&output)
+        );
+    }
+
+    // Missing HEAD_SHA on a ready non-doc PR fails.
+    let mut no_sha = ready_pr.to_vec();
+    no_sha.retain(|(k, _)| *k != "HEAD_SHA");
+    let (output, _) = gate_with_gh(&no_sha, "success", 0);
+    assert!(!output.status.success(), "{}", text(&output));
+
+    // A pre-set LOCAL_CHECKS env var does not bypass GitHub query on a ready PR.
+    let mut spoofed = ready_pr.to_vec();
+    spoofed.push(("LOCAL_CHECKS", "success"));
+    let (output, _) = gate_with_gh(&spoofed, "failure", 0);
+    assert!(!output.status.success(), "{}", text(&output));
+
+    // Ready doc-only PR passes without local-checks and without querying gh.
+    let doc_pr = [
+        ("EVENT", "pull_request"),
+        ("DRAFT", "false"),
+        ("DOCUMENTS", "yes"),
+        ("LINUX", "success"),
+        ("FILES", "success"),
+        ("LINT", "skipped"),
+        ("TESTS", "skipped"),
+    ];
+    let (output, calls) = gate_with_gh(&doc_pr, "", 1);
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(calls.is_empty(), "unexpected gh call: {calls}");
+
+    // Push to main passes with skipped macOS jobs and no local-checks.
+    let push_main = [
+        ("EVENT", "push"),
+        ("LINUX", "success"),
+        ("FILES", "success"),
+        ("LINT", "skipped"),
+        ("TESTS", "skipped"),
+    ];
+    let (output, calls) = gate_with_gh(&push_main, "", 1);
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(calls.is_empty(), "unexpected gh call: {calls}");
+
+    // workflow_dispatch requires both macOS jobs to succeed.
+    let dispatch = [
+        ("EVENT", "workflow_dispatch"),
+        ("LINUX", "success"),
+        ("FILES", "success"),
         ("LINT", "success"),
         ("TESTS", "success"),
     ];
-    let output = gate(&good);
+    let (output, _) = gate_with_gh(&dispatch, "", 1);
     assert!(output.status.success(), "{}", text(&output));
     for (name, value) in [
         ("LINUX", "failure"),
@@ -815,14 +940,16 @@ fn the_gate_fails_by_its_exit_code_and_says_every_result() {
         ("TESTS", "cancelled"),
         ("TESTS", "skipped"),
     ] {
-        let mut facts = good.to_vec();
+        let mut facts = dispatch.to_vec();
         facts.push((name, value));
-        let output = gate(&facts);
+        let (output, _) = gate_with_gh(&facts, "", 1);
         assert!(!output.status.success(), "{name}={value}");
         assert!(text(&output).contains(value), "{}", text(&output));
     }
+
     // Nothing is known: the names in the workflow and here do not agree.
-    assert!(!gate(&[]).status.success());
+    let (output, _) = gate_with_gh(&[], "", 1);
+    assert!(!output.status.success());
 }
 
 // ---- the search for the old name ----
@@ -889,19 +1016,24 @@ fn job<'a>(all: &'a str, name: &str) -> &'a str {
 }
 
 #[test]
-fn a_draft_that_becomes_ready_starts_both_workflows() {
+fn ci_handles_pull_requests_and_dmg_only_runs_for_tags_and_by_hand() {
     let kinds = "    types: [opened, synchronize, reopened, ready_for_review]\n";
-    for name in ["ci.yml", "dmg.yml"] {
-        let all = workflow(name);
-        assert_eq!(all.matches(kinds).count(), 1, "{name}");
-        assert_eq!(all.matches("types:").count(), 1, "{name}");
-        assert!(all.contains("\n  workflow_dispatch:\n"), "{name}");
-    }
-    let all = workflow("ci.yml");
-    assert!(all.contains("\n  push:\n    branches: [main]\n"));
+    let ci = workflow("ci.yml");
+    assert_eq!(ci.matches(kinds).count(), 1, "ci.yml");
+    assert_eq!(ci.matches("types:").count(), 1, "ci.yml");
+    assert!(ci.contains("\n  workflow_dispatch:\n"), "ci.yml");
+    assert!(ci.contains("\n  push:\n    branches: [main]\n"));
     // A filter on the files would leave a pull request without `gate` for ever.
-    assert!(!all.contains("paths"), "ci.yml has a filter on the files");
-    assert!(!all.contains("pull_request_target"));
+    assert!(!ci.contains("paths"), "ci.yml has a filter on the files");
+    assert!(!ci.contains("pull_request_target"));
+
+    let dmg = workflow("dmg.yml");
+    assert!(dmg.contains("\n  workflow_dispatch:\n"), "dmg.yml");
+    assert!(dmg.contains("\n  push:\n    tags: [\"v*\"]\n"), "dmg.yml");
+    assert!(
+        !dmg.contains("\n  pull_request:"),
+        "dmg.yml must not run on pull requests"
+    );
 }
 
 #[test]
@@ -943,6 +1075,9 @@ fn the_gate_hears_every_result() {
     let all = workflow("ci.yml");
     let gate = job(&all, "gate");
     for line in [
+        "    permissions:\n",
+        "      contents: read\n",
+        "      statuses: read\n",
         "    needs: [linux, files, lint, test-workspace]\n",
         "          EVENT: ${{ github.event_name }}\n",
         "          DRAFT: ${{ github.event.pull_request.draft }}\n",
@@ -951,29 +1086,31 @@ fn the_gate_hears_every_result() {
         "          FILES: ${{ needs.files.result }}\n",
         "          LINT: ${{ needs.lint.result }}\n",
         "          TESTS: ${{ needs.test-workspace.result }}\n",
+        "          HEAD_SHA: ${{ github.event.pull_request.head.sha }}\n",
+        "          GH_REPO: ${{ github.repository }}\n",
+        "          GH_TOKEN: ${{ github.token }}\n",
         "        run: ./scripts/ci-gate.sh\n",
     ] {
         assert!(gate.contains(line), "{line}");
     }
+    assert!(!gate.contains("github.sha"), "gate must use PR head SHA");
     assert!(!all.contains("continue-on-error"));
 }
 
 #[test]
-fn the_macos_jobs_run_only_when_they_are_needed() {
+fn the_macos_jobs_run_only_by_hand() {
     let all = workflow("ci.yml");
-    // `!cancelled()`: when the look at the files fails, everything runs.
-    let lint = concat!(
+    // `!cancelled()`: runs after linux and files succeed, only on workflow_dispatch.
+    let only_by_hand = concat!(
         "    if: ${{ !cancelled() && needs.linux.result == 'success' && ",
-        "!(github.event_name == 'pull_request' && github.event.pull_request.draft) && ",
-        "needs.files.outputs.documents != 'yes' }}\n"
+        "github.event_name == 'workflow_dispatch' }}\n"
     );
-    assert!(job(&all, "lint").contains(lint));
-    assert!(job(&all, "lint").contains("    needs: [linux, files]\n"));
-    // The tests run beside clippy, not after it (#487), and under the same
-    // condition: a red `linux` job still starts no macOS job.
+    let lint = job(&all, "lint");
+    assert!(lint.contains(only_by_hand), "{lint}");
+    assert!(lint.contains("    needs: [linux, files]\n"));
     let tests = job(&all, "test-workspace");
     assert!(tests.contains("    needs: [linux, files]\n"));
-    assert!(tests.contains(lint));
+    assert!(tests.contains(only_by_hand), "{tests}");
     for name in ["linux", "files", "gate"] {
         let job = job(&all, name);
         assert!(job.contains("    runs-on: ubuntu-latest\n"), "{name}");
@@ -984,11 +1121,6 @@ fn the_macos_jobs_run_only_when_they_are_needed() {
     }
     assert_eq!(all.matches("runs-on: macos-26").count(), 2);
     assert_eq!(all.matches("runs-on:").count(), 5);
-
-    let all = workflow("dmg.yml");
-    assert!(job(&all, "dmg").contains(
-        "    if: github.event_name != 'pull_request' || !github.event.pull_request.draft\n"
-    ));
 }
 
 #[test]
@@ -1038,7 +1170,9 @@ fn the_tests_are_built_with_line_tables_only() {
 fn ci_only_reads_and_no_value_goes_into_a_shell_line() {
     let all = workflow("ci.yml");
     assert!(all.contains("\npermissions:\n  contents: read\n"));
-    assert_eq!(all.matches("permissions:").count(), 1);
+    assert_eq!(all.matches("permissions:").count(), 2);
+    let gate = job(&all, "gate");
+    assert!(gate.contains("\n    permissions:\n      contents: read\n      statuses: read\n"));
     assert!(!all.contains("write-all") && !all.contains(": write"));
     assert!(!all.contains("secrets."));
     let mut uses = 0;
