@@ -335,7 +335,11 @@ fn unreadable_way_up_keeps_name_unchanged_rule_8() {
         &[],
     );
     // #558: unreadable ancestor session file yields Unknown.
-    assert_eq!(found, Detection::Unknown, "unreadable ancestor session file");
+    assert_eq!(
+        found,
+        Detection::Unknown,
+        "unreadable ancestor session file"
+    );
     fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 
     // Ancestor Claude session file whose writer start cannot be asked.
@@ -521,5 +525,79 @@ fn ancestors_are_only_asked_when_an_interactive_claude_is_found_rule_9() {
         vec![104, 103, 102],
         "only way up, stopping at agent"
     );
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn shown_under_and_pid_of_session_skip_inner_claude() {
+    let dir = claude_folder(
+        "shown-and-pid",
+        &[
+            (101, r#"{"sessionId":"outer","startedAt":100}"#),
+            (102, r#"{"sessionId":"inner","startedAt":200}"#),
+        ],
+    );
+    let folder = Folder::load(&dir);
+    let edges = vec![(100, 1), (101, 100), (102, 101)];
+    let children = Children::of(&edges);
+    let tree = children.under(100);
+    // `shown_under` (used by `for_process_tree_in`) returns outer, not inner.
+    assert_eq!(
+        shown_under(&folder, 100, &edges).map(|i| i.id),
+        Some("outer".to_owned())
+    );
+    // `pid_of_session_in_table` (used by `pid_of_session`) returns 101 for outer and None for inner.
+    assert_eq!(
+        pid_of_session_in_table(
+            &folder,
+            100,
+            &children,
+            &tree,
+            &|_| Vec::new(),
+            &|_| None,
+            "outer"
+        ),
+        Some(101)
+    );
+    assert_eq!(
+        pid_of_session_in_table(
+            &folder,
+            100,
+            &children,
+            &tree,
+            &|_| Vec::new(),
+            &|_| None,
+            "inner"
+        ),
+        None
+    );
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+
+    // Under agy, neither `shown_under` nor `pid_of_session_in_table` sees the inner claude.
+    let dir = claude_folder(
+        "shown-and-pid-agy",
+        &[(102, r#"{"sessionId":"inner","startedAt":200}"#)],
+    );
+    let folder = Folder::load(&dir);
+    let edges = vec![(100, 1), (101, 100), (102, 101)];
+    let children = Children::of(&edges);
+    let tree = children.under(100);
+    let agy_names = |pid: u32| (pid == 101).then(|| b"agy".to_vec());
+    assert_eq!(
+        pid_of_session_in_table(
+            &folder,
+            100,
+            &children,
+            &tree,
+            &|_| Vec::new(),
+            &agy_names,
+            "inner"
+        ),
+        None
+    );
+    set_test_process_names(Some(HashMap::from([(101, b"agy".to_vec())])));
+    let seen = shown_under(&folder, 100, &edges);
+    set_test_process_names(None);
+    assert_eq!(seen, None);
     fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }

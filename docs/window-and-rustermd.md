@@ -423,6 +423,17 @@ Limits:
 - **One read that never returns stops the questions of all tabs**, because there is one thread. From then on each change that needs the disk waits its 60 s and is decided without it, until the window starts again. Before, such a read stopped the whole window.
 - **The delay can be seen.** While the disk is late, the tab keeps the name and the notice that it had, and `tab status` already gives the new conversation in place of the old one, whose id it leaves out until the tab is decided. With a quick disk nobody notices.
 
+### Which Claude Code is the tab's (#558)
+
+The conversation of a tab is that of the Claude Code that is the program of the tab, not of an interactive `claude` (or `claude attach`) that another agent started inside it: another Claude Code (interactive, `-p`, or a background job), `agy`, or Codex (including under `node`).
+
+- **One decision point.** `detect_if` in `src/claude_session.rs` filters candidates with `is_inner`, so every caller gets the same answer: the window scanner, saving outside the window (`save_ids_keeping`), `for_process_tree_in` (Inspector context and Auto-Ask), `pid_of_session`, and the one-conversation-per-tab check. As a safeguard, `resolved_claude` in `src/lib.rs` also leaves the tab's conversation and name unchanged if it ever receives `inner: true`.
+- **Outer Claude Code stays visible.** While an inner `claude` runs under an outer Claude Code, `detect_if` skips the inner one and finds the outer one with its own id and name. A `/rename` of the outer Claude Code counts at once (see [pane-names.md](pane-names.md)).
+- **`agy` and Codex tabs.** An inner `claude` is none of the tab (`Detection::Gone` when no outer Claude, helper, or unreadable file is present). Saved ids (`claude_session_id`, waiting ids, and `other_agent`) stay as they are, and the inner `claude` alone does not put the tab in the missing-conversations list before a stop.
+- **Unknown ancestry.** When `is_inner` returns `None` (the way up to the shell cannot be read, e.g. a process just ended, a session file is unreadable, or a parent link is missing), `detect_if` returns `Detection::Unknown`. Whatever was known before stays and nothing is guessed.
+- **Unchanged cases.** A `claude` started directly in a shell tab (or by a script or `Makefile`), a second `claude` after the first ended or was stopped with Ctrl+Z, `/resume`, `/clear`, `claude attach` directly under the shell, background jobs, and `claude -p` work as before.
+- **Already-saved inner ids.** A tab that already has an inner conversation id in `workspaces.json` cannot be told apart from the file alone, so nothing is guessed or deleted. When the tab's own Claude Code is seen again, its id comes back by the existing rules.
+
 ## Control commands (part 3)
 
 A command has up to three steps. The window thread finds the tab and checks the rights, a worker asks `rustermd` or runs git, and the window thread applies the result. Commands that need no worker (`tab list`, `tab status` and the like) answer from the mirror at once, with no request. `workspace list` and the other commands that answer with a workspace need a worker for one thing, the kind of its folder.

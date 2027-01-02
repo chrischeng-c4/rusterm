@@ -31,10 +31,7 @@ impl Processes for FakeProcesses {
 }
 
 fn scratch(label: &str) -> PathBuf {
-    let dir = PathBuf::from(format!(
-        "/tmp/rusterm-558-{}-{label}",
-        std::process::id()
-    ));
+    let dir = PathBuf::from(format!("/tmp/rusterm-558-{}-{label}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join(".claude/sessions")).unwrap();
     fs::create_dir_all(dir.join(".claude/projects/-p")).unwrap();
@@ -43,9 +40,7 @@ fn scratch(label: &str) -> PathBuf {
 }
 
 fn write_transcript(home: &Path, id: &str, age_secs: u64) {
-    let path = home
-        .join(".claude/projects/-p")
-        .join(format!("{id}.jsonl"));
+    let path = home.join(".claude/projects/-p").join(format!("{id}.jsonl"));
     fs::write(&path, r#"{"type":"user","message":{"content":"hi"}}"#).unwrap();
     let f = fs::File::options().write(true).open(&path).unwrap();
     f.set_modified(SystemTime::now() - Duration::from_secs(age_secs))
@@ -174,13 +169,10 @@ fn report_of(app: Option<&str>) -> Option<crate::terminal::ProgramStatus> {
 fn run_window_path(
     app: Option<&str>,
     initial_claude: Option<&str>,
-    initial_waiting: Option<&str>,
     initial_agy: Option<&str>,
     sessions_dir: &Path,
     while_edges: Vec<(u32, u32)>,
-    after_edges: Vec<(u32, u32)>,
     names: &[(u32, &str)],
-    after_ended: bool,
 ) -> Value {
     let program = match app {
         Some("claude-code") => Program::Claude,
@@ -192,21 +184,12 @@ fn run_window_path(
     s.live = Some(1);
     s.tab_id = "t1".to_owned();
     s.claude_session_id = initial_claude.map(str::to_owned);
-    s.waiting_claude_session_id = initial_waiting.map(str::to_owned);
     s.other_agent = initial_agy.map(AgentSession::agy);
     let mut win = Rusterm::new(vec![Workspace::new("ws", vec![s])]);
     let report = report_of(app);
-    let apply = |win: &mut Rusterm, det: Detection| match Says::from(det) {
-        Says::Has(claude) => {
-            win.session_changed(1, None, report.as_ref(), claude.as_ref(), false);
-        }
-        Says::NotNow | Says::Nothing => {}
-    };
     let det_while = detect_with(sessions_dir, 100, while_edges, names);
-    apply(&mut win, det_while);
-    if after_ended {
-        let det_after = detect_with(sessions_dir, 100, after_edges, names);
-        apply(&mut win, det_after);
+    if let Says::Has(claude) = Says::from(det_while) {
+        win.session_changed(1, None, report.as_ref(), claude.as_ref(), false);
     }
     let saved = serde_json::to_value(win.saved()).unwrap();
     saved["workspaces"][0]["tabs"][0].clone()
@@ -218,8 +201,10 @@ fn run_save_ids_path(
     initial_tab: Value,
     while_edges: Vec<(u32, u32)>,
     after_edges: Vec<(u32, u32)>,
+    names: &[(u32, &str)],
     after_ended: bool,
 ) -> (Value, Result<Vec<String>, String>) {
+    let _names = ProcessNamesGuard::set(names);
     let sessions_dir = home.join(".claude/sessions");
     let file = home.join("workspaces.json");
     let initial = json!({
@@ -258,6 +243,25 @@ fn run_save_ids_path(
     (saved["workspaces"][0]["tabs"][0].clone(), last_res)
 }
 
+struct ProcessNamesGuard;
+
+impl ProcessNamesGuard {
+    fn set(names: &[(u32, &str)]) -> Self {
+        let map: HashMap<u32, Vec<u8>> = names
+            .iter()
+            .map(|&(pid, name)| (pid, name.as_bytes().to_vec()))
+            .collect();
+        claude_session::set_test_process_names(Some(map));
+        Self
+    }
+}
+
+impl Drop for ProcessNamesGuard {
+    fn drop(&mut self) {
+        claude_session::set_test_process_names(None);
+    }
+}
+
 fn places_for_test(status: &DaemonStatus, desks: &[&Value]) -> HashMap<SessionId, Place> {
     places_impl(status, desks)
 }
@@ -275,6 +279,8 @@ fn reachable(tab: &Value, expected_claude: Option<&str>, expected_agy: Option<&s
     }
     true
 }
+
+const AGY_ID: &str = "11111111-1111-1111-1111-111111111111";
 
 /// Step 1 confirmation matrix & Step 2 acceptance test:
 /// Runs all 3 tab kinds × 3 end events × 2 timings (while inner runs / after inner ends),
@@ -317,14 +323,14 @@ fn inner_claude_matrix_preserves_own_conversation_and_start() {
             label: "agy",
             app: Some("agy"),
             initial_claude: None,
-            initial_agy: Some("agy-1"),
+            initial_agy: Some(AGY_ID),
             names: &[(101, "agy"), (102, "zsh")],
             while_edges: &[(100, 1), (101, 100), (102, 101), (103, 102)],
             after_edges: &[(100, 1), (101, 100), (102, 101)],
             inner_pid: 103,
             inner_file: r#"{"sessionId":"sess-inner","name":"inner-name","startedAt":200}"#,
             outer_file: None,
-            expected_next: "agy --conversation agy-1",
+            expected_next: "agy --conversation 11111111-1111-1111-1111-111111111111",
         },
         Case {
             label: "codex",
@@ -353,7 +359,7 @@ fn inner_claude_matrix_preserves_own_conversation_and_start() {
                 write_transcript(&home, "sess-outer", 120);
             }
             if case.initial_agy.is_some() {
-                write_agy_db(&home, "agy-1", 60);
+                write_agy_db(&home, AGY_ID, 60);
             }
             write_transcript(&home, "sess-inner", 5);
             fs::write(
@@ -395,14 +401,12 @@ fn inner_claude_matrix_preserves_own_conversation_and_start() {
                 s.other_agent = case.initial_agy.map(AgentSession::agy);
                 let mut win = Rusterm::new(vec![Workspace::new("ws", vec![s])]);
                 let report = report_of(case.app);
-                let det1 =
-                    detect_with(&first_dir, 100, case.while_edges.to_vec(), case.names);
+                let det1 = detect_with(&first_dir, 100, case.while_edges.to_vec(), case.names);
                 if let Says::Has(c) = Says::from(det1) {
                     win.session_changed(1, None, report.as_ref(), c.as_ref(), false);
                 }
                 fs::remove_file(first_dir.join(format!("{}.json", case.inner_pid))).unwrap();
-                let det2 =
-                    detect_with(&first_dir, 100, case.after_edges.to_vec(), case.names);
+                let det2 = detect_with(&first_dir, 100, case.after_edges.to_vec(), case.names);
                 if let Says::Has(c) = Says::from(det2) {
                     win.session_changed(1, None, report.as_ref(), c.as_ref(), false);
                 }
@@ -412,13 +416,10 @@ fn inner_claude_matrix_preserves_own_conversation_and_start() {
                 run_window_path(
                     case.app,
                     case.initial_claude,
-                    None,
                     case.initial_agy,
                     &sessions_dir,
                     case.while_edges.to_vec(),
-                    case.after_edges.to_vec(),
                     case.names,
-                    false,
                 )
             };
 
@@ -429,6 +430,7 @@ fn inner_claude_matrix_preserves_own_conversation_and_start() {
             )
             .unwrap();
             let (save_saved, save_res) = if after_ended {
+                let _names = ProcessNamesGuard::set(case.names);
                 let file = home.join("workspaces.json");
                 let initial = json!({
                     "version": 2,
@@ -465,6 +467,7 @@ fn inner_claude_matrix_preserves_own_conversation_and_start() {
                     initial_tab.clone(),
                     case.while_edges.to_vec(),
                     case.after_edges.to_vec(),
+                    case.names,
                     false,
                 )
             };
@@ -565,7 +568,13 @@ fn outer_claude_rename_counts_immediately_while_inner_runs() {
     let Says::Has(Some(found)) = Says::from(det) else {
         panic!("expected outer session while inner runs");
     };
-    win.session_changed(1, None, report_of(Some("claude-code")).as_ref(), Some(&found), false);
+    win.session_changed(
+        1,
+        None,
+        report_of(Some("claude-code")).as_ref(),
+        Some(&found),
+        false,
+    );
     let wtab = &win.workspaces[0].sessions[0];
     assert_eq!(wtab.claude_session_id.as_deref(), Some("sess-outer"));
     assert_eq!(wtab.session_name.as_deref(), Some("outer-new"));
@@ -583,6 +592,7 @@ fn outer_claude_rename_counts_immediately_while_inner_runs() {
         }),
         edges,
         vec![],
+        &[],
         false,
     );
     assert_eq!(res, Ok(Vec::new()));
@@ -624,11 +634,29 @@ fn waiting_conversations_are_unchanged_by_inner_claude() {
         let Says::Has(c) = Says::from(det) else {
             panic!("expected Has");
         };
-        win.session_changed(1, None, report_of(Some("claude-code")).as_ref(), c.as_ref(), false);
+        win.session_changed(
+            1,
+            None,
+            report_of(Some("claude-code")).as_ref(),
+            c.as_ref(),
+            false,
+        );
         let wtab = &win.workspaces[0].sessions[0];
-        assert_eq!(wtab.claude_session_id.as_deref(), Some("sess-outer"), "{flag}");
-        assert_eq!(wtab.waiting_claude_session_id.as_deref(), Some("sess-waiting"), "{flag}");
-        assert_eq!(wtab.further_waiting_session_ids, vec!["sess-further"], "{flag}");
+        assert_eq!(
+            wtab.claude_session_id.as_deref(),
+            Some("sess-outer"),
+            "{flag}"
+        );
+        assert_eq!(
+            wtab.waiting_claude_session_id.as_deref(),
+            Some("sess-waiting"),
+            "{flag}"
+        );
+        assert_eq!(
+            wtab.further_waiting_session_ids,
+            vec!["sess-further"],
+            "{flag}"
+        );
 
         let initial_tab = json!({
             "tab_id": "t1",
@@ -644,12 +672,17 @@ fn waiting_conversations_are_unchanged_by_inner_claude() {
             initial_tab,
             while_edges.clone(),
             after_edges.clone(),
+            &[],
             false,
         );
         assert_eq!(res, Ok(Vec::new()), "{flag}");
         assert_eq!(tab["claude_session_id"], "sess-outer", "{flag}");
         assert_eq!(tab["waiting_claude_session_id"], "sess-waiting", "{flag}");
-        assert_eq!(tab["further_waiting_session_ids"], json!(["sess-further"]), "{flag}");
+        assert_eq!(
+            tab["further_waiting_session_ids"],
+            json!(["sess-further"]),
+            "{flag}"
+        );
     }
     let _ = fs::remove_dir_all(&home);
 }
@@ -689,7 +722,12 @@ fn unknown_ancestry_keeps_previous_conversation_without_guessing() {
     )
     .unwrap();
     // Process 101 has no known name.
-    let det = detect_with(&sessions_dir, 100, vec![(100, 1), (101, 100), (102, 101)], &[]);
+    let det = detect_with(
+        &sessions_dir,
+        100,
+        vec![(100, 1), (101, 100), (102, 101)],
+        &[],
+    );
     assert_eq!(det, Detection::Unknown);
     assert!(matches!(Says::from(det), Says::NotNow));
     let _ = fs::remove_dir_all(&home);
@@ -760,6 +798,7 @@ fn already_saved_inner_id_is_not_deleted_and_own_claude_recovers_it() {
         json!({ "tab_id": "t1", "folder": "/p", "claude_session_id": "sess-inner" }),
         vec![(100, 1), (101, 100), (102, 101)],
         vec![],
+        &[(101, "agy")],
         false,
     );
     assert_eq!(res, Ok(Vec::new()));
@@ -777,9 +816,81 @@ fn already_saved_inner_id_is_not_deleted_and_own_claude_recovers_it() {
         json!({ "tab_id": "t1", "folder": "/p", "claude_session_id": "sess-inner" }),
         vec![(100, 1), (101, 100), (102, 101)],
         vec![],
+        &[],
         false,
     );
     assert_eq!(res, Ok(Vec::new()));
     assert_eq!(tab["claude_session_id"], "sess-outer");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn inner_claude_does_not_steal_another_tabs_conversation() {
+    let home = scratch("no-steal");
+    let sessions_dir = home.join(".claude/sessions");
+    // Tab 1 (agy) runs an inner claude with the same sessionId as tab 2's own claude.
+    fs::write(
+        sessions_dir.join("102.json"),
+        r#"{"sessionId":"sess-b","startedAt":200}"#,
+    )
+    .unwrap();
+    fs::write(
+        sessions_dir.join("201.json"),
+        r#"{"sessionId":"sess-b","startedAt":100}"#,
+    )
+    .unwrap();
+    let file = home.join("workspaces.json");
+    let initial = json!({
+        "version": 2,
+        "selected": 0,
+        "workspaces": [{
+            "name": "ws",
+            "folder": null,
+            "selected": 0,
+            "tabs": [
+                { "tab_id": "t1", "folder": "/a", "other_agent": { "kind": "agy", "session_id": AGY_ID } },
+                { "tab_id": "t2", "folder": "/b", "claude_session_id": "sess-b" }
+            ]
+        }]
+    });
+    fs::write(&file, serde_json::to_vec_pretty(&initial).unwrap()).unwrap();
+    let status: DaemonStatus = serde_json::from_value(json!({
+        "protocol_version": 2,
+        "daemon_pid": 1,
+        "uptime_secs": 1,
+        "sessions": [
+            { "id": 1, "tab_id": "t1", "workspace": "ws", "folder": "/a", "branch": null, "fallback": null, "pid": 100, "exit": null, "status": { "app": "agy", "state": "Idle", "title": "", "message": "", "progress": null, "subtasks": 0 }, "user_input_seq": 0 },
+            { "id": 2, "tab_id": "t2", "workspace": "ws", "folder": "/b", "branch": null, "fallback": null, "pid": 200, "exit": null, "status": { "app": "claude-code", "state": "Idle", "title": "", "message": "", "progress": null, "subtasks": 0 }, "user_input_seq": 0 }
+        ],
+        "layout": {
+            "selected": 0,
+            "workspaces": [{
+                "name": "ws",
+                "folder": null,
+                "selected": 0,
+                "tabs": [
+                    { "tab_id": "t1", "folder": "/a", "live": 1 },
+                    { "tab_id": "t2", "folder": "/b", "live": 2 }
+                ]
+            }]
+        }
+    }))
+    .unwrap();
+    let _names = ProcessNamesGuard::set(&[(101, "agy")]);
+    let res = save_ids_at(
+        &status,
+        &file,
+        &|desks| places_for_test(&status, desks),
+        &|_| Some(sessions_dir.clone()),
+        Arc::new(|| vec![(100, 1), (101, 100), (102, 101), (200, 1), (201, 200)]),
+        &|_| Vec::new(),
+        Arc::new(|_| Some(0)),
+    );
+    assert_eq!(res, Ok(Vec::new()));
+    let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let tabs = &saved["workspaces"][0]["tabs"];
+    assert!(tabs[0].get("claude_session_id").is_none());
+    assert_eq!(tabs[0]["other_agent"]["session_id"], AGY_ID);
+    assert_eq!(tabs[1]["claude_session_id"], "sess-b");
     let _ = fs::remove_dir_all(&home);
 }

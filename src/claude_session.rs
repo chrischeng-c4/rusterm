@@ -142,6 +142,18 @@ pub(crate) fn test_sessions_dir() -> Option<PathBuf> {
     TEST_SESSIONS_DIR.with(|d| d.borrow().clone())
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PROCESS_NAMES: std::cell::RefCell<Option<HashMap<u32, Vec<u8>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test seam: replaces process-name lookups for this thread.
+#[cfg(test)]
+pub(crate) fn set_test_process_names(names: Option<HashMap<u32, Vec<u8>>>) {
+    TEST_PROCESS_NAMES.with(|m| *m.borrow_mut() = names);
+}
+
 /// The processes of this Mac.
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) struct Live;
@@ -216,16 +228,51 @@ pub fn for_process_tree_in(shell_pid: u32, sessions_dir: &Path) -> Option<Claude
 }
 
 /// The process under `shell_pid`, or that itself, whose session file in
-/// `sessions_dir` names the conversation `id`.
+/// `sessions_dir` names the tab's own conversation `id`.
 pub(crate) fn pid_of_session(shell_pid: u32, sessions_dir: &Path, id: &str) -> Option<u32> {
+    if shell_pid == 0 {
+        return None;
+    }
+    let folder = Folder::load(sessions_dir);
+    if folder.is_empty() {
+        return None;
+    }
     let table = list_pid_ppid();
-    let tree = Children::of(&table).under(shell_pid);
-    tree.into_iter().find(|pid| {
-        std::fs::read(sessions_dir.join(format!("{pid}.json")))
-            .ok()
-            .and_then(|file| serde_json::from_slice::<serde_json::Value>(&file).ok())
-            .is_some_and(|file| file["sessionId"] == id)
-    })
+    let children = Children::of(&table);
+    let tree = children.under(shell_pid);
+    pid_of_session_in_table(
+        &folder,
+        shell_pid,
+        &children,
+        &tree,
+        &process_args,
+        &process_name,
+        id,
+    )
+}
+
+fn pid_of_session_in_table(
+    folder: &Folder,
+    shell_pid: u32,
+    children: &Children,
+    tree: &[u32],
+    args: &dyn Fn(u32) -> Vec<String>,
+    names: &dyn Fn(u32) -> Option<Vec<u8>>,
+    id: &str,
+) -> Option<u32> {
+    let wrote = |pid, file: &SessionFile| folder.wrote(pid, file);
+    let (detection, pid) = detect_if_with_pid(
+        folder,
+        tree,
+        args,
+        &mut Transcripts::default(),
+        &wrote,
+        Some((shell_pid, children, names)),
+    );
+    match (detection, pid) {
+        (Detection::Found(info), Some(pid)) if info.id == id => Some(pid),
+        _ => None,
+    }
 }
 
 /// [`for_process_tree_in`] with the session files and a process table that was
@@ -1127,7 +1174,9 @@ fn detect_in_table(
 type Ancestry<'a> = Option<(u32, &'a Children, &'a dyn Fn(u32) -> Option<Vec<u8>>)>;
 
 /// As [`detect`]. Nothing is known when `wrote` does not hold for the process
-/// whose file is taken.
+/// whose file is taken. An inner `claude` started by another agent is never
+/// returned as the tab's conversation (#558); when who started a `claude`
+/// cannot be told, `Detection::Unknown` is returned so what was known stays.
 fn detect_if(
     folder: &Folder,
     tree: &[u32],
@@ -1136,7 +1185,18 @@ fn detect_if(
     wrote: &dyn Fn(u32, &SessionFile) -> bool,
     ancestry: Ancestry<'_>,
 ) -> Detection {
-    let mut own: Option<((u64, usize), u32, &SessionFile)> = None;
+    detect_if_with_pid(folder, tree, args, transcripts, wrote, ancestry).0
+}
+
+fn detect_if_with_pid(
+    folder: &Folder,
+    tree: &[u32],
+    args: &dyn Fn(u32) -> Vec<String>,
+    transcripts: &mut Transcripts,
+    wrote: &dyn Fn(u32, &SessionFile) -> bool,
+    ancestry: Ancestry<'_>,
+) -> (Detection, Option<u32>) {
+    let mut candidates: Vec<((u64, usize), u32, &SessionFile)> = Vec::new();
     let mut helpers = Vec::new();
     let mut unreadable = false;
     for (idx, pid) in tree.iter().enumerate() {
@@ -1148,31 +1208,41 @@ fn detect_if(
             Some(Ok(Some(file))) if file.background => {}
             Some(Ok(Some(file))) if file.headless => helpers.push(file.info.id.clone()),
             Some(Ok(Some(file))) => {
-                let key = (file.started_at, idx);
-                if own.as_ref().is_none_or(|(prev, ..)| key > *prev) {
-                    own = Some((key, *pid, file));
-                }
+                candidates.push(((file.started_at, idx), *pid, file));
             }
         }
     }
-    if let Some((_, pid, file)) = own {
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut own: Option<(u32, &SessionFile, Option<String>)> = None;
+    for (_, pid, file) in candidates {
         let resumed = opened_session(&args(pid));
         // After its arguments, so that these are of the same process.
         if !wrote(pid, file) {
-            return Detection::Unknown;
+            return (Detection::Unknown, None);
         }
-        let inner = ancestry.is_some_and(|(shell, children, names)| {
-            is_inner(shell, pid, children, folder, names) != Some(false)
-        });
+        if let Some((shell, children, names)) = ancestry {
+            match is_inner(shell, pid, children, folder, names) {
+                Some(true) => continue,
+                Some(false) => {}
+                None => return (Detection::Unknown, None),
+            }
+        }
+        own = Some((pid, file, resumed));
+        break;
+    }
+    if let Some((pid, file, resumed)) = own {
         let found = |info: ClaudeSessionInfo| {
-            Detection::Found(ClaudeSessionInfo {
-                resumed: resumed.clone(),
-                inner,
-                ..info
-            })
+            (
+                Detection::Found(ClaudeSessionInfo {
+                    resumed: resumed.clone(),
+                    inner: false,
+                    ..info
+                }),
+                Some(pid),
+            )
         };
         let parked = file.parked.as_deref();
-        let unsure = || Detection::Unsure(Some(file.info.clone()));
+        let unsure = || (Detection::Unsure(Some(file.info.clone())), None);
         let Some(chain) = transcripts.moves(&folder.projects, &file.info.id, parked.is_some())
         else {
             return unsure();
@@ -1196,11 +1266,21 @@ fn detect_if(
         };
     }
     // A terminal attached to a job writes no file of its own.
-    let attached = tree
-        .iter()
-        .filter(|pid| !folder.files.contains_key(pid))
-        .find_map(|&pid| attached_to(&args(pid)));
-    if let Some(target) = attached {
+    let mut attached: Option<(u32, Target)> = None;
+    for &pid in tree.iter().filter(|pid| !folder.files.contains_key(pid)) {
+        if let Some(target) = attached_to(&args(pid)) {
+            if let Some((shell, children, names)) = ancestry {
+                match is_inner(shell, pid, children, folder, names) {
+                    Some(true) => continue,
+                    Some(false) => {}
+                    None => return (Detection::Unknown, None),
+                }
+            }
+            attached = Some((pid, target));
+            break;
+        }
+    }
+    if let Some((pid, target)) = attached {
         let job = folder
             .jobs()
             .filter(|job| match &target {
@@ -1210,16 +1290,16 @@ fn detect_if(
             .filter(|job| transcripts.place(&folder.projects, &job.info.id).is_some())
             .max_by_key(|job| job.started_at);
         let chain = job.and_then(|job| transcripts.moves(&folder.projects, &job.info.id, true));
-        return chain.map_or(Detection::Unsure(None), |chain| {
-            Detection::Found(end_of(folder, &chain))
+        return chain.map_or((Detection::Unsure(None), None), |chain| {
+            (Detection::Found(end_of(folder, &chain)), Some(pid))
         });
     }
     if unreadable {
-        Detection::Unknown
+        (Detection::Unknown, None)
     } else if helpers.is_empty() {
-        Detection::Gone
+        (Detection::Gone, None)
     } else {
-        Detection::Helpers(helpers)
+        (Detection::Helpers(helpers), None)
     }
 }
 
@@ -1363,6 +1443,12 @@ pub(crate) fn process_start(pid: u32) -> Option<i64> {
 
 /// The name of this process (`pbi_name`, falling back to `pbi_comm`).
 pub(crate) fn process_name(pid: u32) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    if let Some(found) =
+        TEST_PROCESS_NAMES.with(|m| m.borrow().as_ref().map(|m| m.get(&pid).cloned()))
+    {
+        return found;
+    }
     let bsd = bsd_info(pid)?;
     let long = bsd.pbi_name.first().is_some_and(|&c| c != 0);
     let letters: &[libc::c_char] = if long { &bsd.pbi_name } else { &bsd.pbi_comm };
