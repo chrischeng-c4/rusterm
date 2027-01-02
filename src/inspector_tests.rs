@@ -669,3 +669,145 @@ fn shell_tab_asking_pins_questions_and_stops_git_changes_until_overview_unfolded
         Some((folder, Some("main".to_owned())))
     );
 }
+
+#[test]
+fn next_tick_follows_messages_section_and_not_overview() {
+    let mut session = Session::new("~/dev/a", None, Program::Claude, Status::Idle);
+    session.tab_id = "tab-tick-msg".to_owned();
+    session.live = Some(1);
+    session.status_since = None;
+    let mut rusterm = Rusterm::new(vec![Workspace::new("w", vec![session])]);
+    rusterm.window = (1400., 900.);
+    rusterm.inspector_open = true;
+    rusterm
+        .msg_queue
+        .enqueue(crate::msg_queue::QueuedMsg {
+            id: 1,
+            profile_id: rusterm.profile.id.clone(),
+            tab_id: "tab-tick-msg".to_owned(),
+            workspace: "w".to_owned(),
+            from_session_id: Some(2),
+            from_label: "alpha".to_owned(),
+            raw_message: "wait".to_owned(),
+            formatted: "wait".to_owned(),
+            expected_program: crate::msg_queue::ProgramKind::Claude,
+            expected_live: Some(1),
+            queued_at_ms: crate::msg_queue_view::wall_now_ms(),
+            direct_reply: None,
+        })
+        .unwrap();
+
+    // Overview is open, Messages is folded -> no tick from waiting message.
+    assert_eq!(
+        rusterm.next_tick(),
+        None,
+        "folded Messages must not schedule a tick while Overview is open"
+    );
+
+    // Fold Overview, unfold Messages -> tick is scheduled from waiting message.
+    rusterm
+        .inspector_sections
+        .set_open(InspectorSection::Overview, false);
+    rusterm
+        .inspector_sections
+        .set_open(InspectorSection::Messages, true);
+    assert!(
+        rusterm.next_tick().is_some(),
+        "open Messages must schedule a tick for waiting message"
+    );
+
+    // Close Inspector -> no tick.
+    rusterm.inspector_open = false;
+    assert_eq!(rusterm.next_tick(), None);
+}
+
+#[test]
+fn pinned_card_layout_reserves_card_before_folded_headings() {
+    use crate::inspector::{compute_pinned_card_layout, PinnedCardLayout};
+    use crate::process_page::FOLDED_SLOT_HEIGHT;
+
+    let fixed_h = 236.;
+    let min_body = 124.;
+    let min_card = fixed_h + min_body;
+    let pad = 8.;
+
+    // Wide/tall window: card grows above all folded headings (0, 1, 2, 3 below).
+    for below in 0..=3 {
+        let scroll_h = pad + min_card + below as f32 * FOLDED_SLOT_HEIGHT + 80.;
+        assert_eq!(
+            compute_pinned_card_layout(scroll_h, fixed_h, min_body, below, false),
+            PinnedCardLayout::Grow {
+                min_card_h: min_card,
+                min_body_h: min_body,
+            },
+            "below={below}"
+        );
+    }
+
+    // Tight window: only 1 of 3 folded headings fits -> reserve exactly 1, outer scrolls for the rest.
+    let one_fits = pad + min_card + FOLDED_SLOT_HEIGHT + 10.;
+    assert_eq!(
+        compute_pinned_card_layout(one_fits, fixed_h, min_body, 3, false),
+        PinnedCardLayout::Fixed {
+            card_h: min_card + 10.,
+            min_body_h: min_body,
+        }
+    );
+
+    // Same tight window with only 1 section below -> grows cleanly because all fit.
+    assert_eq!(
+        compute_pinned_card_layout(one_fits, fixed_h, min_body, 1, false),
+        PinnedCardLayout::Grow {
+            min_card_h: min_card,
+            min_body_h: min_body,
+        }
+    );
+
+    // 900x600 with very long 12-line question: fixed parts + scrollable body fit inside
+    // the window, so keep the card inside `avail_inner` instead of overflowing past 600 px.
+    assert_eq!(
+        compute_pinned_card_layout(370., 237., 280., 2, false),
+        PinnedCardLayout::Fixed {
+            card_h: 362.,
+            min_body_h: 125.,
+        }
+    );
+
+    // 900x600 with long 5-line question + 4-line option: still leaves 89 px for ask-scroll.
+    assert_eq!(
+        compute_pinned_card_layout(370., 273., 286., 2, false),
+        PinnedCardLayout::Fixed {
+            card_h: 362.,
+            min_body_h: 89.,
+        }
+    );
+
+    // 320x540 with 4-line title + step pills: fixed parts alone exceed the viewport, so
+    // reserve the full card minimum and let the outer column scroll.
+    assert_eq!(
+        compute_pinned_card_layout(304., 345., 124., 2, false),
+        PinnedCardLayout::Fixed {
+            card_h: 469.,
+            min_body_h: 124.,
+        }
+    );
+
+    // Very short window (even smaller than min_card): card keeps its full min_card; zero headings reserved.
+    let tiny = 220.;
+    assert_eq!(
+        compute_pinned_card_layout(tiny, fixed_h, min_body, 3, false),
+        PinnedCardLayout::Fixed {
+            card_h: min_card,
+            min_body_h: min_body,
+        }
+    );
+
+    // Another section unfolded alongside Questions: card keeps min_card without squeezing body.
+    assert_eq!(
+        compute_pinned_card_layout(700., fixed_h, min_body, 3, true),
+        PinnedCardLayout::Fixed {
+            card_h: min_card,
+            min_body_h: min_body,
+        }
+    );
+}

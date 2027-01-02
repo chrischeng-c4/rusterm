@@ -11,7 +11,7 @@ Issue #510.
 Fixed by the owner and `rusterm:claude:console` (authorized by the owner on 2026-12-30):
 
 - **Default is idle**: a message sent with `rusterm msg` waits in the tab's queue until the agent has ended its turn.
-- **Visible in Tab Inspector**: a **`QUEUED MESSAGES` section inside `Overview` (`概覽`)** of the 320 px right-hand Tab Inspector (`src/msg_queue_view.rs:256, 274`).
+- **Visible in Tab Inspector**: a **`WAITING` list inside the `Messages` section** of the 320 px right-hand Tab Inspector (`src/msg_queue_view.rs`, `src/messages_view.rs`). Moved out of `Overview` on 2027-01-01 under #539 (PR 2).
 - **User-triggered steer**: for each waiting message, the user can choose to steer (hand it over now, into the running turn), with a single inline confirmation inside the card.
 - **Quiet outside indicator**: a blue-grey count (`SECONDARY_CONTAINER` `#1e3a4a` / `ON_SECONDARY_CONTAINER` `#cde7f5`) on the tab and Inspector toggle button; amber (`WAITING` `#ffb95f`) stays reserved for questions and permissions waiting on the user.
 - **Decision 1 — Handover batch size**: one message for each end of a turn, first in, first out (FIFO).
@@ -24,19 +24,21 @@ Fixed by the owner and `rusterm:claude:console` (authorized by the owner on 2026
 Updated 2026-12-30 by the owner ("do not interrupt while busy" and the queue ship first, without waiting for `#507`):
 
 1. **Part 1 (shipped, `src/msg_queue.rs`)**: extends `src/held_text.rs` / `rpc_msg_send` so messages sent to a busy or waiting agent are queued (`queued` + `id`, exit `0`) and handed over one by one via `src/deliver.rs`. Adds `msg queue`, `msg next`, `msg withdraw <id>`, window-restart `0600` handoff keyed by `tab_id`, and `msg history` states (`queued`, `delivered`, `taken`, `withdrawn`, `failed`).
-2. **Part 2 (shipped, `src/msg_queue_view.rs`, wired in `src/inspector.rs`)**: `QUEUED MESSAGES` section in the Tab Inspector `Overview` and the quiet blue-grey count, without the steer button.
+2. **Part 2 (shipped, `src/msg_queue_view.rs`, `src/messages_view.rs`, wired in `src/inspector.rs`)**: `WAITING` list (originally in `Overview`, moved to the `Messages` section on 2027-01-01 under #539 PR 2) and the quiet blue-grey count, without the steer button.
 3. **Part 3 (later)**: steer button and reliable detection of persistent-mode Codex waiting.
 
 Parts 1 and 2 ship in the same release so no queued message sits unseen. The gate of `#507` can replace the delivery check later.
 
 ## 2. Placement in the 320 px Tab Inspector
 
-Two locations were compared for the 320 px panel (content width 288 px, earlier page bar order `Overview` · `Processes` · `Questions` · `Loops` from [inspector-questions.md](inspector-questions.md), later replaced by foldable sections on 2027-01-01 under #539; waiting messages stay in `Overview` until PR 2 of #539 adds the `Messages` section):
+On 2027-01-01 (#539), the owner replaced the page bar (`Overview` · `Processes` · `Questions` · `Loops`, from [inspector-questions.md](inspector-questions.md)) with one column of foldable sections, and moved the waiting-message list out of `Overview` into the fourth section, **`Messages`** (see [inspector.md](inspector.md) and [inspector-questions.md](inspector-questions.md)).
+
+Earlier two-option comparison from 2026-12-30 (superseded by #539):
 
 | Option | Location | Trade-off |
 |---|---|---|
-| **A (Adopted)** | **`QUEUED MESSAGES` section inside `Overview` (`概覽`)** | Keeps the 4-entry page bar uncrowded and lets the user see agent status and waiting messages together without switching pages. |
-| B | 5th page (`訊息`) next to `Questions` | Gives a dedicated full-height scroll area, but 5 entries squeeze 288 px content width (alongside reserved `#400` `Loops` slot) and require an extra click from `Overview`. |
+| A (Shipped in #510 Part 2, superseded by #539) | `QUEUED MESSAGES` section inside `Overview` | Kept the 4-entry page bar uncrowded before sections replaced pages. |
+| B (Superseded by #539) | 5th page next to `Questions` | Dedicated scroll area, but 5 labels squeezed 288 px width. |
 
 ## 3. Queue behavior
 
@@ -84,7 +86,7 @@ Based on PR **`#507`** (`feat/loop-delivery-397`, still open; analyzed at commit
 - `msg send` returning `queued` + id immediately; `msg history` status transitions (`queued` → `delivered` / `failed`); sender withdraw while still queued.
 - Human-only GUI steer action (CLI/MCP cannot invoke steer).
 - Agent self-inspect/claim command between tasks (Decision 4), aligned with `#502`'s store.
-- Tab Inspector `Overview` `QUEUED MESSAGES` section and quiet blue-grey count on tab and Inspector toggle.
+- Tab Inspector `Messages` section `WAITING` list (moved from `Overview` by #539 PR 2) and quiet blue-grey count on tab and Inspector toggle.
 - Difference from loops: queued messages do **not** require `1m` interval scheduling or permanent `conversation_id` pinning, and an uncertain delivery should report `failed` rather than permanently holding the tab's loop schedule.
 
 ### 4.3 How steer uses the same entry point
@@ -116,7 +118,7 @@ Uses the Rusterm Material Dark tokens from `src/look.rs` (`DIALOG` `#14252c`, `S
 
 ### 6.1 Visual states
 
-- **Placement**: `Overview` `QUEUED MESSAGES` section vs. crowded 5th page bar tab.
+- **Placement**: `Messages` section `WAITING` list (moved from `Overview` on 2027-01-01 under #539 PR 2), followed by `Received` / `Sent` in-memory history.
 - **Empty, single, long**: quiet empty card, single card with `#1`/sender/wait time/text (steer button deferred to Part 3), and 3-line clamped long card with `Show more` / `Show less`.
 - **Many messages**: 8+ messages scrolling inside the queue container without pushing away header, status line, page bar, or task summary.
 - **Steer confirmation & outcomes (Part 3)**: inline card confirmation, sending state (button disabled), handed over, and failure with reason while keeping the message queued.

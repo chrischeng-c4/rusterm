@@ -609,7 +609,7 @@ fn idle_section_does_not_repeat_delivery_hint() {
 }
 
 #[test]
-fn inspector_overview_lists_sender_text_order_and_toggles_long_message() {
+fn inspector_messages_section_lists_waiting_and_overview_does_not() {
     let mut session = crate::resume_guard::tests::tab(None, None);
     session.tab_id = "tab-order".to_owned();
     session.program = crate::Program::Claude;
@@ -633,8 +633,8 @@ fn inspector_overview_lists_sender_text_order_and_toggles_long_message() {
         })
         .unwrap();
     let state = weave_reactive::signal(app);
-    let panel_labels = {
-        let s = session.clone();
+    let render_panel = |s: &Session| {
+        let s = s.clone();
         let rt = surface_app::Runtime::new(weave_desktop::WeaveApp::new(
             || {},
             move |_| {
@@ -647,12 +647,36 @@ fn inspector_overview_lists_sender_text_order_and_toggles_long_message() {
             },
         ))
         .expect("runtime");
-        rt.dom()
+        let labels: Vec<String> = rt
+            .dom()
             .iter()
             .map(|(_, node)| node.name().to_owned())
             .filter(|n| !n.is_empty())
-            .collect::<Vec<_>>()
+            .collect();
+        let has_queue_section = rt.dom().by_id("inspector-queue-section").is_some();
+        let has_msg_header = rt.dom().by_id("inspector-section-messages").is_some();
+        (labels, has_queue_section, has_msg_header)
     };
+
+    // With Overview open and Messages folded, waiting cards are NOT in Overview.
+    let (folded_labels, has_queue_folded, has_msg_header) = render_panel(&session);
+    assert!(has_msg_header, "Messages header must exist");
+    assert!(
+        !has_queue_folded,
+        "waiting queue must move out of Overview into Messages"
+    );
+    assert!(
+        folded_labels.iter().any(|l| l.contains("2 waiting")),
+        "folded Messages header must say '2 waiting': {folded_labels:?}"
+    );
+
+    // Unfold Messages: waiting cards appear in FIFO order with Show more and no steer.
+    state.1.update(|a| {
+        a.inspector_sections
+            .set_open(crate::process_page::InspectorSection::Messages, true);
+    });
+    let (panel_labels, has_queue_open, _) = render_panel(&session);
+    assert!(has_queue_open, "waiting queue must render inside Messages");
     let joined = panel_labels.join(" ");
     let first_pos = joined.find("worker-alpha").expect("worker-alpha");
     let second_pos = joined.find("worker-beta").expect("worker-beta");

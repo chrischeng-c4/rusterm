@@ -72,6 +72,7 @@ mod key_look_tests;
 mod last_keys;
 mod later;
 mod layouts;
+mod messages_view;
 mod msg_queue;
 mod msg_queue_view;
 #[cfg(test)]
@@ -1662,6 +1663,8 @@ pub struct Rusterm {
     moves: u64,
     /// Active `(left, right)` edge fades on `#tabs`, derived from Surface geometry.
     strip_fade: (bool, bool),
+    /// Measured layout heights for the pinned `Questions` card inside the Inspector.
+    ask_layout: inspector::AskLayoutMetrics,
     /// Controller connecting `#tabs` scroll requests and Surface geometry reports.
     strip_ctl: StripController,
     /// The list of all tabs is open.
@@ -1691,6 +1694,8 @@ pub struct Rusterm {
     /// Whether the temporary narrow overlay Inspector is currently open
     /// (transient, never persisted).
     pub(crate) inspector_overlay_open: bool,
+    /// Transient state and cached history for the Inspector `Messages` section (#539 PR 2).
+    messages_panel: messages_view::MessagesPanelState,
     /// Ordered folding state of the Inspector sections, shared across all
     /// tabs and profiles (#539).
     inspector_sections: process_page::InspectorSections,
@@ -1793,6 +1798,7 @@ impl Rusterm {
             window: WINDOW,
             moves: 0,
             strip_fade: (false, false),
+            ask_layout: inspector::AskLayoutMetrics::default(),
             strip_ctl: StripController::default(),
             tab_list: false,
             tab_menu: None,
@@ -1810,6 +1816,7 @@ impl Rusterm {
             inspector_overlay_open: false,
             plain_terminal: false,
             inspector_sections: Default::default(),
+            messages_panel: Default::default(),
             inspector_pin_overrides: Default::default(),
             changes: Default::default(),
             context: Default::default(),
@@ -1869,10 +1876,9 @@ impl Rusterm {
                 .map(|since| inspector::next_change(since, now))
         };
         let queue_tick = self
-            .section_open(session, process_page::InspectorSection::Overview)
-            .then(|| self.msg_queue.oldest_queued_at_ms(&session.tab_id))
-            .flatten()
-            .map(|at_ms| msg_queue_view::next_wait_tick(at_ms, msg_queue_view::wall_now_ms(), now));
+            .section_open(session, process_page::InspectorSection::Messages)
+            .then(|| self.earliest_messages_tick(session, msg_queue_view::wall_now_ms(), now))
+            .flatten();
         match (status_tick, queue_tick) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -4256,6 +4262,7 @@ fn window(
         });
         start_claude_view::watch(cx, state, set_state, &sessions);
         process_page::watch(state, Rc::clone(&sessions));
+        messages_view::watch(cx, state, set_state);
         context_view::watch(cx, state, set_state);
         cx.receive(ticks, move |()| {
             redraws::arrived("elapsed time");
@@ -4650,18 +4657,34 @@ fn view_of(
         *attached_queue.borrow_mut() = Some(queue);
     });
     let geo_strip = strip.clone();
-    cx.node_geometry_changed(["tabs", "selected-tab-bounds"], move |id, geo| {
-        let (workspace, moves, current_fade) =
-            state.with(|rusterm| (rusterm.selected, rusterm.moves, rusterm.strip_fade));
-        let Some(fade) = geo_strip.geometry_changed(id, geo, workspace, moves) else {
-            return false;
-        };
-        if fade != current_fade {
-            set_state.update(|rusterm| rusterm.strip_fade = fade);
-            return true;
-        }
-        false
-    });
+    cx.node_geometry_changed(
+        [
+            "tabs",
+            "selected-tab-bounds",
+            "inspector-scroll",
+            "ask-panel-top",
+            "ask-panel-bottom",
+            "ask-extras",
+            "ask-question-head",
+            "ask-option-0",
+            "ask-row-0",
+        ],
+        move |id, geo| {
+            if let Some(changed) = inspector::geometry_changed((state, set_state), id, geo) {
+                return changed;
+            }
+            let (workspace, moves, current_fade) =
+                state.with(|rusterm| (rusterm.selected, rusterm.moves, rusterm.strip_fade));
+            let Some(fade) = geo_strip.geometry_changed(id, geo, workspace, moves) else {
+                return false;
+            };
+            if fade != current_fade {
+                set_state.update(|rusterm| rusterm.strip_fade = fade);
+                return true;
+            }
+            false
+        },
+    );
     let sized = ui.clone();
     cx.viewport_changed(move |width, height| {
         if let Some(sessions) = &sized {
@@ -7193,11 +7216,11 @@ fn next_waiting(state: Shared, ui: &Ui) -> Action {
             });
         }
         if let Some(sessions) = &ui {
-            if jumped_to_ask {
-                sessions.scroll_to_child_top("inspector-scroll", "inspector-section-questions");
-            }
             if let Some(node) = state.0.with(ask::window::first_node) {
                 sessions.focus_node(&node);
+                sessions.reveal_node_in_all(&node);
+            } else if jumped_to_ask {
+                sessions.scroll_to_child_top("inspector-scroll", "inspector-section-questions");
             }
         }
     })
@@ -9125,27 +9148,68 @@ struct MsgRecord {
     profile_id: String,
     id: u64,
     from_session_id: Option<SessionId>,
+    from_tab_id: Option<String>,
     from_label: String,
     tab_id: String,
     /// `None`: the tab had no number yet.
     to_session_id: Option<SessionId>,
+    to_name: Option<String>,
     workspace: String,
     message: String,
     status: String,
     /// Why it was not delivered.
     reason: Option<String>,
+    /// Whether the delivery outcome was unknown (`outcome: "unknown"`).
+    outcome_unknown: bool,
+    /// When the message was sent, in Unix milliseconds.
+    sent_at_ms: u64,
+}
+
+struct HubWatcher {
+    id: u64,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+pub(crate) struct HubWatchGuard(u64);
+
+impl Drop for HubWatchGuard {
+    fn drop(&mut self) {
+        if let Ok(mut hub) = msg_hub().lock() {
+            hub.watchers.retain(|w| w.id != self.0);
+        }
+    }
 }
 
 #[derive(Default)]
 struct MessageHub {
     next_id: u64,
+    next_watcher_id: u64,
     history: std::collections::VecDeque<MsgRecord>,
+    watchers: Vec<HubWatcher>,
 }
 
 static MSG_HUB: std::sync::OnceLock<std::sync::Mutex<MessageHub>> = std::sync::OnceLock::new();
 
 fn msg_hub() -> &'static std::sync::Mutex<MessageHub> {
     MSG_HUB.get_or_init(|| std::sync::Mutex::new(MessageHub::default()))
+}
+
+pub(crate) fn watch_msg_hub(wake: Arc<dyn Fn() + Send + Sync>) -> HubWatchGuard {
+    let mut hub = msg_hub().lock().unwrap_or_else(|e| e.into_inner());
+    hub.next_watcher_id += 1;
+    let id = hub.next_watcher_id;
+    hub.watchers.push(HubWatcher { id, wake });
+    HubWatchGuard(id)
+}
+
+fn notify_msg_hub_watchers(wakes: Vec<Arc<dyn Fn() + Send + Sync>>) {
+    for wake in wakes {
+        wake();
+    }
+}
+
+fn take_watchers(hub: &MessageHub) -> Vec<Arc<dyn Fn() + Send + Sync>> {
+    hub.watchers.iter().map(|w| Arc::clone(&w.wake)).collect()
 }
 
 /// Resolves the current displayable `session_name` of `session_id` within the
@@ -9263,19 +9327,38 @@ fn rpc_msg_send(
 
     let formatted = msg_queue::format_message(&from_label, from_session_id, &message);
     let profile_id = state.with(|rusterm| rusterm.profile.id.clone());
+    let from_tab_id = state.with(|rusterm| {
+        let sid = from_session_id?;
+        let (ws_idx, tab_idx) = find_session_location(rusterm, sid)?;
+        Some(
+            rusterm
+                .workspaces
+                .get(ws_idx)?
+                .sessions
+                .get(tab_idx)?
+                .tab_id
+                .clone(),
+        )
+    });
+    let sent_at_ms = msg_queue::now_ms();
     let record_label = from_label.clone();
     let record_message = message.clone();
     let record = move |to: &Target, answer: &serde_json::Value| MsgRecord {
         profile_id: profile_id.clone(),
         id: 0,
         from_session_id,
+        from_tab_id: from_tab_id.clone(),
         from_label: record_label.clone(),
         tab_id: to.tab_id.clone(),
         to_session_id: to.id,
+        to_name: (!to.name.is_empty()).then(|| to.name.clone()),
         workspace: to.workspace.clone(),
         message: record_message.clone(),
         status: answer["status"].as_str().unwrap_or("failed").to_owned(),
         reason: answer["reason"].as_str().map(str::to_owned),
+        outcome_unknown: answer.get("outcome").and_then(serde_json::Value::as_str)
+            == Some("unknown"),
+        sent_at_ms,
     };
     let fate = |to: Target| (state.with(|h| h.text_for(&to.tab_id, sessions)), to);
     let (waiting, targets): (Vec<_>, Vec<_>) = targets
@@ -9367,7 +9450,7 @@ fn rpc_msg_send(
                 formatted: formatted.clone(),
                 expected_program: program.into(),
                 expected_live: live_id,
-                queued_at_ms: msg_queue::now_ms(),
+                queued_at_ms: sent_at_ms,
                 direct_reply: direct_tx,
             };
             let mut enq = Ok(());
@@ -9608,19 +9691,38 @@ fn delivery(answer: Result<Option<deliver::Answer>, (String, Outcome)>) -> serde
 }
 
 /// What became of a message that was held. `why`: it was not delivered.
-fn settle_message(id: u64, to: Option<SessionId>, why: Option<&str>) {
+fn settle_message(id: u64, to: Option<SessionId>, why: Option<&str>, outcome_unknown: bool) {
     let status = if why.is_some() { "failed" } else { "delivered" };
-    settle_message_status(id, to, status, why);
+    settle_message_outcome(id, to, status, why, outcome_unknown);
 }
 
 fn settle_message_status(id: u64, to: Option<SessionId>, status: &str, why: Option<&str>) {
-    let Ok(mut hub) = msg_hub().lock() else {
-        return;
+    settle_message_outcome(id, to, status, why, false);
+}
+
+fn settle_message_outcome(
+    id: u64,
+    to: Option<SessionId>,
+    status: &str,
+    why: Option<&str>,
+    outcome_unknown: bool,
+) {
+    let wakes = {
+        let Ok(mut hub) = msg_hub().lock() else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(record) = hub.history.iter_mut().rev().find(|r| r.id == id) {
+            record.to_session_id = to.or(record.to_session_id);
+            record.status = status.to_owned();
+            record.reason = why.map(str::to_owned);
+            record.outcome_unknown = outcome_unknown;
+            changed = true;
+        }
+        changed.then(|| take_watchers(&hub))
     };
-    if let Some(record) = hub.history.iter_mut().rev().find(|r| r.id == id) {
-        record.to_session_id = to.or(record.to_session_id);
-        record.status = status.to_owned();
-        record.reason = why.map(str::to_owned);
+    if let Some(wakes) = wakes {
+        notify_msg_hub_watchers(wakes);
     }
 }
 
@@ -9728,52 +9830,71 @@ fn rpc_msg_withdraw(
 }
 
 fn restore_msg_history_snapshot(loaded: msg_queue::RestartLoad) {
-    let Ok(mut hub) = msg_hub().lock() else {
-        return;
-    };
-    let mut push = |msg: msg_queue::QueuedMsg, status: &str, reason: Option<&str>| {
-        if msg.id > hub.next_id {
-            hub.next_id = msg.id;
+    let wakes = {
+        let Ok(mut hub) = msg_hub().lock() else {
+            return;
+        };
+        let mut changed = false;
+        let mut push = |msg: msg_queue::QueuedMsg,
+                        status: &str,
+                        reason: Option<&str>,
+                        outcome_unknown: bool| {
+            if msg.id > hub.next_id {
+                hub.next_id = msg.id;
+            }
+            if hub.history.len() >= 500 {
+                hub.history.pop_front();
+            }
+            hub.history.push_back(MsgRecord {
+                profile_id: msg.profile_id,
+                id: msg.id,
+                from_session_id: msg.from_session_id,
+                from_tab_id: None,
+                from_label: msg.from_label,
+                tab_id: msg.tab_id,
+                to_session_id: msg.expected_live,
+                to_name: None,
+                workspace: msg.workspace,
+                message: msg.raw_message,
+                status: status.to_owned(),
+                reason: reason.map(str::to_owned),
+                outcome_unknown,
+                sent_at_ms: msg.queued_at_ms,
+            });
+            changed = true;
+        };
+        for msg in loaded.failed_unknown {
+            push(msg, "failed", Some(msg_queue::UNKNOWN_AFTER_RESTART), true);
         }
-        if hub.history.len() >= 500 {
-            hub.history.pop_front();
+        for (msg, reason) in loaded.failed_rejected {
+            push(msg, "failed", Some(reason), false);
         }
-        hub.history.push_back(MsgRecord {
-            profile_id: msg.profile_id,
-            id: msg.id,
-            from_session_id: msg.from_session_id,
-            from_label: msg.from_label,
-            tab_id: msg.tab_id,
-            to_session_id: msg.expected_live,
-            workspace: msg.workspace,
-            message: msg.raw_message,
-            status: status.to_owned(),
-            reason: reason.map(str::to_owned),
-        });
+        for msg in loaded.queued {
+            push(msg, "queued", None, false);
+        }
+        changed.then(|| take_watchers(&hub))
     };
-    for msg in loaded.failed_unknown {
-        push(msg, "failed", Some(msg_queue::UNKNOWN_AFTER_RESTART));
-    }
-    for (msg, reason) in loaded.failed_rejected {
-        push(msg, "failed", Some(reason));
-    }
-    for msg in loaded.queued {
-        push(msg, "queued", None);
+    if let Some(wakes) = wakes {
+        notify_msg_hub_watchers(wakes);
     }
 }
 
 /// Puts a message into the history and returns its number there.
 fn keep_message(mut record: MsgRecord) -> u64 {
-    let Ok(mut hub) = msg_hub().lock() else {
-        return 0;
+    let (id, wakes) = {
+        let Ok(mut hub) = msg_hub().lock() else {
+            return 0;
+        };
+        hub.next_id += 1;
+        record.id = hub.next_id;
+        if hub.history.len() >= 500 {
+            hub.history.pop_front();
+        }
+        let id = record.id;
+        hub.history.push_back(record);
+        (id, take_watchers(&hub))
     };
-    hub.next_id += 1;
-    record.id = hub.next_id;
-    if hub.history.len() >= 500 {
-        hub.history.pop_front();
-    }
-    let id = record.id;
-    hub.history.push_back(record);
+    notify_msg_hub_watchers(wakes);
     id
 }
 
@@ -9821,6 +9942,7 @@ fn rpc_msg_history(
                     "message": r.message,
                     "status": r.status,
                     "reason": r.reason,
+                    "sent_at_ms": r.sent_at_ms,
                 })
             })
             .collect()
@@ -9909,13 +10031,17 @@ fn rpc_tab_send(
             profile_id: state.with(|h| h.profile.id.clone()),
             id: 0,
             from_session_id: None,
+            from_tab_id: None,
             from_label: crate::names::CLI.to_owned(),
             tab_id: to.tab_id.clone(),
             to_session_id: to.id,
+            to_name: (!to.name.is_empty()).then(|| to.name.clone()),
             workspace: to.workspace,
             message: text.to_owned(),
             status: String::new(),
             reason: None,
+            outcome_unknown: false,
+            sent_at_ms: msg_queue::now_ms(),
         };
         if !call.begin() {
             return Err("the sender did not wait; nothing was typed".to_owned());
@@ -9925,7 +10051,7 @@ fn rpc_tab_send(
             enter,
             paste,
             target: None,
-            history: History::IfItFails(record),
+            history: History::IfItFails(Box::new(record)),
         };
         set_state.update(|h| h.hold_text(&to.tab_id, held, sessions));
         return Ok(Reply::Now(serde_json::json!({

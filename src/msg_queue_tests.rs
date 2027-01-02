@@ -653,25 +653,33 @@ fn review12_rpc_queue_next_withdraw_and_history_states() {
         profile_id: rusterm.profile.id.clone(),
         id: 0,
         from_session_id: Some(9),
+        from_tab_id: None,
         from_label: "worker-a".to_owned(),
         tab_id: "tab-rpc".to_owned(),
         to_session_id: Some(42),
+        to_name: None,
         workspace: "demo".to_owned(),
         message: "msg-one".to_owned(),
         status: "queued".to_owned(),
         reason: None,
+        outcome_unknown: false,
+        sent_at_ms: 0,
     });
     let id2 = crate::keep_message(crate::MsgRecord {
         profile_id: rusterm.profile.id.clone(),
         id: 0,
         from_session_id: Some(9),
+        from_tab_id: None,
         from_label: "worker-a".to_owned(),
         tab_id: "tab-rpc".to_owned(),
         to_session_id: Some(42),
+        to_name: None,
         workspace: "demo".to_owned(),
         message: "msg-two".to_owned(),
         status: "queued".to_owned(),
         reason: None,
+        outcome_unknown: false,
+        sent_at_ms: 0,
     });
     rusterm
         .msg_queue
@@ -3611,13 +3619,17 @@ fn queue_560_msg_history_records_and_clears_queued_reason() {
         profile_id: "default".to_owned(),
         id: 0,
         from_session_id: Some(1),
+        from_tab_id: None,
         from_label: "sender".to_owned(),
         tab_id: "tab-hist-560".to_owned(),
         to_session_id: Some(10),
+        to_name: None,
         workspace: "ws".to_owned(),
         message: "hello".to_owned(),
         status: "queued".to_owned(),
         reason: None,
+        outcome_unknown: false,
+        sent_at_ms: 0,
     });
     let mut msg = sample(msg_id, "tab-hist-560", Some(1), "hello");
     msg.expected_program = ProgramKind::Agy;
@@ -4123,13 +4135,17 @@ fn review_564_1_queued_reasons_name_only_the_obstacle() {
         profile_id: "default".to_owned(),
         id: 0,
         from_session_id: Some(1),
+        from_tab_id: None,
         from_label: "sender".to_owned(),
         tab_id: "tab-r564-1".to_owned(),
         to_session_id: Some(10),
+        to_name: None,
         workspace: "ws".to_owned(),
         message: "hi".to_owned(),
         status: "queued".to_owned(),
         reason: None,
+        outcome_unknown: false,
+        sent_at_ms: 0,
     });
     let (reply_tx, reply_rx) = DirectReplyHandle::channel();
     let mut msg = sample(msg_id, "tab-r564-1", Some(1), "hi");
@@ -4206,13 +4222,17 @@ fn review_564_2_busy_during_save_replies_busy_but_clears_history_reason() {
         profile_id: "default".to_owned(),
         id: 0,
         from_session_id: Some(1),
+        from_tab_id: None,
         from_label: "sender".to_owned(),
         tab_id: "tab-r564-2".to_owned(),
         to_session_id: Some(10),
+        to_name: None,
         workspace: "ws".to_owned(),
         message: "hello".to_owned(),
         status: "queued".to_owned(),
         reason: Some("the input box cannot be read".to_owned()),
+        outcome_unknown: false,
+        sent_at_ms: 0,
     });
     let (reply_tx, reply_rx) = DirectReplyHandle::channel();
     let mut msg = sample(msg_id, "tab-r564-2", Some(1), "hello");
@@ -4329,4 +4349,63 @@ fn review_564_3_retry_switching_between_draft_and_scrolled_up_does_not_write_dis
         "switching retry reason between draft and scrolled up must not write disk"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_empty_box_with_indented_row_is_empty_and_draft_with_menu_waits() {
+    let edge = "─".repeat(80);
+    let now = Instant::now();
+    let keys = LastKeys::default();
+    let check = |vt: &str| {
+        let mut screen = crate::terminal::snapshot_from_vt(80, 12, vt.as_bytes());
+        screen.bracketed_paste = true;
+        check_box_state(Program::Claude, &screen, &keys, now, now)
+    };
+
+    // Empty box with 4-space indented row beside it must be Empty in both modes
+    // (matching deliver.rs, which refuses a menu only beside a draft).
+    let full_indented_above = format!(
+        "\x1b[?1049h    indented row\r\n{edge}\r\n❯ \r\n{edge}\r\n  ⏵⏵ auto mode on\x1b[3;3H"
+    );
+    let inline_indented_below =
+        format!("  effort\r\n{edge}\r\n❯ \r\n{edge}\r\n    indented row\x1b[3;3H");
+    assert_eq!(
+        check(&full_indented_above),
+        (BoxCheck::Empty, None),
+        "fullscreen empty box with 4-space indented row above"
+    );
+    assert_eq!(
+        check(&inline_indented_below),
+        (BoxCheck::Empty, None),
+        "inline empty box with 4-space indented row below (no permission row)"
+    );
+
+    // Draft with an open menu still waits with the menu reason in both modes.
+    let full_draft_menu =
+        format!("\x1b[?1049h  ❯ /copy    Copy last\r\n{edge}\r\n❯ /co\r\n{edge}\r\n  on\x1b[3;6H");
+    let inline_draft_menu =
+        format!("  effort\r\n{edge}\r\n❯ /co\r\n{edge}\r\n  ❯ /copy    Copy last\x1b[3;6H");
+    assert_eq!(
+        check(&full_draft_menu),
+        (BoxCheck::HasDraft, Some(deliver::Why::Menu.queued_text())),
+        "fullscreen draft with menu"
+    );
+    assert_eq!(
+        check(&inline_draft_menu),
+        (BoxCheck::HasDraft, Some(deliver::Why::Menu.queued_text())),
+        "inline draft with menu"
+    );
+
+    // Empty box with a stashed draft stays blocked (safe side).
+    let full_empty_stashed = format!(
+        "\x1b[?1049h  draft stashed\r\n{edge}\r\n❯ \r\n{edge}\r\n  ⏵⏵ auto mode on\x1b[3;3H"
+    );
+    assert_eq!(
+        check(&full_empty_stashed),
+        (
+            BoxCheck::HasDraft,
+            Some(deliver::Why::HasDraft.queued_text())
+        ),
+        "empty box with stashed draft"
+    );
 }

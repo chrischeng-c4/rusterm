@@ -1785,6 +1785,85 @@ fn a_small_window_gives_the_panel_more_and_keeps_six_rows_of_the_terminal() {
     window.gone("ask-panel");
 }
 
+#[test]
+fn resize_keeps_panel_inside_window_on_first_frame() {
+    let mut fonts = surface_wgpu::TextSystem::default();
+    for font in rusterm::fonts() {
+        fonts.add_font(font);
+    }
+    let mut window = Window::open();
+    let caller = window.caller();
+    let text = "Which of these ways? ".repeat(14);
+    let mut asked = caller.ask(&[], &call(&[question("A", &text, &["Keep", "Move"])]));
+    window.shows("inspector-waiting-dot");
+    window.open_questions();
+    window.shows("ask-panel");
+
+    // Settle layout at 1200x800 first so measured heights come from the taller window.
+    let runtime = window.harness.runtime_mut();
+    runtime.set_viewport(1200., 800.).expect("wide viewport");
+    for _ in 0..4 {
+        runtime
+            .render_extended(1200., 800., &mut fonts)
+            .expect("wide frame");
+    }
+
+    // Now force the slow order: shrink to 900x600 and inspect the VERY FIRST frame
+    // rendered at the new viewport, before any follow-up `node_geometry_changed` frame.
+    runtime.set_viewport(900., 600.).expect("short viewport");
+    // Re-open the overlay if crossing the wide/narrow threshold collapsed it.
+    if runtime.dom().by_id("ask-panel").is_none() {
+        runtime
+            .activate("inspector-toggle-btn")
+            .expect("open overlay");
+    }
+    runtime
+        .render_extended(900., 600., &mut fonts)
+        .expect("single resized frame");
+
+    let dom = runtime.dom();
+    let layout = runtime.computed().expect("layout");
+    let bounds = |id: &str| {
+        let node = dom.by_id(id).unwrap_or_else(|| panic!("no {id}"));
+        layout.nodes[node.index()].bounds
+    };
+    let panel = bounds("ask-panel");
+    assert!(
+        panel.y >= 0. && panel.y + panel.height <= 600.5,
+        "first frame after resize must keep ask-panel inside 600 px: {panel:?}"
+    );
+    for id in ["ask-fold", "ask-close", "ask-own"] {
+        let at = bounds(id);
+        assert!(
+            at.y >= panel.y && at.y + at.height <= 600.5,
+            "first frame after resize must keep {id} inside 600 px: {at:?} (panel={panel:?})"
+        );
+    }
+
+    // Also verify staying in narrow mode and shrinking 900x760 -> 900x600 in ONE frame
+    // (no threshold crossing, overlay stays open continuously).
+    runtime.set_viewport(900., 760.).expect("tall narrow");
+    for _ in 0..4 {
+        runtime
+            .render_extended(900., 760., &mut fonts)
+            .expect("tall narrow frame");
+    }
+    runtime.set_viewport(900., 600.).expect("short narrow");
+    runtime
+        .render_extended(900., 600., &mut fonts)
+        .expect("single narrow shrink frame");
+    let dom = runtime.dom();
+    let layout = runtime.computed().expect("layout");
+    let panel = layout.nodes[dom.by_id("ask-panel").expect("ask-panel").index()].bounds;
+    assert!(
+        panel.y >= 0. && panel.y + panel.height <= 600.5,
+        "single frame narrow shrink must keep ask-panel inside 600 px: {panel:?}"
+    );
+
+    let _ = asked.kill();
+    let _ = asked.wait();
+}
+
 #[derive(Default)]
 struct Spy(Mutex<Vec<Notification>>);
 

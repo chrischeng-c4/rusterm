@@ -395,7 +395,7 @@ The file is `~/Library/Application Support/rusterm/workspaces.json` (README). `s
 
 - **Inspector open or closed** (#63, criterion 5). **Implemented** in `Saved.inspector_open` (`src/store.rs`, `src/lib.rs`) with `#[serde(default, skip_serializing_if = ...)]`. This follows the pattern of `workspace_sort`. Because the field is optional, the file version does not need to change.
 - **Session name** is already saved (`SavedTab.session_name`). The name typed in the field before the start is not saved (decided).
-- **Section folding and order** (#539, decided 2027-01-01). **Implemented** in `Saved.inspector_sections` as an optional ordered list of `{ "id": "<id>", "open": <bool> }` with no change to the file version. Default (first start or missing field): `Overview` unfolded, `Processes` and `Questions` folded. Unknown ids are preserved and not shown; missing built-in sections are added at their usual place; duplicate ids keep the first entry; an unreadable value falls back to the first-start state without losing the rest of the file. Pinning a waiting question and folding while a question waits are transient and are never saved.
+- **Section folding and order** (#539, decided 2027-01-01). **Implemented** in `Saved.inspector_sections` as an optional ordered list of `{ "id": "<id>", "open": <bool> }` with no change to the file version. Default (first start or missing field): `Overview` unfolded, `Processes`, `Questions`, and `Messages` folded. Unknown ids are preserved and not shown; missing built-in sections are added at their usual place (with `messages` appended last so older 3-section files keep their order and folding); duplicate ids keep the first entry; an unreadable value falls back to the first-start state without losing the rest of the file. Pinning a waiting question and folding while a question waits are transient and are never saved.
 
 ### 5.3 The two start paths and the shared functions that apply saved values (#74)
 
@@ -440,6 +440,11 @@ Design ids from the canvas, and the ids used in code today:
 | Overview header | `tab-overview` | `inspector-section-overview` | keep |
 | Processes header | none | `inspector-section-processes` | keep |
 | Questions header | none | `inspector-section-questions` | keep |
+| Messages header | none | `inspector-section-messages` | keep |
+| Messages waiting count pill | none | `inspector-section-messages-badge` | keep |
+| Messages body | none | `inspector-messages` | keep |
+| Messages direction switch | none | `inspector-messages-direction` (`inspector-messages-dir-received`, `inspector-messages-dir-sent`) | keep |
+| Messages show all button | none | `inspector-messages-show-all` | keep |
 | Start button | `inspector-start-claude` | `inspector-start-claude` | keep |
 | Resume button | none | `inspector-resume-0` to `-2` | keep |
 | Session name field | `inspector-session-name` | `inspector-session-name` | keep |

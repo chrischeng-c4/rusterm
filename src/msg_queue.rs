@@ -362,7 +362,9 @@ pub(crate) fn check_box_state(
                 );
             }
             match input_box::read(screen) {
-                Some(found) if found.content == Content::Empty && !found.stashed && !found.menu => {
+                // Match deliver.rs: a menu blocks only beside a draft, never
+                // beside an empty, unstashed box.
+                Some(found) if found.content == Content::Empty && !found.stashed => {
                     (BoxCheck::Empty, None)
                 }
                 Some(found) if found.content == Content::Shell => (
@@ -1516,13 +1518,6 @@ impl MsgQueue {
         self.tabs.get(tab_id).map_or(0, |q| q.messages.len())
     }
 
-    pub(crate) fn oldest_queued_at_ms(&self, tab_id: &str) -> Option<u64> {
-        self.tabs
-            .get(tab_id)
-            .and_then(|q| q.messages.front())
-            .map(|m| m.queued_at_ms)
-    }
-
     pub(crate) fn tab_ids(&self) -> Vec<String> {
         self.tabs.keys().cloned().collect()
     }
@@ -2296,7 +2291,13 @@ impl Rusterm {
                     reason,
                     reply_json,
                 } => {
-                    settle_message_status(msg.id, to_session_id, "failed", Some(&reason));
+                    crate::settle_message_outcome(
+                        msg.id,
+                        to_session_id,
+                        "failed",
+                        Some(&reason),
+                        true,
+                    );
                     if let Some(reply) = msg.direct_reply {
                         let mut reply_json = reply_json;
                         reply_json["outcome"] = serde_json::json!(Outcome::Unknown);

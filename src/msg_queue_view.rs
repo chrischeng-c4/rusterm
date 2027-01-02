@@ -94,7 +94,7 @@ pub(crate) fn waiting_reason(status: Status, has_retry_block: bool) -> &'static 
 
 /// Strips control characters (preserving `\n`) and bidirectional/direction
 /// override characters before displaying queued message text.
-fn sanitize_preview(raw: &str) -> String {
+pub(crate) fn sanitize_preview(raw: &str) -> String {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     normalized
         .chars()
@@ -245,7 +245,7 @@ fn card(index: usize, msg: &QueuedMsg, now_ms: u64, expanded: bool, (_, set_stat
     .children(body_parts)
 }
 
-/// The `Queued messages` section inside the Inspector `Overview` page.
+/// The `WAITING` list inside the Inspector `Messages` section.
 /// Shows one quiet line when empty, and a scrollable list of cards when busy.
 /// Contains no steer button or steer copy.
 pub(crate) fn section(app: &Rusterm, session: &Session, state: Shared, _ui: &Ui) -> Option<V> {
@@ -253,7 +253,7 @@ pub(crate) fn section(app: &Rusterm, session: &Session, state: Shared, _ui: &Ui)
     let block = app.msg_queue.block_reason(&session.tab_id);
     if messages.is_empty() {
         let mut children = vec![
-            medium("QUEUED MESSAGES", 11., ON_SURFACE_VARIANT),
+            medium("WAITING", 11., ON_SURFACE_VARIANT),
             text("No queued messages.", 12., ON_SURFACE_VARIANT),
         ];
         if let Some(reason) = block {
@@ -261,7 +261,7 @@ pub(crate) fn section(app: &Rusterm, session: &Session, state: Shared, _ui: &Ui)
         }
         return Some(
             V::new(
-                Node::new(Role::Group, "Queued messages")
+                Node::new(Role::Group, "Waiting messages")
                     .id("inspector-queue-empty")
                     .styled(Style::column().gap(4.)),
             )
@@ -271,7 +271,7 @@ pub(crate) fn section(app: &Rusterm, session: &Session, state: Shared, _ui: &Ui)
 
     let now_ms = wall_now_ms();
     let count = messages.len();
-    let mut header_row = vec![medium("QUEUED MESSAGES", 11., ON_SURFACE_VARIANT), spacer()];
+    let mut header_row = vec![medium("WAITING", 11., ON_SURFACE_VARIANT), spacer()];
     if let Some(pill) = count_pill("inspector-queue-section-count", count) {
         header_row.push(pill);
     }
@@ -295,7 +295,7 @@ pub(crate) fn section(app: &Rusterm, session: &Session, state: Shared, _ui: &Ui)
     let list_inner = group("", Style::column().gap(8.), cards);
     let list = if count >= 4 {
         View::new(
-            Node::new(Role::Group, "Queued messages list")
+            Node::new(Role::Group, "Waiting messages list")
                 .id("inspector-queue-scroll")
                 .styled(
                     Style::column()
@@ -313,7 +313,7 @@ pub(crate) fn section(app: &Rusterm, session: &Session, state: Shared, _ui: &Ui)
 
     Some(
         V::new(
-            Node::new(Role::Group, "Queued messages")
+            Node::new(Role::Group, "Waiting messages")
                 .id("inspector-queue-section")
                 .styled(Style::column().gap(8.)),
         )
