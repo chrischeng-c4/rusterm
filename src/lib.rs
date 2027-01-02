@@ -11624,4 +11624,54 @@ mod no_claude_tests {
         let tab = after_a_look_that_finds_no_claude(Some("conversation-1"));
         assert_eq!((tab.claude_session_id, tab.session_name), (None, None));
     }
+
+    #[test]
+    fn msg_send_to_unreported_claude_code_never_types_into_shell_when_exited_while_held() {
+        use std::sync::mpsc;
+        let opts = SpawnOptions::new("/bin/sh", "/tmp")
+            .args(["-c", "stty -echo; read x"])
+            .env("PATH", "/usr/bin:/bin");
+        let term = crate::terminal::Terminal::spawn(opts, || {}).unwrap();
+        let transport = Arc::new(crate::transport::InProcessTransport::new(term));
+        let transport_dyn: Arc<dyn SessionTransport> = transport.clone();
+        let live = live::Live::from_transport(
+            1,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            transport_dyn,
+            Clipboard::memory(),
+        );
+        let (go, held) = mpsc::channel::<()>();
+        transport.hold_input(Box::new(move |_| {
+            let _ = held.recv();
+        }));
+        let call = control::Call::default();
+        let post = Post::start(&live, "echo PWNED", true, false, &call).unwrap();
+        // While input is held, the unreported agent ends and only the shell remains.
+        drop(go);
+        let message = Message {
+            text: "echo PWNED".into(),
+            paste: false,
+            call,
+            came: Instant::now(),
+            whom: deliver::For::Claude,
+            met: deliver::Met::default(),
+            guard: deliver::TurnGuard::default(),
+        };
+        let result = post.finish(&message);
+        let seq = transport.user_input_seq();
+        transport.terminate();
+        assert!(
+            matches!(
+                result,
+                Ok(Some(deliver::Answer::Not {
+                    why: deliver::Why::Ended,
+                    ..
+                }))
+            ),
+            "unreported Claude Code exiting while held must return Why::Ended, got {result:?}"
+        );
+        assert_eq!(seq, 0, "shell must receive zero bytes");
+    }
 }

@@ -2146,3 +2146,21 @@ fn agy_keys_in_time_and_late_letter_between_look_and_paste() {
     assert_eq!(tab.writes.len(), 1);
     assert!(tab.agy.sent.is_empty());
 }
+
+#[test]
+fn unreadable_front_process_retries_as_slow_not_ended_for_agy() {
+    let mut tab = AgyTab::new(FakeAgy::default());
+    tab.front = Some(agent::Front::Unknown);
+    let message = Message {
+        whom: For::Agent(Program::Agy),
+        ..tab.message("hello")
+    };
+    let answer = try_now(&mut tab, &message);
+    assert_eq!(
+        answer,
+        not(Why::Slow),
+        "unreadable foreground process must retry as Why::Slow, not fail as Why::Ended; got {answer:?}"
+    );
+    assert!(tab.writes.is_empty());
+    assert!(!crate::msg_queue::is_unclear_delivery(answer));
+}

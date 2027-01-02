@@ -5595,3 +5595,74 @@ fn foreign_turn_before_first_enter_does_not_release_second_message() {
         "real turn after Enter must still release m2 even after an earlier foreign turn"
     );
 }
+
+#[test]
+#[ignore = "exists on origin/main for ordinary messages; tracked for #560 part 2"]
+fn ordinary_idle_delivery_does_not_recheck_turn_in_window_560() {
+    // Ordinary (non-background) idle delivery checks Idle outside tab_input;
+    // Handover::new_normal has expected=None so may_write does not re-check.
+    let handover = deliver::Handover::new_normal(crate::turn_over::TurnMarks::new());
+    let now = crate::transport::Now {
+        screen: Arc::new(crate::terminal::snapshot_from_vt(80, 24, b"")),
+        exit: None,
+        status: Some(crate::terminal::ProgramStatus {
+            state: crate::terminal::State::Working,
+            app: Some("claude-code".to_owned()),
+            kind: None,
+            title: None,
+            message: None,
+            progress: None,
+            subtasks: 0,
+            job: None,
+        }),
+        typed: 0,
+    };
+    assert_eq!(handover.may_write(&now), Some(deliver::Why::Working));
+}
+
+#[test]
+fn old_running_observation_before_enter_is_not_stamped_after_enter() {
+    let now = Instant::now();
+    let idle = idle_claude();
+    let running = TabState {
+        status: Status::Running,
+        ..idle
+    };
+    let mut q = MsgQueue::default();
+    q.enqueue(sample(1, "tab-old-run", Some(1), "one")).unwrap();
+    q.enqueue(sample(2, "tab-old-run", Some(1), "two")).unwrap();
+    let _ = start_next(&mut q, "tab-old-run", idle, now).unwrap();
+    let handover = deliver::Handover::new_normal(crate::turn_over::TurnMarks::new());
+    q.tabs.get_mut("tab-old-run").unwrap().active_handover = Some(Arc::clone(&handover));
+
+    // Suppose `running` was observed BEFORE Enter was stamped.
+    std::thread::sleep(Duration::from_millis(2));
+    handover.note_before_enter();
+    let enter_ns = handover.enter_sent_ns();
+    assert!(enter_ns > 0);
+
+    // Passing that stale `running` state to `apply_event` must NOT stamp it with
+    // a fresh post-Enter `now_ns()`.
+    q.apply_event(
+        "tab-old-run",
+        StepEvent::Delivered {
+            msg_id: 1,
+            delivered: true,
+            retryable: false,
+            unclear: false,
+            reason: None,
+            to_session_id: Some(10),
+            reply_json: serde_json::json!({ "status": "delivered" }),
+        },
+        running,
+        now,
+    );
+    assert!(
+        matches!(
+            q.tabs.get("tab-old-run").unwrap().phase,
+            Phase::AwaitStart { .. }
+        ),
+        "stale Running look taken before Enter must not skip AwaitStart; got {:?}",
+        q.tabs.get("tab-old-run").unwrap().phase
+    );
+}

@@ -1262,7 +1262,7 @@ mod tests {
         let path = root.join("proxy.sock");
         let server = DaemonServer::start(&real).unwrap();
 
-        // Fail only the 2nd snapshot request (inside settled()/rests()), not the 1st.
+        // Fail snapshot #3 (inside settled()), not #1 (guard check) or #2 (try_now initial look).
         let snap_count = Arc::new(AtomicUsize::new(0));
         let snap_count_in = Arc::clone(&snap_count);
         let listener = UnixListener::bind(&path).unwrap();
@@ -1285,8 +1285,8 @@ mod tests {
                         }
                         if req.contains(r#""op":"snapshot""#) {
                             let n = snap_count.fetch_add(1, Ordering::AcqRel) + 1;
-                            if n == 2 {
-                                let err = "{\"ok\":false,\"error\":\"second snapshot failed\"}\n";
+                            if n == 3 {
+                                let err = "{\"ok\":false,\"error\":\"settling snapshot failed\"}\n";
                                 if client.write_all(err.as_bytes()).is_err() {
                                     return;
                                 }
@@ -1398,6 +1398,106 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "exists on origin/main for ordinary messages; tracked for #560 part 2"]
+    fn ordinary_message_bad_snapshot_drops_user_keys_560() {
+        let root = std::env::temp_dir().join(format!("rt-in-ord-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let received = root.join("received.bin");
+        let real = root.join("real.sock");
+        let path = root.join("proxy.sock");
+        let server = DaemonServer::start(&real).unwrap();
+
+        let snap_count = Arc::new(AtomicUsize::new(0));
+        let snap_count_in = Arc::clone(&snap_count);
+        let listener = UnixListener::bind(&path).unwrap();
+        let real_for_listener = real.clone();
+        thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let real = real_for_listener.clone();
+                let snap_count = Arc::clone(&snap_count_in);
+                thread::spawn(move || {
+                    let Ok(mut upstream) = UnixStream::connect(&real) else {
+                        return;
+                    };
+                    let mut from_client = BufReader::new(client.try_clone().unwrap());
+                    let mut from_server = BufReader::new(upstream.try_clone().unwrap());
+                    let mut client = client;
+                    let (mut req, mut resp) = (String::new(), String::new());
+                    loop {
+                        if from_client.read_line(&mut req).unwrap() == 0 {
+                            return;
+                        }
+                        if req.contains(r#""op":"snapshot""#)
+                            && snap_count.fetch_add(1, Ordering::AcqRel) == 0
+                        {
+                            let err = "{\"ok\":false,\"error\":\"snapshot failed\"}\n";
+                            let _ = client.write_all(err.as_bytes());
+                            req.clear();
+                            continue;
+                        }
+                        if upstream.write_all(req.as_bytes()).is_err()
+                            || from_server.read_line(&mut resp).unwrap() == 0
+                            || client.write_all(resp.as_bytes()).is_err()
+                        {
+                            return;
+                        }
+                        req.clear();
+                        resp.clear();
+                    }
+                });
+            }
+        });
+
+        let client = Arc::new(DaemonClient::connect(&path).unwrap());
+        let script = "stty raw -echo; exec /usr/bin/tee \"$RECEIVED\"";
+        let request = SpawnSessionRequest::from_options(
+            "w".into(),
+            SpawnOptions::new("/bin/sh", &root)
+                .args(["-c", script])
+                .env("RECEIVED", &received),
+            false,
+        );
+        let id = client.spawn_session(request).unwrap().id;
+        let told = Arc::<Told>::default();
+        let queue = Queue::new(&client, id, Arc::clone(&told) as Arc<dyn Heard>);
+        let (go, wait_rx) = sync_channel::<()>(1);
+        queue
+            .put(Change::Hold(Box::new(move |_| {
+                let _ = wait_rx.recv();
+            })))
+            .unwrap();
+        let (reply, answer_rx) = sync_channel(1);
+        let message = Message {
+            text: "hi".to_owned(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now(),
+            whom: deliver::For::Claude,
+            met: Default::default(),
+            guard: deliver::TurnGuard::default(),
+        };
+        queue.put(Change::Message { message, reply }).unwrap();
+        queue.put(Change::Write(b"abc".to_vec())).unwrap();
+        queue.put(Change::Write(b"def".to_vec())).unwrap();
+        drop(go);
+
+        let answer = answer_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(queue.flush(end()));
+        assert_eq!(
+            answer,
+            Answer::Not {
+                why: deliver::Why::Slow,
+                stashed: false,
+            }
+        );
+        assert!(lock(&told.0).is_empty());
+        assert_eq!(std::fs::read(&received).unwrap_or_default(), b"abcdef");
         server.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
