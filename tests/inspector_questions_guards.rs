@@ -2123,3 +2123,130 @@ fn wide_window_1280x800_keeps_folded_headers_pinned_without_outer_scroll() {
     let _ = asked.kill();
     let _ = asked.wait();
 }
+
+#[test]
+fn jump_to_review_step_at_320x540_keeps_send_button_visible_immediately() {
+    let size = (320., 540.);
+    let mut window = RealFontWindow::open(size);
+    let first = window.first_caller();
+    let long_name = "release-coordinator-staging-deployment-verification-worker-alpha";
+    let opened = window.rpc(
+        "tab.open",
+        json!({ "session_name": long_name, "focus": true }),
+    );
+    let worker = Caller {
+        socket: window.socket.clone(),
+        session: opened["session_id"].as_u64().expect("session_id"),
+        profile: window.rpc("tab.status", json!({ "session_id": opened["session_id"] }))
+            ["profile_id"]
+            .as_str()
+            .expect("profile_id")
+            .to_owned(),
+    };
+    let _ = first;
+    designate_console_real(&mut window, 0);
+
+    let body = json!({
+        "questions": [
+            {
+                "name": "Target",
+                "question": "Which target should receive this release?",
+                "options": [
+                    { "label": "Staging cluster with extended smoke verification checks", "description": "Run smoke tests first" },
+                    { "label": "Canary region", "description": "Send five percent traffic" }
+                ]
+            },
+            {
+                "name": "Rollback",
+                "question": "How should rollback run if checks fail?",
+                "options": [
+                    { "label": "Automatic", "description": "Revert immediately" },
+                    { "label": "Manual", "description": "Pause for operator" }
+                ]
+            },
+            {
+                "name": "Notice",
+                "question": "Where should the summary be posted?",
+                "options": [
+                    { "label": "Release thread", "description": "Keep in one thread" },
+                    { "label": "No notice", "description": "Skip posting" }
+                ]
+            }
+        ]
+    });
+    let mut asked = worker.ask(&body);
+    window.shows("inspector-waiting-dot");
+    window.key(Key::Character("j".into()), meta());
+    window.shows("inspector-pane");
+    window.shows("ask-panel");
+    window.shows("ask-source");
+
+    // Advance through all three questions to reach the review step (`ask-row-0` + `Send answers`).
+    for _ in 0..3 {
+        window.serve_for(Duration::from_millis(260));
+        window.runtime.activate("ask-option-0").expect("pick opt 0");
+        window.draw();
+    }
+    window.shows("ask-row-0");
+    window.shows("ask-send");
+    assert_eq!(window.focused().as_deref(), Some("ask-send"));
+    {
+        let dom = window.runtime.dom();
+        let layout = window.runtime.computed().expect("layout");
+        let title_b = layout.nodes[dom.by_id("ask-source").expect("ask-source").index()].bounds;
+        assert!(
+            title_b.height >= 55.,
+            "expected 4-line ask-source, got {title_b:?}"
+        );
+    }
+
+    // Way 1: close overlay, jump back with Cmd+J, check immediately before any other key/wheel.
+    window
+        .runtime
+        .activate("inspector-close-btn")
+        .expect("close overlay");
+    window.gone("inspector-pane");
+    window.key(Key::Character("j".into()), meta());
+    window.shows("ask-send");
+    assert_eq!(
+        window.focused().as_deref(),
+        Some("ask-send"),
+        "Cmd+J must focus ask-send on review step"
+    );
+    {
+        let dom = window.runtime.dom();
+        let send = dom.by_id("ask-send").expect("ask-send");
+        assert_in_clip(&window, size, "ask-send after Cmd+J", send);
+    }
+
+    // Way 2: switch to origin worker tab, press `Go to console`, check immediately before any other key/wheel.
+    window.rpc("tab.focus", json!({ "session_id": worker.session }));
+    window.draw();
+    if !window.has("inspector-pane") {
+        window
+            .runtime
+            .activate("inspector-toggle-btn")
+            .expect("open inspector on worker");
+        window.draw();
+    }
+    window.shows("ask-go-console");
+    window
+        .runtime
+        .activate("ask-go-console")
+        .expect("go to console");
+    window.draw();
+    window.shows("ask-send");
+    assert_eq!(
+        window.focused().as_deref(),
+        Some("ask-send"),
+        "Go to console must focus ask-send on review step"
+    );
+    {
+        let dom = window.runtime.dom();
+        let send = dom.by_id("ask-send").expect("ask-send");
+        assert_in_clip(&window, size, "ask-send after Go to console", send);
+    }
+
+    let _ = asked.kill();
+    let _ = asked.wait();
+}
