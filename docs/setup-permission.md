@@ -74,7 +74,7 @@ or `eval`, and no entry allows the whole of `rusterm`, `git`, or `gh`.
 | **Ask first, all agents** | `rusterm tty`, `rusterm tab send`, `rusterm setup`, `rusterm update`, `rusterm upgrade`; `gh api`, `gh pr merge`, `gh pr close`, `gh issue close`, `gh issue delete`, `gh release create`/`edit`/`delete`/`upload`/`delete-asset`, `gh workflow run`; `cargo publish`; `git tag`, `git push --tags`/`--follow-tags`/`--mirror`/`--prune`/`--force`/`--force-with-lease`/`--force-if-includes`/`-f`/`--delete`/`-d`, `git reset --hard`, `git clean`, `git branch -D`/`--delete --force`/`--force --delete`, `git stash clear`; `./scripts/draft-release.sh`, `./scripts/package-dmg.sh`, `./scripts/bundle-app.sh`, `scripts/bundle-app.sh`, `./scripts/create-signing-identity.sh` | "Ask" (or Codex `prompt`) beats "allow" in all three agents. Keeping `git` and `gh` ask rules protects users who also have wider own rules. |
 | **Ask first, `agy` and Codex only** | `rusterm tab open` (whole command) | Prefix matching cannot see `--cmd` placed after other flags. |
 | **Ask first, Claude Code only** | `rusterm tab open` with `--cmd` or `--cmd=*` in any place; `git grep` with `-O`/`--open-files-in-pager`/`--textconv`; `git diff`/`log`/`show` with `--output`/`--ext-diff`/`--textconv`; `git ls-remote`/`fetch` with `--upload-pack`; `git push` with `--exec`/`--receive-pack`; `git cat-file` with `--textconv`/`--filters`; plus trailing-flag globs for force push, tags, `cargo +* publish`, `git reset * --hard`, and `git branch * -D` / `--delete * --force` | Claude Code glob rules can match flags placed after positional arguments or with `=`. |
-| **Left out on purpose** | `git checkout`, `switch`, `restore`, `rebase`, `merge`, `pull`, `config`, `remote add`, `worktree add`/`remove`, `branch` with a name; `rusterm tab close`, `tab rename`, `ws create`, `restart`; `cargo yank`; `gh run cancel`/`delete`/`rerun`; and all other subcommands | Agents decide by their own default rules. |
+| **Left out on purpose** | `git checkout`, `switch`, `restore`, `rebase`, `merge`, `pull`, `config`, `remote add`, `worktree add`/`remove`, `branch` with a name; `rusterm tab close`, `tab rename`, `ws create`, `restart`; `gh run cancel`/`delete`/`rerun`; and all other subcommands | Agents decide by their own default rules. (For `cargo`, Claude Code and `agy` allow all subcommands except `publish`, including `yank`; Codex has no `cargo` allow rule.) |
 
 ### Dangerous-flag audit for `git` reading commands
 
@@ -200,8 +200,12 @@ a terminal.
 ## Verification status
 
 - **Codex (`codex execpolicy check`):** verifies every Codex policy entry plus
-  the 40+ command table rows directly with the installed `codex` binary (when
-  present on `PATH`; the test prints a notice when `codex` is absent).
+  the 70 single-command rows of the command table directly with the installed
+  `codex` binary (when present on `PATH`; the test prints a notice when
+  `codex` is absent). The 3 compound/redirect rows (`&&` × 2, `>` × 1) are split
+  by the local model of Codex's documented rule matcher, with each plain
+  segment evaluated by `codex execpolicy check` (not Codex's own shell
+  splitter).
 - **Claude Code and `agy` command table:** checked in `tests/setup_permission.rs`
   against a local model of their **documented matching rules**. That table test
   is **not** Claude Code's or `agy`'s own runtime answer.

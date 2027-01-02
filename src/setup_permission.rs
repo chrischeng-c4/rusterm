@@ -89,6 +89,30 @@ const FORBIDDEN_PROGRAMS: &[&str] = &[
     "find", "env", "exec", "sudo", "eval",
 ];
 
+/// Commands explicitly left out of the policy on purpose so agents decide by
+/// their own rules. User-owned allow rules matching any of these count as
+/// "allow more" in `--check` (and remain untouched).
+const LEFT_OUT_COMMANDS: &[&[&str]] = &[
+    &["git", "checkout"],
+    &["git", "switch"],
+    &["git", "restore"],
+    &["git", "rebase"],
+    &["git", "merge"],
+    &["git", "pull"],
+    &["git", "config"],
+    &["git", "remote", "add"],
+    &["git", "worktree", "add"],
+    &["git", "worktree", "remove"],
+    &["git", "branch"],
+    &[CLI, "tab", "close"],
+    &[CLI, "tab", "rename"],
+    &[CLI, "ws", "create"],
+    &[CLI, "restart"],
+    &["gh", "run", "cancel"],
+    &["gh", "run", "delete"],
+    &["gh", "run", "rerun"],
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     Allow,
@@ -1594,8 +1618,24 @@ fn find_manifest_entry<'a>(
         .map(|(_, e)| e)
 }
 
+fn remove_by_count_vec(dst: &mut Vec<String>, drop_a: &[String], drop_b: &[String]) {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for item in drop_a.iter().chain(drop_b.iter()) {
+        *counts.entry(item.as_str()).or_insert(0) += 1;
+    }
+    dst.retain(|item| {
+        if let Some(c) = counts.get_mut(item.as_str()) {
+            if *c > 0 {
+                *c -= 1;
+                return false;
+            }
+        }
+        true
+    });
+}
+
 fn retain_not_in(dst: &mut Vec<String>, drop_a: &[String], drop_b: &[String]) {
-    dst.retain(|item| !drop_a.contains(item) && !drop_b.contains(item));
+    remove_by_count_vec(dst, drop_a, drop_b);
 }
 
 struct ManifestRemovals<'a> {
@@ -1753,6 +1793,11 @@ fn is_wider_allow_rule(
     let tokens: Vec<&str> = tokens_owned.iter().map(String::as_str).collect();
     if FORBIDDEN_PROGRAMS.contains(&tokens[0]) {
         return true;
+    }
+    for left_out in LEFT_OUT_COMMANDS {
+        if is_prefix_of(left_out, &tokens) || is_prefix_of(&tokens, left_out) {
+            return true;
+        }
     }
     for rule in POLICY {
         if rule.agents.contains(&agent) {
@@ -2631,6 +2676,20 @@ fn plan_json_apply(
         .unwrap_or_default();
 
     // Old Rusterm-added rules that are no longer in the current policy.
+    // Remove at most the recorded count so duplicate user-added rules survive.
+    let mut allow_present_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for r in &existing_allow_vec {
+        *allow_present_counts.entry(r.as_str()).or_insert(0) += 1;
+    }
+    let existing_ask_vec: Vec<String> = validate_string_array(perms, "ask", &path)?
+        .unwrap_or_default()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let mut ask_present_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for r in &existing_ask_vec {
+        *ask_present_counts.entry(r.as_str()).or_insert(0) += 1;
+    }
     let mut removed_allow = Vec::new();
     let mut dropped_allow = Vec::new();
     let mut removed_ask = Vec::new();
@@ -2638,19 +2697,23 @@ fn plan_json_apply(
     if let Some(entry) = recorded {
         for r in &entry.added_allow {
             if !allow_want_set.contains(r.as_str()) {
-                if existing_allow.contains(r) {
-                    push_unique(&mut removed_allow, r.clone());
+                let avail = allow_present_counts.get_mut(r.as_str());
+                if let Some(c) = avail.filter(|c| **c > 0) {
+                    *c -= 1;
+                    removed_allow.push(r.clone());
                 } else {
-                    push_unique(&mut dropped_allow, r.clone());
+                    dropped_allow.push(r.clone());
                 }
             }
         }
         for r in &entry.added_ask {
             if !ask_want_set.contains(r.as_str()) {
-                if existing_ask.contains(r) {
-                    push_unique(&mut removed_ask, r.clone());
+                let avail = ask_present_counts.get_mut(r.as_str());
+                if let Some(c) = avail.filter(|c| **c > 0) {
+                    *c -= 1;
+                    removed_ask.push(r.clone());
                 } else {
-                    push_unique(&mut dropped_ask, r.clone());
+                    dropped_ask.push(r.clone());
                 }
             }
         }
@@ -2678,9 +2741,22 @@ fn plan_json_apply(
     let created_ask_arr = !perms.contains_key("ask");
 
     if !removed_allow.is_empty() {
-        let rm_set: BTreeSet<&str> = removed_allow.iter().map(String::as_str).collect();
+        let mut rm_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for r in &removed_allow {
+            *rm_counts.entry(r.as_str()).or_insert(0) += 1;
+        }
         if let Some(arr) = perms.get_mut("allow").and_then(Value::as_array_mut) {
-            arr.retain(|v| v.as_str().is_none_or(|s| !rm_set.contains(s)));
+            arr.retain(|v| {
+                if let Some(s) = v.as_str() {
+                    if let Some(c) = rm_counts.get_mut(s) {
+                        if *c > 0 {
+                            *c -= 1;
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
         }
     }
     if !added_allow.is_empty() {
@@ -2694,9 +2770,22 @@ fn plan_json_apply(
         }
     }
     if !removed_ask.is_empty() {
-        let rm_set: BTreeSet<&str> = removed_ask.iter().map(String::as_str).collect();
+        let mut rm_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for r in &removed_ask {
+            *rm_counts.entry(r.as_str()).or_insert(0) += 1;
+        }
         if let Some(arr) = perms.get_mut("ask").and_then(Value::as_array_mut) {
-            arr.retain(|v| v.as_str().is_none_or(|s| !rm_set.contains(s)));
+            arr.retain(|v| {
+                if let Some(s) = v.as_str() {
+                    if let Some(c) = rm_counts.get_mut(s) {
+                        if *c > 0 {
+                            *c -= 1;
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
         }
     }
     if !added_ask.is_empty() {
@@ -2815,15 +2904,21 @@ fn plan_codex_apply(
         })
         .unwrap_or_default();
 
+    let mut line_present_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for l in existing_text.lines().map(str::trim) {
+        *line_present_counts.entry(l).or_insert(0) += 1;
+    }
     let mut removed_lines = Vec::new();
     let mut dropped_lines = Vec::new();
     if let Some(entry) = recorded {
         for l in &entry.added_lines {
             if !want_set.contains(l.as_str()) {
-                if existing_lines.contains(l.as_str()) {
-                    push_unique(&mut removed_lines, l.clone());
+                let avail = line_present_counts.get_mut(l.as_str());
+                if let Some(c) = avail.filter(|c| **c > 0) {
+                    *c -= 1;
+                    removed_lines.push(l.clone());
                 } else {
-                    push_unique(&mut dropped_lines, l.clone());
+                    dropped_lines.push(l.clone());
                 }
             }
         }
@@ -2855,10 +2950,21 @@ fn plan_codex_apply(
     let mut new_text = if removed_lines.is_empty() {
         existing_text
     } else {
-        let rm_set: BTreeSet<&str> = removed_lines.iter().map(String::as_str).collect();
+        let mut rm_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for l in &removed_lines {
+            *rm_counts.entry(l.as_str()).or_insert(0) += 1;
+        }
         existing_text
             .split_inclusive('\n')
-            .filter(|chunk| !rm_set.contains(chunk.trim()))
+            .filter(|chunk| {
+                if let Some(c) = rm_counts.get_mut(chunk.trim()) {
+                    if *c > 0 {
+                        *c -= 1;
+                        return false;
+                    }
+                }
+                true
+            })
             .collect()
     };
     let mut added_header = false;
@@ -3133,6 +3239,25 @@ fn format_codex_delta_counts(added: usize, removed: usize) -> String {
     parts.join(", ")
 }
 
+fn json_file_unchanged(p: &JsonPlan) -> bool {
+    p.added_allow.is_empty()
+        && p.added_ask.is_empty()
+        && p.removed_allow.is_empty()
+        && p.removed_ask.is_empty()
+}
+
+fn json_has_dropped(p: &JsonPlan) -> bool {
+    !p.dropped_allow.is_empty() || !p.dropped_ask.is_empty()
+}
+
+fn codex_file_unchanged(p: &CodexPlan) -> bool {
+    p.added_lines.is_empty() && p.removed_lines.is_empty()
+}
+
+fn codex_has_dropped(p: &CodexPlan) -> bool {
+    !p.dropped_lines.is_empty()
+}
+
 fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
     options: &Options,
     env: &Env,
@@ -3144,13 +3269,20 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
     let writable = !is_check && !options.dry_run;
     let mut items = Vec::new();
     let mut has_error = false;
-    let mut has_changes = false;
+    let mut has_file_changes = false;
+    let mut has_record_changes = false;
 
-    // Read manifest once (read-only) so planning can identify old Rusterm-added
-    // rules to remove and avoid flagging them as user-owned wider rules.
-    let prior_manifest = load_manifest_with_snapshot(env, false)
-        .map(|(m, _, _)| m)
-        .unwrap_or_default();
+    // Load manifest once and keep its snapshot so apply verifies it did not
+    // change during confirmation. Missing manifest is OK; read/parse/symlink
+    // errors fail immediately (including in --check).
+    let (mut manifest, mut manifest_snap, manifest_mode) =
+        match load_manifest_with_snapshot(env, writable) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                let _ = writeln!(stderr, "{CLI} setup permission: {err}");
+                return 1;
+            }
+        };
 
     for agent in selected_agents(options) {
         if !agent_installed(agent, &env.path) {
@@ -3161,7 +3293,7 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
             continue;
         }
         let path = agent.config_path(env);
-        let recorded = find_manifest_entry(&prior_manifest, agent, &path);
+        let recorded = find_manifest_entry(&manifest, agent, &path);
         let planned = match agent {
             Agent::Claude => plan_json_apply(
                 agent,
@@ -3172,11 +3304,8 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
                 writable,
             )
             .map(|p| {
-                if p.added_allow.is_empty()
-                    && p.added_ask.is_empty()
-                    && p.removed_allow.is_empty()
-                    && p.removed_ask.is_empty()
-                {
+                let unchanged = json_file_unchanged(&p);
+                if unchanged && (is_check || !json_has_dropped(&p)) {
                     ApplyItem::UpToDate {
                         agent,
                         path: p.path,
@@ -3195,11 +3324,8 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
                 writable,
             )
             .map(|p| {
-                if p.added_allow.is_empty()
-                    && p.added_ask.is_empty()
-                    && p.removed_allow.is_empty()
-                    && p.removed_ask.is_empty()
-                {
+                let unchanged = json_file_unchanged(&p);
+                if unchanged && (is_check || !json_has_dropped(&p)) {
                     ApplyItem::UpToDate {
                         agent,
                         path: p.path,
@@ -3210,7 +3336,8 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
                 }
             }),
             Agent::Codex => plan_codex_apply(env, recorded, writable).map(|p| {
-                if p.added_lines.is_empty() && p.removed_lines.is_empty() {
+                let unchanged = codex_file_unchanged(&p);
+                if unchanged && (is_check || !codex_has_dropped(&p)) {
                     ApplyItem::UpToDate {
                         agent,
                         path: p.path,
@@ -3223,8 +3350,22 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
         };
         match planned {
             Ok(item) => {
-                if matches!(item, ApplyItem::Json(_) | ApplyItem::Codex(_)) {
-                    has_changes = true;
+                match &item {
+                    ApplyItem::Json(p) => {
+                        if !json_file_unchanged(p) {
+                            has_file_changes = true;
+                        } else if json_has_dropped(p) {
+                            has_record_changes = true;
+                        }
+                    }
+                    ApplyItem::Codex(p) => {
+                        if !codex_file_unchanged(p) {
+                            has_file_changes = true;
+                        } else if codex_has_dropped(p) {
+                            has_record_changes = true;
+                        }
+                    }
+                    _ => {}
                 }
                 items.push(item);
             }
@@ -3234,6 +3375,7 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
             }
         }
     }
+    let has_changes = has_file_changes || has_record_changes;
 
     if !options.json {
         for item in &items {
@@ -3260,24 +3402,33 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
                     }
                 }
                 ApplyItem::Json(p) => {
-                    let verb = if p.existed { "update" } else { "create" };
-                    let delta = format_delta_counts(
-                        p.added_allow.len(),
-                        p.removed_allow.len(),
-                        p.added_ask.len(),
-                        p.removed_ask.len(),
-                    );
-                    let old_note = if !p.removed_allow.is_empty() || !p.removed_ask.is_empty() {
-                        "; old rules from earlier policy"
+                    if json_file_unchanged(p) && json_has_dropped(p) {
+                        let dropped = p.dropped_allow.len() + p.dropped_ask.len();
+                        let _ = writeln!(
+                            stdout,
+                            "{}: will clean stale manifest record ({dropped} dropped old entry/entries; file unchanged)",
+                            p.agent.as_str()
+                        );
                     } else {
-                        ""
-                    };
-                    let _ = writeln!(
-                        stdout,
-                        "{}: will {verb} {} ({delta}{old_note})",
-                        p.agent.as_str(),
-                        p.path.display(),
-                    );
+                        let verb = if p.existed { "update" } else { "create" };
+                        let delta = format_delta_counts(
+                            p.added_allow.len(),
+                            p.removed_allow.len(),
+                            p.added_ask.len(),
+                            p.removed_ask.len(),
+                        );
+                        let old_note = if !p.removed_allow.is_empty() || !p.removed_ask.is_empty() {
+                            "; old rules from earlier policy"
+                        } else {
+                            ""
+                        };
+                        let _ = writeln!(
+                            stdout,
+                            "{}: will {verb} {} ({delta}{old_note})",
+                            p.agent.as_str(),
+                            p.path.display(),
+                        );
+                    }
                     if is_check {
                         print_check_sections(stdout, p.agent, &p.wider_rules, options.verbose);
                     }
@@ -3297,19 +3448,27 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
                     }
                 }
                 ApplyItem::Codex(p) => {
-                    let verb = if p.existed { "update" } else { "create" };
-                    let delta =
-                        format_codex_delta_counts(p.added_lines.len(), p.removed_lines.len());
-                    let old_note = if !p.removed_lines.is_empty() {
-                        "; old rules from earlier policy"
+                    if codex_file_unchanged(p) && codex_has_dropped(p) {
+                        let dropped = p.dropped_lines.len();
+                        let _ = writeln!(
+                            stdout,
+                            "codex: will clean stale manifest record ({dropped} dropped old entry/entries; file unchanged)"
+                        );
                     } else {
-                        ""
-                    };
-                    let _ = writeln!(
-                        stdout,
-                        "codex: will {verb} {} ({delta}{old_note})",
-                        p.path.display(),
-                    );
+                        let verb = if p.existed { "update" } else { "create" };
+                        let delta =
+                            format_codex_delta_counts(p.added_lines.len(), p.removed_lines.len());
+                        let old_note = if !p.removed_lines.is_empty() {
+                            "; old rules from earlier policy"
+                        } else {
+                            ""
+                        };
+                        let _ = writeln!(
+                            stdout,
+                            "codex: will {verb} {} ({delta}{old_note})",
+                            p.path.display(),
+                        );
+                    }
                     if is_check {
                         print_check_sections(stdout, Agent::Codex, &p.wider_rules, options.verbose);
                     }
@@ -3336,7 +3495,7 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
                 serde_json::to_string_pretty(&value).unwrap_or_default()
             );
         }
-        return if has_changes || has_error { 1 } else { 0 };
+        return if has_file_changes || has_error { 1 } else { 0 };
     }
 
     if options.dry_run {
@@ -3394,14 +3553,10 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
         let _ = writeln!(stderr, "{CLI} setup permission: {err}");
         return 1;
     }
-    let (mut manifest, mut manifest_snap, manifest_mode) =
-        match load_manifest_with_snapshot(env, true) {
-            Ok(loaded) => loaded,
-            Err(err) => {
-                let _ = writeln!(stderr, "{CLI} setup permission: {err}");
-                return 1;
-            }
-        };
+    if let Err(err) = verify_snapshot(&manifest_path(env), &manifest_snap) {
+        let _ = writeln!(stderr, "{CLI} setup permission: {err}");
+        return 1;
+    }
 
     let mut write_error = has_error;
     for item in &items {
@@ -3414,6 +3569,7 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
             snapshot,
             mode,
             new_bytes,
+            file_unchanged,
             fresh,
             rm_allow,
             rm_ask,
@@ -3431,6 +3587,7 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
                 &p.snapshot,
                 p.mode,
                 &p.new_bytes,
+                json_file_unchanged(p),
                 ManifestEntry {
                     path: p.path.to_string_lossy().into_owned(),
                     base_dir: Some(p.base_dir.to_string_lossy().into_owned()),
@@ -3460,6 +3617,7 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
                 &p.snapshot,
                 p.mode,
                 &p.new_bytes,
+                codex_file_unchanged(p),
                 ManifestEntry {
                     path: p.path.to_string_lossy().into_owned(),
                     base_dir: Some(p.base_dir.to_string_lossy().into_owned()),
@@ -3485,23 +3643,27 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
             }
         };
 
-        if let Err(err) =
-            check_no_symlinks_under(base_dir, path).and_then(|()| verify_snapshot(path, snapshot))
-        {
-            let _ = writeln!(stderr, "{}: {err}", agent.as_str());
-            write_error = true;
-            continue;
+        if !file_unchanged {
+            if let Err(err) = check_no_symlinks_under(base_dir, path)
+                .and_then(|()| verify_snapshot(path, snapshot))
+            {
+                let _ = writeln!(stderr, "{}: {err}", agent.as_str());
+                write_error = true;
+                continue;
+            }
         }
 
         let backup_path = match original_bytes {
-            Some(orig) if existed => match write_backup(path, orig, env.now_secs) {
-                Ok(bp) => Some(bp.to_string_lossy().into_owned()),
-                Err(err) => {
-                    let _ = writeln!(stderr, "{}: {err}", agent.as_str());
-                    write_error = true;
-                    continue;
+            Some(orig) if existed && !file_unchanged => {
+                match write_backup(path, orig, env.now_secs) {
+                    Ok(bp) => Some(bp.to_string_lossy().into_owned()),
+                    Err(err) => {
+                        let _ = writeln!(stderr, "{}: {err}", agent.as_str());
+                        write_error = true;
+                        continue;
+                    }
                 }
-            },
+            }
             _ => None,
         };
 
@@ -3540,6 +3702,11 @@ fn run_apply_or_check<R: BufRead, W: Write, E: Write>(
             let _ = writeln!(stderr, "{CLI} setup permission: {err}");
             write_error = true;
             break;
+        }
+
+        if file_unchanged {
+            // Record-only cleanup: settings file already matches the new policy.
+            continue;
         }
 
         // Re-verify right before atomic rename so content, identity, and mode still match.
