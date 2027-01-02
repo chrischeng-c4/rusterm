@@ -17,8 +17,9 @@ use crate::sessions::{Asker, NoShell, Sessions, Tab};
 use crate::window_transport::said_no;
 use crate::{
     canonical_or_self, discover, expand_dir_path, git_head, has_not_started, requested_layout,
-    resolve_workspace_index, rpc_workspace_update, show, tab_id, with_kinds, workspace_info_json,
-    Rusterm, Session, SessionId, Shared, Workspace,
+    resolve_request_workspace_index, rpc_workspace_update, rpc_workspace_update_inner, show,
+    tab_id, unique_names, with_kinds, workspace_info_json, Rusterm, Session, SessionId, Shared,
+    Workspace,
 };
 
 type Shell = Option<Result<SessionInfo, String>>;
@@ -106,7 +107,7 @@ pub(crate) fn tab_open(
     call: &Call,
 ) -> Result<Reply, String> {
     let (ws_idx, key, ws_name, ws_folder, layout) = state.with(|rusterm| {
-        let idx = resolve_workspace_index(rusterm, params.get("workspace"))?;
+        let idx = resolve_request_workspace_index(rusterm, params)?;
         let ws = &rusterm.workspaces[idx];
         Ok::<_, String>((
             idx,
@@ -604,6 +605,7 @@ struct Create {
     tab_id: String,
     binding: Binding,
     layout: Option<discover::WorktreeLayout>,
+    explicit_name: bool,
     select: bool,
 }
 
@@ -627,17 +629,28 @@ pub(crate) fn workspace_create(
         .and_then(Value::as_str)
         .ok_or("missing required parameter 'folder'")?
         .to_owned();
-    let name = params
+    let explicit_name = params
         .get("name")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref raw) = explicit_name {
+        state.with(|rusterm| {
+            let taken = unique_names::taken_workspaces(rusterm, rusterm.profile_index, None);
+            unique_names::decide_workspace_given(&taken, raw, None)
+        })?;
+    }
+    let name = explicit_name
+        .as_deref()
         .map(|custom| custom.replace(char::is_control, "?"));
+    let has_explicit_name = explicit_name.is_some();
     let create = Create {
         profile: state.with(|h| h.profile.id.clone()),
         tab_id: tab_id::new(),
         binding: state.with(|h| h.profile.binding()),
         layout,
+        explicit_name: has_explicit_name,
         select: params
             .get("select")
             .and_then(Value::as_bool)
@@ -690,7 +703,7 @@ pub(crate) fn workspace_update(
         .is_some_and(|name| name.trim().is_empty());
     let on = if cleared && given("folder").is_none() {
         shared.0.with(|h| {
-            let index = resolve_workspace_index(h, params.get("workspace"))?;
+            let index = resolve_request_workspace_index(h, params)?;
             let ws = &h.workspaces[index];
             Ok::<_, String>(ws.folder.clone().map(|folder| (folder, ws.key.number())))
         })?
@@ -716,8 +729,11 @@ pub(crate) fn workspace_update(
                 .ok_or("the workspace was closed meanwhile")?;
             in_profile(shared, sessions, profile, || {
                 params["workspace"] = shared.0.with(|h| h.workspace_of(key)).into();
+                if let Some(obj) = params.as_object_mut() {
+                    obj.remove("workspace_from_env");
+                }
                 call.exists("the workspace was changed, and only its folder was not looked at");
-                rpc_workspace_update(shared, sessions, &params).map(with_kinds)
+                rpc_workspace_update_inner(shared, sessions, &params, true).map(with_kinds)
             })
         })
     })))
@@ -752,6 +768,21 @@ fn add_workspace(
             name,
             shell,
         } = made;
+        let name = state.with(|rusterm| {
+            let taken = unique_names::taken_workspaces(rusterm, rusterm.profile_index, None);
+            if create.explicit_name {
+                unique_names::decide_workspace_given(&taken, &name, None)
+            } else {
+                Ok(unique_names::decide_workspace_auto(&taken, &name))
+            }
+        });
+        let name = match name {
+            Ok(name) => name,
+            Err(err) => {
+                unused(sessions, &shell);
+                return Err(err);
+            }
+        };
         let select = create.select && !state.with(Rusterm::has_modal_open);
         let tab = new_tab(
             sessions,

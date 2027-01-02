@@ -44,7 +44,7 @@ pub(crate) fn refused(c: char) -> bool {
 }
 
 /// `text` in at most `limit` bytes.
-fn cut(text: &str, limit: usize) -> &str {
+pub(crate) fn cut(text: &str, limit: usize) -> &str {
     let mut end = text.len().min(limit);
     while !text.is_char_boundary(end) {
         end -= 1;

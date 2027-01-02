@@ -319,6 +319,7 @@ fn cli_parses_all_flags_and_workspace_defaults() {
                 rpc.params,
                 json!({
                     "workspace": "faberline",
+                    "workspace_from_env": true,
                     "cwd": "/tmp/repo",
                     "worktree": "feat-cli",
                     "branch": "feat/cli",
@@ -353,7 +354,10 @@ fn cli_parses_all_flags_and_workspace_defaults() {
     match cmd {
         Command::Rpc(rpc) => {
             assert_eq!(rpc.method, "workspace.discover");
-            assert_eq!(rpc.params, json!({ "workspace": "my-ws" }));
+            assert_eq!(
+                rpc.params,
+                json!({ "workspace": "my-ws", "workspace_from_env": true })
+            );
         }
         other => panic!("expected Rpc, got {other:?}"),
     }
@@ -403,7 +407,7 @@ fn cli_parses_all_flags_and_workspace_defaults() {
             assert!(!rpc.json);
             assert_eq!(
                 rpc.params,
-                json!({ "workspace": "env-ws", "folder": "/tmp/next" })
+                json!({ "workspace": "env-ws", "workspace_from_env": true, "folder": "/tmp/next" })
             );
         }
         other => panic!("expected Rpc, got {other:?}"),

@@ -62,20 +62,40 @@ pub(crate) fn add_caller(socket: &Path, params: &mut Value) -> Result<(), String
         // Session scope comes from the client process, not MCP arguments.
         obj.remove("_caller");
         // Another instance must treat this tab as an external client.
-        let owned = crate::is_tab_owner(socket, crate::names::var!("TAB_SOCKET"));
-        if let (true, Ok(profile), Ok(id)) = (
-            owned,
-            std::env::var(crate::names::var!("PROFILE_ID")),
-            std::env::var(crate::names::var!("SESSION_ID")),
-        ) {
-            let id = id.parse::<u64>().map_err(|_| "Invalid calling session")?;
+        if let Some((id, profile)) = crate::caller_identity(socket)? {
             obj.insert(
                 "_caller".into(),
-                json!({"session_id":id,"profile_id":profile}),
+                json!({"session_id": id, "profile_id": profile}),
             );
         }
     }
     Ok(())
+}
+
+/// Sends a CLI RPC request: attaches `_caller` when running inside a tab of
+/// `socket`, or omits `*_from_env` flags when running in an external shell so
+/// the window resolves the workspace name as before.
+fn send_cli_request(
+    socket: &Path,
+    method: &str,
+    mut params: Value,
+    patience: &mut Patience,
+) -> Result<Value, Failed> {
+    if let Some(obj) = params.as_object_mut() {
+        // Session scope comes from the client process, not arguments.
+        obj.remove("_caller");
+        // Another instance must treat this tab as an external client.
+        if let Some((id, profile)) = crate::caller_identity(socket)? {
+            obj.insert(
+                "_caller".into(),
+                json!({"session_id": id, "profile_id": profile}),
+            );
+        } else {
+            obj.remove("workspace_from_env");
+            obj.remove("caller_workspace_from_env");
+        }
+    }
+    crate::caller::ask(socket, method, params, patience)
 }
 
 /// [`request`] for a command that a person or a script started: it says once
@@ -587,8 +607,9 @@ fn parse_new_work(args: &[String], default_ws: Option<&str>) -> Result<Command, 
         });
     }
     request.name = name.ok_or_else(|| format!("missing required argument <name>.\n{}", usage()))?;
-    if request.workspace.is_none() {
+    if request.workspace.is_none() && default_ws.is_some() {
         request.workspace = default_ws.map(str::to_owned);
+        request.workspace_from_env = true;
     }
     Ok(Command::NewWork { request, json })
 }
@@ -1223,6 +1244,7 @@ fn parse_tab(args: &[String], default_ws: Option<&str>) -> Result<Command, Strin
         if let Some(params) = call.params.as_object_mut() {
             if params.contains_key("target") {
                 params.insert("caller_workspace".to_owned(), ws.into());
+                params.insert("caller_workspace_from_env".to_owned(), Value::Bool(true));
             }
         }
     }
@@ -1461,6 +1483,7 @@ fn parse_ws_update(args: &[String], default_ws: Option<&str>) -> Result<Command,
         }
     }
 
+    let ws_from_env = workspace.is_none() && default_ws.is_some();
     let resolved = workspace.or_else(|| default_ws.map(str::to_owned));
     let mut params = Map::new();
     if let Some(mode) = layout {
@@ -1469,6 +1492,9 @@ fn parse_ws_update(args: &[String], default_ws: Option<&str>) -> Result<Command,
     }
     if let Some(ws) = resolved {
         params.insert("workspace".to_owned(), workspace_param(&ws));
+    }
+    if ws_from_env {
+        params.insert("workspace_from_env".to_owned(), Value::Bool(true));
     }
     if let Some(name) = name {
         params.insert("name".to_owned(), Value::String(name));
@@ -1828,10 +1854,14 @@ fn parse_ws_discover(args: &[String], default_ws: Option<&str>) -> Result<Comman
         i += 1;
     }
 
+    let ws_from_env = workspace.is_none() && default_ws.is_some();
     let resolved = workspace.or_else(|| default_ws.map(str::to_owned));
     let mut params = Map::new();
     if let Some(ws) = resolved {
         params.insert("workspace".to_owned(), workspace_param(&ws));
+    }
+    if ws_from_env {
+        params.insert("workspace_from_env".to_owned(), Value::Bool(true));
     }
 
     Ok(Command::Rpc(RpcCall {
@@ -2054,6 +2084,7 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
         }
     }
 
+    let ws_from_env = workspace.is_none() && default_ws.is_some();
     let resolved_ws = workspace.or_else(|| default_ws.map(str::to_owned));
     if agent.is_some() || role.is_some() {
         if cmd.is_some() {
@@ -2080,6 +2111,7 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
                 role,
                 agent,
                 workspace: resolved_ws.map(|ws| workspace_param(&ws)),
+                workspace_from_env: ws_from_env,
                 auth_source,
                 model,
                 effort,
@@ -2100,6 +2132,9 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
     let mut params = Map::new();
     if let Some(ws) = resolved_ws {
         params.insert("workspace".to_owned(), workspace_param(&ws));
+    }
+    if ws_from_env {
+        params.insert("workspace_from_env".to_owned(), Value::Bool(true));
     }
     if let Some(cwd) = cwd {
         params.insert("cwd".to_owned(), Value::String(cwd));
@@ -2534,10 +2569,14 @@ fn parse_tab_sort(args: &[String], default_ws: Option<&str>) -> Result<Command, 
 
     let order =
         order.ok_or_else(|| format!("missing required argument <order>. Usage: {USAGE}"))?;
+    let ws_from_env = workspace.is_none() && default_ws.is_some();
     let resolved_ws = workspace.or_else(|| default_ws.map(str::to_owned));
     let mut params = Map::new();
     if let Some(ws) = resolved_ws {
         params.insert("workspace".to_owned(), workspace_param(&ws));
+    }
+    if ws_from_env {
+        params.insert("workspace_from_env".to_owned(), Value::Bool(true));
     }
     params.insert("order".to_owned(), Value::String(order.as_str().to_owned()));
 
@@ -2837,6 +2876,7 @@ fn parse_tab_auto_nudge(args: &[String], default_ws: Option<&str>) -> Result<Com
     params.insert("mode".to_owned(), Value::String(pos[1].clone()));
     if let Some(ws) = default_ws {
         params.insert("caller_workspace".to_owned(), Value::String(ws.to_owned()));
+        params.insert("caller_workspace_from_env".to_owned(), Value::Bool(true));
     }
     Ok(Command::Rpc(RpcCall {
         method: "tab.auto_nudge",
@@ -2887,6 +2927,7 @@ fn parse_tab_wait(args: &[String], default_ws: Option<&str>) -> Result<Command, 
     params.insert("target".to_owned(), Value::String(target));
     if let Some(ws) = default_ws {
         params.insert("caller_workspace".to_owned(), Value::String(ws.to_owned()));
+        params.insert("caller_workspace_from_env".to_owned(), Value::Bool(true));
     }
     Ok(Command::Rpc(RpcCall {
         method: "tab.wait",
@@ -2939,6 +2980,7 @@ fn parse_msg(args: &[String], default_ws: Option<&str>) -> Result<Command, Strin
             }
             if let Some(ws) = default_ws {
                 params.insert("caller_workspace".to_owned(), Value::String(ws.to_owned()));
+                params.insert("caller_workspace_from_env".to_owned(), Value::Bool(true));
             }
             if let Ok(sid) = std::env::var(crate::names::var!("SESSION_ID")) {
                 let owned = crate::is_tab_owner(&socket_path(), crate::names::var!("TAB_SOCKET"));
@@ -3094,7 +3136,7 @@ fn execute_rpc<W: Write, E: Write>(
 ) -> i32 {
     let params = call.params.clone();
     let answer = ask_and_say(stderr, |patience| {
-        request(socket, call.method, params, patience)
+        send_cli_request(socket, call.method, params, patience)
     });
     match answer {
         Ok(result) => {
