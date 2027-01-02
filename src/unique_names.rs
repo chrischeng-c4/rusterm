@@ -383,6 +383,36 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     store::replace(path, &bytes)
 }
 
+fn workspace_has_name(rusterm: &Rusterm, profile_name: &str, ws_name: &str) -> bool {
+    rusterm
+        .profiles
+        .iter()
+        .filter(|desk| desk.profile.name == profile_name)
+        .any(|desk| desk.workspaces.iter().any(|ws| ws.name == ws_name))
+}
+
+/// Verifies pending entries against the current window state before clearing
+/// them: a pending workspace rename whose `new` name is not present (e.g. a
+/// failed flush or manual rename before the next start) is dropped so
+/// `names-changed.json` never reports a change that did not stay. Non-workspace
+/// pending entries are left untouched for step 2b.
+fn reconcile_pending_entries(changes: &mut Vec<NameChange>, rusterm: &Rusterm) {
+    changes.retain(|c| {
+        if !c.pending {
+            return true;
+        }
+        match c.kind {
+            ChangeKind::Workspace => workspace_has_name(rusterm, &c.profile, &c.new),
+            ChangeKind::Tab => true,
+        }
+    });
+    for c in changes.iter_mut() {
+        if c.pending && c.kind == ChangeKind::Workspace {
+            c.pending = false;
+        }
+    }
+}
+
 /// Runs first-start workspace name repair after both start paths have built the
 /// full window state and before any tab starts a shell.
 ///
@@ -394,13 +424,14 @@ pub(crate) fn apply_first_start_repair(
     ws_file: Option<&Path>,
     saver: Option<&Saver>,
 ) {
-    let _ = apply_first_start_repair_with(rusterm, ws_file, saver, |_| Ok(()));
+    let _ = apply_first_start_repair_with(rusterm, ws_file, saver, FLUSH_TIMEOUT, |_| Ok(()));
 }
 
 fn apply_first_start_repair_with(
     rusterm: &mut Rusterm,
     ws_file: Option<&Path>,
     saver: Option<&Saver>,
+    flush_timeout: Duration,
     mut hook: impl FnMut(&'static str) -> io::Result<()>,
 ) -> Result<Vec<NameChange>, String> {
     let repairs = plan_workspace_repairs(rusterm);
@@ -430,10 +461,9 @@ fn apply_first_start_repair_with(
 
     if repairs.is_empty() && has_pending {
         // Recover from an interruption after `workspaces.json` was flushed but
-        // before `pending` was cleared in `names-changed.json`.
-        for c in &mut existing.changes {
-            c.pending = false;
-        }
+        // before `pending` was cleared in `names-changed.json`. Only keep
+        // pending workspace entries whose `new` name is actually present.
+        reconcile_pending_entries(&mut existing.changes, rusterm);
         if let Err(err) =
             hook("before_clear_pending").and_then(|()| write_json_atomic(&changed_path, &existing))
         {
@@ -442,6 +472,10 @@ fn apply_first_start_repair_with(
         }
         return Ok(Vec::new());
     }
+
+    // Drop stale pending workspace entries (and clear any whose rename landed
+    // before the crash) before merging the new repairs.
+    reconcile_pending_entries(&mut existing.changes, rusterm);
 
     // Step 1: backup copy of the window state *before* the rename.
     let before_saved: Saved = rusterm.saved();
@@ -487,7 +521,7 @@ fn apply_first_start_repair_with(
         .and_then(|()| {
             let (tx, rx) = mpsc::channel();
             saver.flush(after_saved, tx);
-            rx.recv_timeout(FLUSH_TIMEOUT)
+            rx.recv_timeout(flush_timeout)
                 .map_err(|e| format!("flush timed out: {e}"))?
         });
     if let Err(err) = flush_res {
@@ -656,13 +690,19 @@ mod tests {
             store::write(&file, &app.saved()).unwrap();
             let saver = Saver::new(file.clone(), Some(app.saved())).unwrap();
 
-            let res = apply_first_start_repair_with(&mut app, Some(&file), Some(&saver), |pt| {
-                if pt == stop_at {
-                    Err(io::Error::other("simulated crash"))
-                } else {
-                    Ok(())
-                }
-            });
+            let res = apply_first_start_repair_with(
+                &mut app,
+                Some(&file),
+                Some(&saver),
+                FLUSH_TIMEOUT,
+                |pt| {
+                    if pt == stop_at {
+                        Err(io::Error::other("simulated crash"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
             assert!(res.is_err(), "{stop_at} should fail");
             drop(saver);
 
@@ -789,5 +829,133 @@ mod tests {
         form.name = Some("api".to_owned());
         // Once the user types a name explicitly, show what they typed.
         assert_eq!(form.name_shown(None, &existing), "api");
+    }
+
+    #[test]
+    fn stale_pending_entry_whose_new_name_is_absent_is_dropped() {
+        let dir = Dir::new("stale-pending");
+        let file = dir.0.join("workspaces.json");
+        // User renamed the duplicate by hand to "manual" before this start,
+        // while "real-2" actually landed.
+        let mut app = Rusterm::new(vec![ws("dup"), ws("manual"), ws("real"), ws("real-2")]);
+        store::write(&file, &app.saved()).unwrap();
+        let saver = Saver::new(file.clone(), Some(app.saved())).unwrap();
+        let pending_list = NamesChangedFile {
+            version: CHANGED_VERSION,
+            changes: vec![
+                NameChange {
+                    kind: ChangeKind::Workspace,
+                    profile: "Default".to_owned(),
+                    tab_id: None,
+                    old: "dup".to_owned(),
+                    new: "dup-2".to_owned(),
+                    why: ChangeReason::Taken,
+                    pending: true,
+                },
+                NameChange {
+                    kind: ChangeKind::Workspace,
+                    profile: "Default".to_owned(),
+                    tab_id: None,
+                    old: "real".to_owned(),
+                    new: "real-2".to_owned(),
+                    why: ChangeReason::Taken,
+                    pending: true,
+                },
+                NameChange {
+                    kind: ChangeKind::Tab,
+                    profile: "Default".to_owned(),
+                    tab_id: Some("tab-9".to_owned()),
+                    old: "x".to_owned(),
+                    new: "real:x".to_owned(),
+                    why: ChangeReason::Taken,
+                    pending: true,
+                },
+            ],
+        };
+        write_json_atomic(&names_changed_path(&file), &pending_list).unwrap();
+
+        apply_first_start_repair(&mut app, Some(&file), Some(&saver));
+        drop(saver);
+
+        let (changed, corrupt) = load_changed_file(&names_changed_path(&file));
+        assert!(!corrupt);
+        // Stale `dup -> dup-2` dropped; real `real -> real-2` cleared; tab left pending.
+        assert_eq!(changed.changes.len(), 2, "{changed:?}");
+        assert_eq!(changed.changes[0].new, "real-2");
+        assert!(!changed.changes[0].pending);
+        assert_eq!(changed.changes[1].kind, ChangeKind::Tab);
+        assert!(changed.changes[1].pending);
+    }
+
+    #[test]
+    fn flush_timeout_reverts_memory_while_late_flush_writes_file_and_next_start_reconciles() {
+        let dir = Dir::new("timeout-late-flush");
+        let file = dir.0.join("workspaces.json");
+        let mut app = Rusterm::new(vec![ws("dup"), ws("dup")]);
+        store::write(&file, &app.saved()).unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let write_file = file.clone();
+        let saver = Saver::writing(
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            Some(app.saved()),
+            move |saved| {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                store::write(&write_file, saved)
+            },
+        )
+        .unwrap();
+
+        let res = apply_first_start_repair_with(
+            &mut app,
+            Some(&file),
+            Some(&saver),
+            Duration::from_millis(40),
+            |_| Ok(()),
+        );
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("flush timed out"));
+        // Make sure the saver thread really entered the blocked write.
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Right after timeout: window reverted to old names, file still has old
+        // names, list still has `pending: true`.
+        let mem_names: Vec<&str> = app.workspaces.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(mem_names, vec!["dup", "dup"]);
+        let disk_during = match store::load(&file) {
+            store::Loaded::Saved(s) => s,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(disk_during.workspaces[1].name, "dup");
+        let (list_during, _) = load_changed_file(&names_changed_path(&file));
+        assert_eq!(list_during.changes.len(), 1);
+        assert!(list_during.changes[0].pending);
+
+        // Now release the blocked write: the saver writes the new names anyway.
+        let _ = release_tx.send(());
+        drop(saver);
+        let disk_after = match store::load(&file) {
+            store::Loaded::Saved(s) => s,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(disk_after.workspaces[0].name, "dup");
+        assert_eq!(disk_after.workspaces[1].name, "dup-2");
+        // Window in memory still had old names; list still has pending: true.
+        let (list_after, _) = load_changed_file(&names_changed_path(&file));
+        assert_eq!(list_after.changes.len(), 1);
+        assert!(list_after.changes[0].pending);
+
+        // Next start sees the flushed new names, keeps the single entry, and
+        // clears `pending`.
+        let mut app2 = Rusterm::restored(&disk_after, |p| p.display().to_string());
+        let saver2 = Saver::new(file.clone(), Some(disk_after)).unwrap();
+        apply_first_start_repair(&mut app2, Some(&file), Some(&saver2));
+        drop(saver2);
+        let (list_final, _) = load_changed_file(&names_changed_path(&file));
+        assert_eq!(list_final.changes.len(), 1);
+        assert!(!list_final.changes[0].pending);
     }
 }

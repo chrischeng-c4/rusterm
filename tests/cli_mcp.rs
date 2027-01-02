@@ -319,6 +319,7 @@ fn cli_parses_all_flags_and_workspace_defaults() {
                 rpc.params,
                 json!({
                     "workspace": "faberline",
+                    "workspace_from_env": true,
                     "cwd": "/tmp/repo",
                     "worktree": "feat-cli",
                     "branch": "feat/cli",
@@ -353,7 +354,10 @@ fn cli_parses_all_flags_and_workspace_defaults() {
     match cmd {
         Command::Rpc(rpc) => {
             assert_eq!(rpc.method, "workspace.discover");
-            assert_eq!(rpc.params, json!({ "workspace": "my-ws" }));
+            assert_eq!(
+                rpc.params,
+                json!({ "workspace": "my-ws", "workspace_from_env": true })
+            );
         }
         other => panic!("expected Rpc, got {other:?}"),
     }
@@ -403,7 +407,7 @@ fn cli_parses_all_flags_and_workspace_defaults() {
             assert!(!rpc.json);
             assert_eq!(
                 rpc.params,
-                json!({ "workspace": "env-ws", "folder": "/tmp/next" })
+                json!({ "workspace": "env-ws", "workspace_from_env": true, "folder": "/tmp/next" })
             );
         }
         other => panic!("expected Rpc, got {other:?}"),
@@ -790,6 +794,7 @@ fn cli_roundtrip_all_commands_against_mock_socket() {
             "method": "tab.open",
             "params": {
                 "workspace": "rusterm",
+                "workspace_from_env": true,
                 "worktree": "cli-mcp",
                 "branch": "feat/cli-mcp",
                 "base": "main",
@@ -1304,7 +1309,7 @@ fn cli_ws_pin_move_sort_and_tab_move_sort_roundtrip() {
     );
     assert_eq!(
         recorded[7]["params"],
-        json!({ "workspace": "test-platform", "order": "name" })
+        json!({ "workspace": "test-platform", "workspace_from_env": true, "order": "name" })
     );
 }
 

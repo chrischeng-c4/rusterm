@@ -7,12 +7,19 @@ mod support;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rusterm::control::send_request;
+use rusterm::daemon::{DaemonLayout, DaemonServer, SpawnSessionRequest};
+use rusterm::daemon_client::DaemonClient;
+use rusterm::notify::NoopNotifier;
+use rusterm::terminal::SpawnOptions;
 use rusterm::Launch;
 use serde_json::{json, Value};
+use std::sync::Arc;
+use support::home::Alone;
 use support::{sh, Scratch, PATIENCE};
 use surface_app::{EditKey, Event};
 use surface_platform::Clipboard;
@@ -54,6 +61,109 @@ impl ControlWin {
         };
         win.harness.draw();
         win
+    }
+
+    fn open_with_daemon(tag: &str, file: Option<PathBuf>, daemon_sock: PathBuf) -> Self {
+        let dir = Scratch::new(tag);
+        let n = SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let socket = PathBuf::from(format!("/tmp/rt-uw-{tag}-{}-{n}.sock", std::process::id()));
+        let _ = fs::remove_file(&socket);
+        let sock_for_app = socket.clone();
+        let harness = Harness::open(1000., 700., move |wake| {
+            rusterm::live_app_with_daemon_and_control(
+                move || wake.wake(),
+                || {
+                    Ok(Launch {
+                        options: sh("echo ready; exec cat"),
+                        fallback: false,
+                    })
+                },
+                Clipboard::memory(),
+                file,
+                Arc::new(NoopNotifier),
+                daemon_sock,
+                Some(sock_for_app),
+            )
+        });
+        let mut win = Self {
+            harness,
+            socket,
+            _dir: dir,
+        };
+        win.harness.draw();
+        win
+    }
+
+    fn open_with_shell(tag: &str, file: Option<PathBuf>, options: SpawnOptions) -> Self {
+        let dir = Scratch::new(tag);
+        let n = SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let socket = PathBuf::from(format!("/tmp/rt-uw-{tag}-{}-{n}.sock", std::process::id()));
+        let _ = fs::remove_file(&socket);
+        let sock_for_app = socket.clone();
+        let harness = Harness::open(1000., 700., move |wake| {
+            rusterm::live_app_with_control(
+                move || wake.wake(),
+                move || {
+                    Ok(Launch {
+                        options: options.clone(),
+                        fallback: false,
+                    })
+                },
+                Clipboard::memory(),
+                file,
+                sock_for_app,
+            )
+        });
+        let mut win = Self {
+            harness,
+            socket,
+            _dir: dir,
+        };
+        win.harness.draw();
+        win
+    }
+
+    fn run_cli(&mut self, args: &[&str], envs: &[(&str, &str)], cwd: Option<&Path>) -> Value {
+        let sock = self.socket.clone();
+        let args_owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let envs_owned: Vec<(String, String)> = envs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let cwd_owned = cwd.map(Path::to_path_buf);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_rusterm"));
+            cmd.alone();
+            cmd.args(&args_owned)
+                .env("RUSTERM_SOCKET", &sock)
+                .env("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+            if let Some(dir) = cwd_owned {
+                cmd.current_dir(dir);
+            }
+            for (k, v) in envs_owned {
+                cmd.env(k, v);
+            }
+            let _ = tx.send(cmd.output());
+        });
+        let deadline = Instant::now() + PATIENCE;
+        let output = loop {
+            if let Ok(res) = rx.try_recv() {
+                break res.expect("run rusterm cli");
+            }
+            assert!(Instant::now() < deadline, "cli {args:?} timed out");
+            self.harness.take_wake(Duration::from_millis(10));
+            self.harness.draw();
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "cli {args:?} failed ({}):\nstdout={stdout}\nstderr={stderr}",
+            output.status
+        );
+        serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("cli {args:?} invalid json ({e}): {stdout}"))
     }
 
     fn rpc_raw(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -570,4 +680,352 @@ fn dialog_refuses_taken_name_and_disables_save_until_changed() {
         .dom()
         .by_id("workspace-settings-dialog")
         .is_none());
+}
+
+#[test]
+fn both_start_paths_match_newer_snapshot_wins_and_second_start_lists_once() {
+    let dir = Scratch::new("uw-paths");
+    let f1 = dir.folder("f1");
+    let f2 = dir.folder("f2");
+    let f3 = dir.folder("f3");
+    let f4 = dir.folder("f4");
+    let f5 = dir.folder("f5");
+    let f6 = dir.folder("f6");
+    let long_name = "l".repeat(70);
+
+    // Snapshot holds the newer state with duplicates, colons, two profiles, and a long name.
+    // Use valid UUIDs so `attach_listed` reattaches live sessions on the second start.
+    let snapshot_doc = base_v2_file(
+        json!([
+            ws_entry("api", &f1, "10000000-0000-4000-8000-000000000001"),
+            ws_entry("API", &f2, "10000000-0000-4000-8000-000000000002"),
+            ws_entry("api-2", &f3, "10000000-0000-4000-8000-000000000003"),
+            ws_entry("a:b", &f4, "10000000-0000-4000-8000-000000000004"),
+            ws_entry("a-b", &f5, "10000000-0000-4000-8000-000000000005"),
+            ws_entry(&long_name, &f6, "10000000-0000-4000-8000-000000000006")
+        ]),
+        json!([{
+            "profile": { "id": "22222222222222222222222222222222", "name": "Work", "source": "oauth" },
+            "workspaces": [ws_entry_auth("api", &f1, "10000000-0000-4000-8000-000000000007", "oauth")],
+            "selected": 0,
+            "workspace_sort": "manual"
+        }]),
+    );
+    // The Saved payload inside DaemonLayout.snapshot omits the top-level "version" field.
+    let mut snapshot_saved = snapshot_doc.clone();
+    snapshot_saved.as_object_mut().unwrap().remove("version");
+
+    // Start a real daemon holding one live session + the newer snapshot.
+    let d_sock = PathBuf::from(format!("/tmp/rt-uw-daemon-{}.sock", std::process::id()));
+    let _ = fs::remove_file(&d_sock);
+    let server = DaemonServer::start(&d_sock).unwrap();
+    let client = DaemonClient::connect(&d_sock).unwrap();
+    let mut opts = SpawnOptions::new("/bin/sh", "/")
+        .args(["-c", "echo hi; exec cat"])
+        .env("PATH", "/usr/bin:/bin");
+    opts.alone();
+    let _ = client
+        .spawn_session(SpawnSessionRequest::from_options("api".into(), opts, true))
+        .unwrap();
+    let layout = DaemonLayout {
+        snapshot: Some(snapshot_saved),
+        selected: 0,
+        workspaces: Vec::new(),
+    };
+    client.save_layout(layout.clone()).unwrap();
+
+    // workspaces.json on disk is stale (different workspace name).
+    let daemon_store = Scratch::new("uw-paths-daemon-store");
+    let daemon_file = daemon_store.0.join("workspaces.json");
+    save_json(
+        &daemon_file,
+        &base_v2_file(
+            json!([ws_entry("stale-from-file", &f1, "t-old")]),
+            json!([]),
+        ),
+    );
+
+    // Path A: reattach_from_daemon (newer snapshot wins over stale workspaces.json).
+    let mut win_daemon =
+        ControlWin::open_with_daemon("uw-path-a", Some(daemon_file.clone()), d_sock.clone());
+    let def_a: Vec<String> = win_daemon.rpc("workspace.list", json!({}))["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap().to_owned())
+        .collect();
+    win_daemon.rpc("profile.select", json!({ "profile": "Work" }));
+    let work_a: Vec<String> = win_daemon.rpc("workspace.list", json!({}))["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        def_a,
+        vec!["api", "API-3", "api-2", "a-b-2", "a-b", &long_name]
+    );
+    assert_eq!(work_a, vec!["api-4"]);
+    drop(win_daemon);
+
+    // Backup holds the snapshot state (not stale-from-file).
+    let backups: Vec<_> = fs::read_dir(&daemon_store.0)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("workspaces.") && n.contains("bak")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1, "expected 1 backup: {backups:?}");
+    let backup_json: Value = serde_json::from_slice(&fs::read(backups[0].path()).unwrap()).unwrap();
+    assert_eq!(backup_json["workspaces"][0]["name"], "api");
+    assert_eq!(backup_json["workspaces"][1]["name"], "API");
+
+    let changed_path = daemon_store.0.join("names-changed.json");
+    let changed_1: Value = serde_json::from_slice(&fs::read(&changed_path).unwrap()).unwrap();
+    assert_eq!(
+        changed_1["changes"].as_array().unwrap().len(),
+        3,
+        "{changed_1}"
+    );
+
+    // Path B: restored from file with the exact same content gives identical names.
+    let file_store = Scratch::new("uw-paths-file-store");
+    let file_path = file_store.0.join("workspaces.json");
+    save_json(&file_path, &snapshot_doc);
+    let mut win_file = ControlWin::open("uw-path-b", Some(file_path));
+    let def_b: Vec<String> = win_file.rpc("workspace.list", json!({}))["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap().to_owned())
+        .collect();
+    win_file.rpc("profile.select", json!({ "profile": "Work" }));
+    let work_b: Vec<String> = win_file.rpc("workspace.list", json!({}))["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(def_a, def_b);
+    assert_eq!(work_a, work_b);
+    drop(win_file);
+
+    // Second start from rustermd whose snapshot STILL holds the old names: nothing listed twice.
+    client.save_layout(layout).unwrap();
+    let mut win_daemon_2 =
+        ControlWin::open_with_daemon("uw-path-a2", Some(daemon_file), d_sock.clone());
+    let def_a2: Vec<String> = win_daemon_2.rpc("workspace.list", json!({}))["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(def_a2, def_a);
+    let win2_profiles = win_daemon_2.rpc("profile.list", json!({}));
+    win_daemon_2.rpc("profile.select", json!({ "profile": "Work" }));
+    let work_a2 = win_daemon_2.rpc("workspace.list", json!({}));
+    let changed_2: Value = serde_json::from_slice(&fs::read(&changed_path).unwrap()).unwrap();
+    let entries_2 = changed_2["changes"].as_array().unwrap();
+    assert_eq!(
+        entries_2.len(),
+        3,
+        "second start duplicated entries: {changed_2}\nprofiles={win2_profiles}\nwork_a2={work_a2}"
+    );
+    assert!(entries_2.iter().all(|e| e["pending"] != true));
+    drop(win_daemon_2);
+
+    client.shutdown().unwrap();
+    server.join();
+    let _ = fs::remove_file(&d_sock);
+}
+
+#[test]
+fn running_tab_tab_open_wt_new_and_ws_update_across_profiles_and_after_first_start() {
+    let dir = Scratch::new("uw-cli-caller");
+    let f_dup1 = dir.folder("dup1");
+    let f_dup2 = dir.folder("dup2");
+    let f_work_repo = dir.folder("work-repo");
+    let f_work_other = dir.folder("work-other");
+    let f_extra = dir.folder("extra");
+    let store_dir = Scratch::new("uw-cli-caller-store");
+    let file = store_dir.0.join("workspaces.json");
+
+    // Initialize a minimal git repo for `wt new`.
+    let git_ok = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&f_work_repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &dir.0)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git_ok(&["init", "-b", "main"]);
+    fs::write(f_work_repo.join("README.md"), "probe\n").unwrap();
+    git_ok(&["add", "README.md"]);
+    git_ok(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "init",
+    ]);
+
+    // First start repairs Default's second "dup" -> "dup-2".
+    let tab_dup1 = "11111111-1111-4111-8111-111111111111";
+    let tab_dup2 = "22222222-2222-4222-8222-222222222222";
+    let tab_work = "33333333-3333-4333-8333-333333333333";
+    save_json(
+        &file,
+        &base_v2_file(
+            json!([
+                ws_entry("dup", &f_dup1, tab_dup1),
+                ws_entry("dup", &f_dup2, tab_dup2),
+            ]),
+            json!([{
+                "profile": { "id": "33333333333333333333333333333333", "name": "Work", "source": "oauth" },
+                "workspaces": [ws_entry_auth("work-old", &f_work_repo, tab_work, "oauth")],
+                "selected": 0,
+                "workspace_sort": "manual"
+            }]),
+        ),
+    );
+
+    // Stub `agy` that emits OSC 7501 idle and waits on stdin so `wt new` completes cleanly
+    // without touching any real agent binary (`Work` uses `oauth`, so `claude` would pick `RUSTERM_CLAUDE`).
+    let bin_dir = dir.folder("bin");
+    let fake_agy = bin_dir.join("agy");
+    fs::write(
+        &fake_agy,
+        "#!/bin/sh\nprintf '\\033]7501;app=agy:state=idle\\007'\nexec /bin/cat\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_agy).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_agy, perms).unwrap();
+    let path_env = format!(
+        "{}:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin",
+        bin_dir.display()
+    );
+    let mut shell_opts = SpawnOptions::new("/bin/sh", "/")
+        .args(["-c", "exec /bin/sh"])
+        .env("PATH", &path_env);
+    shell_opts.alone();
+
+    let mut win = ControlWin::open_with_shell("uw-cli-caller", Some(file), shell_opts);
+
+    // Part 1: running tab in Default whose workspace was repaired from "dup" to "dup-2".
+    win.rpc("tab.focus", json!({ "target": tab_dup2 }));
+    let dup2_sid = win.rpc("tab.status", json!({ "session_id": tab_dup2 }))["session_id"]
+        .as_u64()
+        .unwrap();
+    let default_profile_id = win.rpc("profile.current", json!({}))["profile_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dup2_sid_s = dup2_sid.to_string();
+    let ctl_sock = win.socket.to_string_lossy().into_owned();
+    let env_dup2 = [
+        ("RUSTERM_WORKSPACE", "dup"),
+        ("RUSTERM_SESSION_ID", dup2_sid_s.as_str()),
+        ("RUSTERM_PROFILE_ID", default_profile_id.as_str()),
+        ("RUSTERM_TAB_SOCKET", ctl_sock.as_str()),
+        ("HOME", dir.0.to_str().unwrap()),
+    ];
+    let opened_dup2 = win.run_cli(
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            f_extra.to_str().unwrap(),
+            "--bg",
+            "--json",
+        ],
+        &env_dup2,
+        None,
+    );
+    assert_eq!(opened_dup2["workspace"], "dup-2");
+
+    // Part 2: tab in Work (a DIFFERENT profile than the shown Default profile).
+    win.rpc("profile.select", json!({ "profile": "Work" }));
+    let work_profile_id = win.rpc("profile.current", json!({}))["profile_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    win.rpc("tab.focus", json!({ "target": tab_work }));
+    let work_sid = win.rpc("tab.status", json!({ "session_id": tab_work }))["session_id"]
+        .as_u64()
+        .unwrap();
+    // Rename `work-old` -> `work-new`, then create another workspace named `work-old`.
+    win.rpc(
+        "workspace.update",
+        json!({ "workspace": "work-old", "name": "work-new" }),
+    );
+    win.rpc(
+        "workspace.create",
+        json!({ "folder": f_work_other, "name": "work-old" }),
+    );
+    // Switch the SHOWN profile back to Default so Work is hidden.
+    win.rpc("profile.select", json!({ "profile": "Default" }));
+
+    let work_sid_s = work_sid.to_string();
+    let env_work = [
+        ("RUSTERM_WORKSPACE", "work-old"),
+        ("RUSTERM_SESSION_ID", work_sid_s.as_str()),
+        ("RUSTERM_PROFILE_ID", work_profile_id.as_str()),
+        ("RUSTERM_TAB_SOCKET", ctl_sock.as_str()),
+        ("HOME", dir.0.to_str().unwrap()),
+        ("PATH", path_env.as_str()),
+    ];
+
+    // Real CLI `ws update` targets `work-new` in hidden profile Work.
+    let updated = win.run_cli(
+        &["ws", "update", "--auto-nudge", "on", "--json"],
+        &env_work,
+        None,
+    );
+    assert_eq!(updated["name"], "work-new");
+    assert_eq!(updated["auto_nudge"], "on");
+
+    // Real CLI `tab open` targets `work-new` in hidden profile Work.
+    let opened = win.run_cli(
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            f_extra.to_str().unwrap(),
+            "--bg",
+            "--json",
+        ],
+        &env_work,
+        None,
+    );
+    assert_eq!(opened["workspace"], "work-new");
+
+    // Real CLI `wt new` targets `work-new` in hidden profile Work.
+    let wt_out = win.run_cli(
+        &[
+            "wt",
+            "new",
+            "wt-probe",
+            "--agent",
+            "agy",
+            "--prompt",
+            "check caller workspace",
+            "--bg",
+            "--json",
+        ],
+        &env_work,
+        Some(&f_work_repo),
+    );
+    assert_eq!(wt_out["workspace"], "work-new");
 }
