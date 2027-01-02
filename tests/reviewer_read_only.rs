@@ -1,0 +1,849 @@
+//! Read-only reviewer launch tests (#515).
+//!
+//! Uses only isolated temp dirs (`tests/support/home.rs`), a mock control
+//! socket server, and stand-in agent scripts. Starts no real agent and reads
+//! no user settings or credentials.
+
+#[path = "support/home.rs"]
+mod home;
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use home::Alone;
+use serde_json::{json, Value};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new() -> Self {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from(format!("/tmp/rt-ro515-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).expect("temp dir");
+        Self(fs::canonicalize(&path).expect("canonical temp dir"))
+    }
+
+    fn join(&self, part: &str) -> PathBuf {
+        self.0.join(part)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn script(path: &Path, body: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+const STANDIN_AGENT: &str = r#"printf '%s\0' "$@" > "$OUT/args.tmp"
+printf '%s' "$0" > "$OUT/program"
+pwd -P > "$OUT/cwd"
+/bin/mv "$OUT/args.tmp" "$OUT/args"
+exec /bin/sleep 8"#;
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("HOME", dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .output()
+        .expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[derive(Default)]
+struct MockState {
+    methods: Vec<String>,
+    profile: Value,
+    workspaces: Vec<Value>,
+    tabs: Vec<Value>,
+    program: String,
+    status: String,
+    tab_env: Vec<(String, String)>,
+    run_line: bool,
+    children: Vec<std::process::Child>,
+}
+
+struct MockApp {
+    socket: PathBuf,
+    state: Arc<Mutex<MockState>>,
+    stop: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl MockApp {
+    fn start(dir: &Dir, profile: Value, ws_folder: &Path, program: &str) -> Self {
+        let socket = dir.join("ctl.sock");
+        let _ = fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).expect("bind mock socket");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let tab_env = vec![
+            ("OUT".to_owned(), dir.join("out").to_string_lossy().into_owned()),
+            ("HOME".to_owned(), dir.join("home").to_string_lossy().into_owned()),
+            (
+                "PATH".to_owned(),
+                format!("{}:/usr/bin:/bin", dir.join("bin").display()),
+            ),
+        ];
+        let state = Arc::new(Mutex::new(MockState {
+            profile,
+            workspaces: vec![json!({
+                "index": 0,
+                "name": "ws",
+                "folder": ws_folder,
+                "selected": true,
+            })],
+            program: program.to_owned(),
+            status: "running".to_owned(),
+            tab_env,
+            run_line: true,
+            ..MockState::default()
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let st = Arc::clone(&state);
+        let sp = Arc::clone(&stop);
+        let join = thread::spawn(move || {
+            while !sp.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut line = String::new();
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = BufReader::new(&stream).read_line(&mut line);
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        let req: Value = serde_json::from_str(&line).expect("valid rpc json");
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or_default().to_owned();
+                        let params = &req["params"];
+                        let result = {
+                            let mut s = st.lock().unwrap();
+                            s.methods.push(method.clone());
+                            match method.as_str() {
+                                "profile.current" | "profile.roles" => s.profile.clone(),
+                                "workspace.list" => json!({"workspaces": s.workspaces}),
+                                "tab.list" => json!({"tabs": s.tabs}),
+                                "tab.status" => {
+                                    json!({"session_id": params["session_id"], "program": s.program, "status": s.status})
+                                }
+                                "tab.open" => {
+                                    let cwd = params["cwd"].as_str().unwrap_or(".").to_owned();
+                                    let cmd = params["cmd"].as_str().unwrap_or_default().to_owned();
+                                    let session_name = params["session_name"]
+                                        .as_str()
+                                        .unwrap_or("ws:tab")
+                                        .to_owned();
+                                    let session_id = 7u64;
+                                    if s.run_line && !cmd.is_empty() {
+                                        let mut sh = Command::new("/bin/sh");
+                                        sh.arg("-c")
+                                            .arg(&cmd)
+                                            .current_dir(&cwd)
+                                            .stdin(Stdio::null())
+                                            .stdout(Stdio::null())
+                                            .stderr(Stdio::null());
+                                        for (k, v) in &s.tab_env {
+                                            sh.env(k, v);
+                                        }
+                                        s.children.push(sh.spawn().expect("spawn tab line"));
+                                    }
+                                    json!({
+                                        "session_id": session_id,
+                                        "workspace": "ws",
+                                        "path": cwd,
+                                        "session_name": session_name,
+                                    })
+                                }
+                                _ => json!({}),
+                            }
+                        };
+                        let resp = json!({"id": id, "ok": true, "result": result});
+                        let _ = writeln!(stream, "{resp}");
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            socket,
+            state,
+            stop,
+            join: Some(join),
+        }
+    }
+
+    fn methods(&self) -> Vec<String> {
+        self.state.lock().unwrap().methods.clone()
+    }
+}
+
+impl Drop for MockApp {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+        let mut s = self.state.lock().unwrap();
+        for mut c in s.children.drain(..) {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+struct World {
+    dir: Dir,
+    home: PathBuf,
+    bin: PathBuf,
+    out: PathBuf,
+    repo: PathBuf,
+    plain: PathBuf,
+}
+
+impl World {
+    fn new() -> Self {
+        let dir = Dir::new();
+        let home = dir.join("home");
+        let bin = dir.join("bin");
+        let out = dir.join("out");
+        let repo = dir.join("repo");
+        let plain = dir.join("plain");
+        for p in [&home, &bin, &out, &repo, &plain] {
+            fs::create_dir_all(p).unwrap();
+        }
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        script(&bin.join("claude"), STANDIN_AGENT);
+        script(
+            &bin.join("agy"),
+            &format!(
+                "if [ \"$1\" = \"models\" ]; then\n  printf '%s' 'gemini-helium  Helium\\n'\n  exit 0\nfi\n{STANDIN_AGENT}"
+            ),
+        );
+        script(
+            &bin.join("codex"),
+            &format!(
+                "if [ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ]; then\n  printf '%s' '{{\"models\":[{{\"slug\":\"gpt-6.3-astra\",\"display_name\":\"Astra\",\"supported_reasoning_levels\":[{{\"effort\":\"low\"}},{{\"effort\":\"persistent\"}}]}}]}}'\n  exit 0\nfi\n{STANDIN_AGENT}"
+            ),
+        );
+        Self {
+            dir,
+            home,
+            bin,
+            out,
+            repo,
+            plain,
+        }
+    }
+
+    fn path_env(&self) -> String {
+        format!("{}:/usr/bin:/bin", self.bin.display())
+    }
+
+    fn cli(&self, socket: &Path, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_rusterm"))
+            .args(args)
+            .alone()
+            .current_dir(&self.repo)
+            .env("HOME", &self.home)
+            .env("PATH", self.path_env())
+            .env("RUSTERM_SOCKET", socket)
+            .env("OUT", &self.out)
+            .env("RUSTERM_AGENT_CONTEXT", "0")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("rusterm runs")
+    }
+
+    fn mcp(&self, socket: &Path, tool_name: &str, arguments: Value) -> Value {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+            .arg("mcp")
+            .alone()
+            .current_dir(&self.repo)
+            .env("HOME", &self.home)
+            .env("PATH", self.path_env())
+            .env("RUSTERM_SOCKET", socket)
+            .env("OUT", &self.out)
+            .env("RUSTERM_AGENT_CONTEXT", "0")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("mcp spawns");
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": arguments,
+            }
+        });
+        {
+            let stdin = child.stdin.as_mut().unwrap();
+            writeln!(stdin, "{req}").unwrap();
+            stdin.flush().unwrap();
+        }
+        drop(child.stdin.take());
+        let mut line = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let _ = child.wait();
+        serde_json::from_str(&line).expect("mcp json")
+    }
+
+    fn read_args(&self) -> Vec<String> {
+        let file = self.out.join("args");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(bytes) = fs::read(&file) {
+                return bytes
+                    .split(|&b| b == 0)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| String::from_utf8_lossy(p).into_owned())
+                    .collect();
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("stand-in agent did not write args");
+    }
+}
+
+fn claude_reviewer_profile() -> Value {
+    json!({
+        "profile_id": "default",
+        "name": "Default",
+        "auth_source": "native",
+        "roles": {
+            "reviewer": {
+                "agent": "claude",
+                "model": "sonnet",
+                "effort": "low",
+                "source": "profile"
+            }
+        }
+    })
+}
+
+fn assert_no_bypass_flags(args: &[String]) {
+    for banned in [
+        "--dangerously-skip-permissions",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--dangerously-bypass-hook-trust",
+    ] {
+        assert!(!args.iter().any(|a| a == banned), "bypass flag found: {args:?}");
+    }
+}
+
+fn extract_settings_json(args: &[String]) -> Value {
+    let idx = args
+        .iter()
+        .position(|a| a == "--settings")
+        .unwrap_or_else(|| panic!("missing --settings in {args:?}"));
+    let raw = args.get(idx + 1).expect("settings value");
+    serde_json::from_str(raw).unwrap_or_else(|e| panic!("invalid --settings JSON ({e}): {raw}"))
+}
+
+fn assert_claude_read_only_args(args: &[String], expected_dir: &Path, expected_socket: &Path) {
+    assert_no_bypass_flags(args);
+    let pm = args
+        .iter()
+        .position(|a| a == "--permission-mode")
+        .expect("missing --permission-mode");
+    assert_eq!(args.get(pm + 1).map(String::as_str), Some("dontAsk"));
+
+    let tools = args
+        .iter()
+        .position(|a| a == "--tools")
+        .expect("missing --tools");
+    assert_eq!(
+        args.get(tools + 1).map(String::as_str),
+        Some("Read,Glob,Grep,Bash")
+    );
+
+    let settings = extract_settings_json(args);
+    let sandbox = &settings["sandbox"];
+    assert_eq!(sandbox["enabled"], true, "{settings}");
+    assert_eq!(sandbox["autoAllowBashIfSandboxed"], true, "{settings}");
+    assert_eq!(sandbox["failIfUnavailable"], true, "{settings}");
+    assert_eq!(sandbox["allowUnsandboxedCommands"], false, "{settings}");
+    assert_eq!(
+        sandbox["filesystem"]["denyWrite"],
+        json!([expected_dir]),
+        "{settings}"
+    );
+    assert_eq!(
+        sandbox["network"]["allowUnixSockets"],
+        json!([expected_socket]),
+        "{settings}"
+    );
+}
+
+#[test]
+fn tab_open_reviewer_claude_launches_read_only_with_option_like_prompt() {
+    let w = World::new();
+    let app = MockApp::start(&w.dir, claude_reviewer_profile(), &w.repo, "claude");
+    let out = w.cli(
+        &app.socket,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            w.plain.to_str().unwrap(),
+            "--role",
+            "reviewer",
+            "--prompt",
+            "--dangerously-skip-permissions please review this diff",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["role"], "reviewer");
+    assert_eq!(body["read_only"], true);
+
+    let args = w.read_args();
+    let sep = args.iter().position(|a| a == "--").expect("missing --");
+    assert_claude_read_only_args(&args[..sep], &w.plain, &app.socket);
+    assert!(args[..sep].iter().any(|a| a == "--model=sonnet"), "{args:?}");
+    assert!(args[..sep].iter().any(|a| a == "--effort=low"), "{args:?}");
+    assert_eq!(
+        args.get(sep + 1).map(String::as_str),
+        Some("--dangerously-skip-permissions please review this diff"),
+        "{args:?}"
+    );
+}
+
+#[test]
+fn wt_new_reviewer_claude_launches_read_only_and_merges_settings() {
+    let w = World::new();
+    let app = MockApp::start(&w.dir, claude_reviewer_profile(), &w.repo, "claude");
+    let mut tab_env = app.state.lock().unwrap().tab_env.clone();
+    tab_env.push(("RUSTERM_AGENT_CONTEXT".into(), "1".into()));
+    tab_env.push((
+        "RUSTERM_CLAUDE_SETTINGS".into(),
+        json!({
+            "statusLine": {"type": "command", "command": "tap"},
+            "sandbox": {"allowUnsandboxedCommands": true}
+        })
+        .to_string(),
+    ));
+    app.state.lock().unwrap().tab_env = tab_env;
+    let out = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .args([
+            "wt",
+            "new",
+            "rev-ro",
+            "--base",
+            "main",
+            "--role",
+            "reviewer",
+            "--prompt",
+            "Review branch changes.",
+            "--json",
+        ])
+        .alone()
+        .current_dir(&w.repo)
+        .env("HOME", &w.home)
+        .env("PATH", w.path_env())
+        .env("RUSTERM_SOCKET", &app.socket)
+        .env("OUT", &w.out)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["role"], "reviewer");
+    assert_eq!(body["read_only"], true);
+    let wt_path = PathBuf::from(body["worktree"].as_str().unwrap());
+
+    let args = w.read_args();
+    let sep = args.iter().position(|a| a == "--").expect("missing --");
+    assert_claude_read_only_args(&args[..sep], &wt_path, &app.socket);
+    let settings = extract_settings_json(&args[..sep]);
+    assert_eq!(
+        settings["statusLine"]["command"], "tap",
+        "must preserve RUSTERM_CLAUDE_SETTINGS: {settings}"
+    );
+    assert_eq!(
+        settings["sandbox"]["allowUnsandboxedCommands"], false,
+        "env settings must not weaken read-only sandbox: {settings}"
+    );
+}
+
+#[test]
+fn mcp_open_tab_and_new_worktree_pass_identical_read_only_options() {
+    let w1 = World::new();
+    let app1 = MockApp::start(&w1.dir, claude_reviewer_profile(), &w1.repo, "claude");
+    let resp1 = w1.mcp(
+        &app1.socket,
+        "rusterm_open_tab",
+        json!({
+            "cwd": w1.plain,
+            "role": "reviewer",
+            "prompt": "Check the PR."
+        }),
+    );
+    assert_eq!(resp1["result"]["isError"], false, "{resp1}");
+    let body1: Value =
+        serde_json::from_str(resp1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body1["read_only"], true);
+    assert_claude_read_only_args(&w1.read_args(), &w1.plain, &app1.socket);
+
+    let w2 = World::new();
+    let app2 = MockApp::start(&w2.dir, claude_reviewer_profile(), &w2.repo, "claude");
+    let resp2 = w2.mcp(
+        &app2.socket,
+        "rusterm_new_worktree",
+        json!({
+            "name": "mcp-rev",
+            "base": "main",
+            "role": "reviewer",
+            "prompt": "Check the PR."
+        }),
+    );
+    assert_eq!(resp2["result"]["isError"], false, "{resp2}");
+    let body2: Value =
+        serde_json::from_str(resp2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body2["read_only"], true);
+    let wt2 = PathBuf::from(body2["worktree"].as_str().unwrap());
+    assert_claude_read_only_args(&w2.read_args(), &wt2, &app2.socket);
+}
+
+#[test]
+fn unsupported_reviewer_agents_are_refused_before_any_change() {
+    let w = World::new();
+    // Default reviewer is codex (currently unsupported).
+    let app = MockApp::start(
+        &w.dir,
+        json!({"profile_id": "default", "name": "Default", "auth_source": "native"}),
+        &w.repo,
+        "codex",
+    );
+    for (label, args) in [
+        (
+            "tab open default codex",
+            vec![
+                "tab",
+                "open",
+                "--cwd",
+                w.plain.to_str().unwrap(),
+                "--role",
+                "reviewer",
+            ],
+        ),
+        (
+            "tab open agy override",
+            vec![
+                "tab",
+                "open",
+                "--cwd",
+                w.plain.to_str().unwrap(),
+                "--role",
+                "reviewer",
+                "--agent",
+                "agy",
+            ],
+        ),
+        (
+            "wt new default codex",
+            vec!["wt", "new", "refused-wt", "--base", "main", "--role", "reviewer"],
+        ),
+    ] {
+        let out = w.cli(&app.socket, &args);
+        assert_ne!(out.status.code(), Some(0), "{label} must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--writable") && stderr.contains("claude"),
+            "{label}: error must explain how to proceed: {stderr}"
+        );
+    }
+    let methods = app.methods();
+    assert!(
+        !methods.iter().any(|m| m == "tab.open" || m == "workspace.list"),
+        "refused reviewer must not open a tab or list workspaces: {methods:?}"
+    );
+    assert!(
+        !w.dir.join("refused-wt").exists(),
+        "refused reviewer must not create a worktree"
+    );
+}
+
+#[test]
+fn writable_opt_in_allows_unsupported_reviewer_and_reports_false() {
+    let w = World::new();
+    let app = MockApp::start(
+        &w.dir,
+        json!({"profile_id": "default", "name": "Default", "auth_source": "native"}),
+        &w.repo,
+        "codex",
+    );
+    let out = w.cli(
+        &app.socket,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            w.plain.to_str().unwrap(),
+            "--role",
+            "reviewer",
+            "--writable",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["role"], "reviewer");
+    assert_eq!(body["read_only"], false);
+    let args = w.read_args();
+    assert!(!args.iter().any(|a| a == "--permission-mode"), "{args:?}");
+    assert!(!args.iter().any(|a| a == "--settings"), "{args:?}");
+
+    // MCP writable: true works the same way.
+    let w2 = World::new();
+    let app2 = MockApp::start(
+        &w2.dir,
+        json!({"profile_id": "default", "name": "Default", "auth_source": "native"}),
+        &w2.repo,
+        "agy",
+    );
+    let resp = w2.mcp(
+        &app2.socket,
+        "rusterm_open_tab",
+        json!({
+            "cwd": w2.plain,
+            "role": "reviewer",
+            "agent": "agy",
+            "writable": true
+        }),
+    );
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+    let body2: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body2["read_only"], false);
+}
+
+#[test]
+fn writable_is_refused_without_reviewer_role() {
+    let w = World::new();
+    let app = MockApp::start(
+        &w.dir,
+        json!({"profile_id": "default", "name": "Default", "auth_source": "native"}),
+        &w.repo,
+        "claude",
+    );
+    for args in [
+        vec![
+            "tab",
+            "open",
+            "--cwd",
+            w.plain.to_str().unwrap(),
+            "--agent",
+            "claude",
+            "--writable",
+        ],
+        vec![
+            "tab",
+            "open",
+            "--cwd",
+            w.plain.to_str().unwrap(),
+            "--role",
+            "worker",
+            "--writable",
+        ],
+        vec![
+            "tab",
+            "open",
+            "--cwd",
+            w.plain.to_str().unwrap(),
+            "--role",
+            "planner",
+            "--writable",
+        ],
+        vec![
+            "wt",
+            "new",
+            "bad-w",
+            "--role",
+            "console",
+            "--writable",
+        ],
+    ] {
+        let out = w.cli(&app.socket, &args);
+        assert_ne!(out.status.code(), Some(0), "{args:?} must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("only be used with --role reviewer")
+                || stderr.contains("only be used with role 'reviewer'"),
+            "{args:?}: {stderr}"
+        );
+    }
+    let resp = w.mcp(
+        &app.socket,
+        "rusterm_open_tab",
+        json!({
+            "cwd": w.plain,
+            "role": "worker",
+            "writable": true
+        }),
+    );
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+    assert!(app.methods().is_empty(), "must refuse before any RPC");
+}
+
+#[test]
+fn profile_roles_reports_reviewer_read_only_support_and_reason() {
+    let w = World::new();
+    // Default codex reviewer -> read_only: false with reason.
+    let app = MockApp::start(
+        &w.dir,
+        json!({
+            "profile_id": "default",
+            "name": "Default",
+            "roles": {
+                "reviewer": {
+                    "agent": "codex",
+                    "model": "gpt-6.3-astra",
+                    "effort": "persistent",
+                    "source": "default",
+                    "read_only": false,
+                    "read_only_supported": false,
+                    "read_only_reason": "codex has no reliable read-only mode that can report over a Unix socket yet (docs/agents.md)"
+                }
+            }
+        }),
+        &w.repo,
+        "codex",
+    );
+    let out = w.cli(&app.socket, &["profile", "roles"]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("read_only: false"), "{stdout}");
+    assert!(stdout.contains("no reliable read-only mode"), "{stdout}");
+
+    // Directly check `roles::RoleDefaults::describe()` for claude vs agy vs codex.
+    let mut roles = rusterm::roles::RoleDefaults::Empty;
+    let default_desc = roles.describe();
+    assert_eq!(default_desc["reviewer"]["read_only"], false);
+    assert_eq!(default_desc["reviewer"]["read_only_supported"], false);
+    assert!(default_desc["reviewer"]["read_only_reason"]
+        .as_str()
+        .is_some_and(|s| s.contains("codex")));
+
+    roles
+        .set(rusterm::roles::AgentRole::Reviewer, "claude", Some("sonnet"), Some("low"))
+        .unwrap();
+    let claude_desc = roles.describe();
+    assert_eq!(claude_desc["reviewer"]["read_only"], true);
+    assert_eq!(claude_desc["reviewer"]["read_only_supported"], true);
+    assert!(claude_desc["reviewer"]["read_only_reason"].is_null());
+
+    roles
+        .set(rusterm::roles::AgentRole::Reviewer, "agy", None, None)
+        .unwrap();
+    let agy_desc = roles.describe();
+    assert_eq!(agy_desc["reviewer"]["read_only"], false);
+    assert_eq!(agy_desc["reviewer"]["read_only_supported"], false);
+    assert!(agy_desc["reviewer"]["read_only_reason"]
+        .as_str()
+        .is_some_and(|s| s.contains("agy")));
+}
+
+#[test]
+fn non_reviewer_roles_and_plain_launch_stay_unchanged() {
+    let w = World::new();
+    let app = MockApp::start(
+        &w.dir,
+        json!({"profile_id": "default", "name": "Default", "auth_source": "native"}),
+        &w.repo,
+        "claude",
+    );
+    let out = w.cli(
+        &app.socket,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            w.plain.to_str().unwrap(),
+            "--role",
+            "planner",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["read_only"], false);
+    let args = w.read_args();
+    assert!(!args.iter().any(|a| a == "--permission-mode"), "{args:?}");
+    assert!(!args.iter().any(|a| a == "--tools"), "{args:?}");
+    assert!(!args.iter().any(|a| a == "--settings"), "{args:?}");
+}
+
+#[test]
+fn mcp_schema_exposes_writable_and_user_consent_rule() {
+    let tools = rusterm::mcp::tool_definitions();
+    let list = tools.as_array().unwrap();
+    for tool_name in ["rusterm_new_worktree", "rusterm_open_tab"] {
+        let tool = list.iter().find(|t| t["name"] == tool_name).unwrap();
+        let writable = &tool["inputSchema"]["properties"]["writable"];
+        assert_eq!(writable["type"], "boolean", "{tool_name}: {writable}");
+        let desc = writable["description"].as_str().unwrap_or_default();
+        assert!(
+            desc.contains("user") && desc.contains("reviewer"),
+            "{tool_name}: {desc}"
+        );
+    }
+}
