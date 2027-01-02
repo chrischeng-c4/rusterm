@@ -306,9 +306,15 @@ fn short_name_finds_prefixed_tab_in_own_workspace_and_never_crosses() {
         .iter()
         .any(|m| m["session_id"] == d_only_sid || m["to"] == "only-notes");
     assert!(!sent_to_d_only, "only-notes received text: {history}");
-    let folder_screen = win.rpc("tab.read", json!({ "session_id": d_folder_sid, "lines": 20 }));
+    let folder_screen = win.rpc(
+        "tab.read",
+        json!({ "session_id": d_folder_sid, "lines": 20 }),
+    );
     assert!(
-        !folder_screen["text"].as_str().unwrap_or("").contains("should-not-send"),
+        !folder_screen["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("should-not-send"),
         "only-folder received text: {folder_screen}"
     );
 
@@ -646,11 +652,17 @@ fn legacy_cross_workspace_hint_names_real_selector_not_folder_collision() {
     let f_legacy = dir.folder("legacy");
     let mut win = ControlWin::open("ft-legacy-hint", None);
 
-    win.rpc("workspace.create", json!({ "name": "rusterm", "folder": f_r }));
+    win.rpc(
+        "workspace.create",
+        json!({ "name": "rusterm", "folder": f_r }),
+    );
     let caller = open_tab(&mut win, "rusterm", &f_r, Some("rusterm:console"));
     let caller_sid = caller["session_id"].as_u64().unwrap();
 
-    win.rpc("workspace.create", json!({ "name": "notes", "folder": f_assets }));
+    win.rpc(
+        "workspace.create",
+        json!({ "name": "notes", "folder": f_assets }),
+    );
     let tab_a = open_tab(&mut win, "notes", &f_assets, Some("legacy"));
     let tab_a_sid = tab_a["session_id"].as_u64().unwrap();
     let _tab_b = open_tab(&mut win, "notes", &f_legacy, None);
@@ -662,7 +674,7 @@ fn legacy_cross_workspace_hint_names_real_selector_not_folder_collision() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains(&format!("legacy (workspace 'notes', #{tab_a_sid})"))
-            && !stderr.contains("notes:legacy"),
+            && !stderr.contains(&format!("notes:legacy (#{tab_a_sid})")),
         "hint must show real legacy name without synthesizing notes:legacy, got: {stderr}"
     );
 

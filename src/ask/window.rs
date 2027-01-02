@@ -1124,8 +1124,15 @@ fn resolve_ask_target(
                 })
         })
         .collect();
-    let matched =
-        crate::find_tab::find(&candidates, target, Some(&ws.name)).map_err(|e| e.to_string())?;
+    let matched = crate::find_tab::find(
+        &candidates,
+        target,
+        Some(crate::find_tab::CallerWorkspace::Index {
+            index: ws_idx,
+            name: &ws.name,
+        }),
+    )
+    .map_err(|e| e.to_string())?;
     if matched.ws_idx == ws_idx && matched.session_id == Some(console_id) {
         return Ok(console_id);
     }

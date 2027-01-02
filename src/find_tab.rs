@@ -33,6 +33,7 @@ impl<'a> Candidate<'a> {
             tab_id: self.tab_id.to_owned(),
             workspace: self.workspace.to_owned(),
             display_name: self.display_name().to_owned(),
+            has_session_name: self.session_name.is_some(),
         }
     }
 }
@@ -46,24 +47,60 @@ pub(crate) struct MatchInfo {
     pub tab_id: String,
     pub workspace: String,
     pub display_name: String,
+    /// `true` when `display_name` is an explicit `session_name`; `false` when it
+    /// is the tab's folder name.
+    pub has_session_name: bool,
 }
 
 impl MatchInfo {
-    /// Formats as `<workspace>:<name> (#<session_id>)` (or `(<tab_id>)` when
-    /// not started), avoiding duplicating `<workspace>:` when the display name
-    /// already starts with it.
+    /// Formats a tab for ambiguity and cross-workspace hint messages without
+    /// synthesizing `<workspace>:<name>` for legacy unprefixed names (which
+    /// could collide with a folder of that name in step 5).
     pub(crate) fn label(&self) -> String {
-        let already_prefixed = self.display_name.split_once(':').is_some_and(|(p, _)| {
-            unique_names::compare_key(p) == unique_names::compare_key(&self.workspace)
-        });
-        let name = if already_prefixed {
-            self.display_name.clone()
-        } else {
-            format!("{}:{}", self.workspace, self.display_name)
+        let id = match self.session_id {
+            Some(id) => format!("#{id}"),
+            None => self.tab_id.clone(),
         };
-        match self.session_id {
-            Some(id) => format!("{name} (#{id})"),
-            None => format!("{name} ({})", self.tab_id),
+        if self.has_session_name {
+            let already_prefixed = self.display_name.split_once(':').is_some_and(|(p, _)| {
+                unique_names::compare_key(p) == unique_names::compare_key(&self.workspace)
+            });
+            if already_prefixed {
+                format!("{} ({id})", self.display_name)
+            } else {
+                format!(
+                    "{} (workspace '{}', {id})",
+                    self.display_name, self.workspace
+                )
+            }
+        } else {
+            format!("{}:{} ({id})", self.workspace, self.display_name)
+        }
+    }
+}
+
+/// The caller's workspace: exact index when the calling tab is known to the
+/// window (safe even if two workspaces temporarily share a name), or a name
+/// when supplied without a known calling tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallerWorkspace<'a> {
+    Index { index: usize, name: &'a str },
+    Name(&'a str),
+}
+
+impl<'a> CallerWorkspace<'a> {
+    fn name(&self) -> &'a str {
+        match *self {
+            Self::Index { name, .. } | Self::Name(name) => name,
+        }
+    }
+
+    fn matches(&self, c: &Candidate<'_>) -> bool {
+        match *self {
+            Self::Index { index, .. } => c.ws_idx == index,
+            Self::Name(name) => {
+                unique_names::compare_key(c.workspace) == unique_names::compare_key(name)
+            }
         }
     }
 }
@@ -154,7 +191,7 @@ fn pick_in_step(
 pub(crate) fn find(
     candidates: &[Candidate<'_>],
     target: &str,
-    caller_ws: Option<&str>,
+    caller_ws: Option<CallerWorkspace<'_>>,
 ) -> Result<MatchInfo, FindError> {
     let target = target.trim();
 
@@ -177,7 +214,6 @@ pub(crate) fn find(
     }
 
     let target_key = unique_names::compare_key(target);
-    let caller_key = caller_ws.map(unique_names::compare_key);
 
     // 3. Whole `session_name` in any workspace of this profile.
     {
@@ -203,9 +239,9 @@ pub(crate) fn find(
         let mut folded = Vec::new();
         for c in candidates {
             let Some(sn) = c.session_name else { continue };
-            match &caller_key {
-                Some(ck) => {
-                    if unique_names::compare_key(c.workspace) != *ck {
+            match caller_ws {
+                Some(caller) => {
+                    if !caller.matches(c) {
                         continue;
                     }
                     let full = format!("{}:{target}", c.workspace);
@@ -254,8 +290,8 @@ pub(crate) fn find(
             }
         } else {
             for c in candidates {
-                if let Some(ck) = &caller_key {
-                    if unique_names::compare_key(c.workspace) != *ck {
+                if let Some(caller) = caller_ws {
+                    if !caller.matches(c) {
                         continue;
                     }
                 }
@@ -273,10 +309,10 @@ pub(crate) fn find(
 
     // Not found: when called from a tab, list whole names in other workspaces
     // whose short name or folder would match.
-    let other_workspaces = match &caller_key {
-        Some(ck) => candidates
+    let other_workspaces = match caller_ws {
+        Some(caller) => candidates
             .iter()
-            .filter(|c| unique_names::compare_key(c.workspace) != *ck)
+            .filter(|c| !caller.matches(c))
             .filter(|c| {
                 let short_matches = c
                     .session_name
@@ -292,7 +328,7 @@ pub(crate) fn find(
 
     Err(FindError::NotFound {
         target: target.to_owned(),
-        caller_ws: caller_ws.map(str::to_owned),
+        caller_ws: caller_ws.map(|c| c.name().to_owned()),
         other_workspaces,
     })
 }
@@ -357,16 +393,21 @@ mod tests {
             tab(0, 5, Some(8), u8, "rusterm", Some("rusterm:casetab"), "c2"),
         ];
 
+        let caller = CallerWorkspace::Name;
+
         // Step 1: number (and missing number never falls through).
-        assert_eq!(find(&list, "3", Some("notes")).unwrap().session_id, Some(3));
+        assert_eq!(
+            find(&list, "3", Some(caller("notes"))).unwrap().session_id,
+            Some(3)
+        );
         assert!(matches!(
-            find(&list, "99", Some("rusterm")),
+            find(&list, "99", Some(caller("rusterm"))),
             Err(FindError::SessionNotFound(99))
         ));
 
         // Step 2: UUID (any letter case; missing UUID never falls through).
         assert_eq!(
-            find(&list, &u2.to_uppercase(), Some("rusterm"))
+            find(&list, &u2.to_uppercase(), Some(caller("rusterm")))
                 .unwrap()
                 .session_id,
             Some(2)
@@ -375,24 +416,26 @@ mod tests {
             find(
                 &list,
                 "99999999-9999-9999-9999-999999999999",
-                Some("rusterm")
+                Some(caller("rusterm"))
             ),
             Err(FindError::TabIdNotFound(_))
         ));
 
         // Step 3: whole name in any workspace, including legacy unprefixed and colon inside.
         assert_eq!(
-            find(&list, "rusterm:planner", Some("notes"))
+            find(&list, "rusterm:planner", Some(caller("notes")))
                 .unwrap()
                 .session_id,
             Some(1)
         );
         assert_eq!(
-            find(&list, "legacy", Some("rusterm")).unwrap().session_id,
+            find(&list, "legacy", Some(caller("rusterm")))
+                .unwrap()
+                .session_id,
             Some(2)
         );
         assert_eq!(
-            find(&list, "rusterm:fix:login", Some("notes"))
+            find(&list, "rusterm:fix:login", Some(caller("notes")))
                 .unwrap()
                 .session_id,
             Some(3)
@@ -400,48 +443,60 @@ mod tests {
 
         // Step 4: short name in caller's workspace (including colon inside).
         assert_eq!(
-            find(&list, "planner", Some("rusterm")).unwrap().session_id,
+            find(&list, "planner", Some(caller("rusterm")))
+                .unwrap()
+                .session_id,
             Some(1)
         );
         assert_eq!(
-            find(&list, "fix:login", Some("rusterm"))
+            find(&list, "fix:login", Some(caller("rusterm")))
                 .unwrap()
                 .session_id,
             Some(3)
         );
         // Step 4 beats step 5 when both name and folder match in caller's workspace.
         assert_eq!(
-            find(&list, "alpha", Some("rusterm")).unwrap().session_id,
+            find(&list, "alpha", Some(caller("rusterm")))
+                .unwrap()
+                .session_id,
             Some(4)
         );
         // Exact match beats folded match within step 4.
         assert_eq!(
-            find(&list, "CaseTab", Some("rusterm")).unwrap().session_id,
+            find(&list, "CaseTab", Some(caller("rusterm")))
+                .unwrap()
+                .session_id,
             Some(7)
         );
         assert_eq!(
-            find(&list, "casetab", Some("rusterm")).unwrap().session_id,
+            find(&list, "casetab", Some(caller("rusterm")))
+                .unwrap()
+                .session_id,
             Some(8)
         );
 
         // Step 5: folder `<folder>` in caller's workspace and `<workspace>:<folder>`.
         assert_eq!(
-            find(&list, "notes:planner", Some("rusterm"))
+            find(&list, "notes:planner", Some(caller("rusterm")))
                 .unwrap()
                 .session_id,
             Some(6)
         );
         assert_eq!(
-            find(&list, "planner", Some("notes")).unwrap().session_id,
+            find(&list, "planner", Some(caller("notes")))
+                .unwrap()
+                .session_id,
             Some(6)
         );
         assert_eq!(
-            find(&list, "login", Some("rusterm")).unwrap().session_id,
+            find(&list, "login", Some(caller("rusterm")))
+                .unwrap()
+                .session_id,
             Some(3)
         );
 
         // Cross-workspace short name refused with hint naming whole name and number.
-        let err = find(&list, "solo", Some("rusterm")).unwrap_err();
+        let err = find(&list, "solo", Some(caller("rusterm"))).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("notes:solo (#6)"),
@@ -465,7 +520,7 @@ mod tests {
             tab(1, 0, Some(2), u2, "notes", Some("planner"), "dir"),
         ];
         assert_eq!(
-            find(&with_legacy_planner, "planner", Some("rusterm"))
+            find(&with_legacy_planner, "planner", Some(caller("rusterm")))
                 .unwrap()
                 .session_id,
             Some(2)
@@ -477,7 +532,7 @@ mod tests {
             tab(1, 0, Some(2), u2, "notes", None, "box"),
         ];
         assert_eq!(
-            find(&name_vs_folder, "notes:box", Some("notes"))
+            find(&name_vs_folder, "notes:box", Some(caller("notes")))
                 .unwrap()
                 .session_id,
             Some(1)
@@ -500,7 +555,7 @@ mod tests {
 
         // Case-insensitive exact-less match still works.
         assert_eq!(
-            find(&list, "CASETAB", Some("rusterm")).unwrap_err(),
+            find(&list, "CASETAB", Some(caller("rusterm"))).unwrap_err(),
             FindError::Ambiguous {
                 target: "CASETAB".to_owned(),
                 matches: vec![list[6].info(), list[7].info()],
@@ -509,7 +564,56 @@ mod tests {
 
         // Not-started tab label uses tab_id.
         let cold = vec![tab(0, 0, None, u1, "rusterm", Some("rusterm:Sleep"), "dir")];
-        let err = find(&cold, "sleep", Some("notes")).unwrap_err().to_string();
+        let err = find(&cold, "sleep", Some(caller("notes")))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains(&format!("rusterm:Sleep ({u1})")), "{err}");
+
+        // Duplicate workspace names: CallerWorkspace::Index(0) never matches workspace 1.
+        let dup_ws = vec![
+            tab(0, 0, Some(1), u1, "dup", Some("dup:console"), "one"),
+            tab(1, 0, Some(2), u2, "dup", Some("dup:reviewer"), "two"),
+        ];
+        let err = find(
+            &dup_ws,
+            "reviewer",
+            Some(CallerWorkspace::Index {
+                index: 0,
+                name: "dup",
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, FindError::NotFound { .. }),
+            "expected NotFound for dup[0] -> dup[1], got: {err}"
+        );
+
+        // Legacy unprefixed hint keeps the real name instead of synthesizing notes:legacy
+        // (which would resolve to tab B's folder in step 5).
+        let legacy_collision = vec![
+            tab(0, 0, Some(1), u1, "rusterm", Some("rusterm:console"), "r"),
+            tab(1, 0, Some(2), u2, "notes", Some("legacy"), "assets"),
+            tab(1, 1, Some(3), u3, "notes", None, "legacy"),
+        ];
+        let err = find(
+            &legacy_collision,
+            "assets",
+            Some(CallerWorkspace::Index {
+                index: 0,
+                name: "rusterm",
+            }),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("legacy (workspace 'notes', #2)") && !msg.contains("notes:legacy"),
+            "unexpected legacy hint: {msg}"
+        );
+        assert_eq!(
+            find(&legacy_collision, "legacy", Some(caller("rusterm")))
+                .unwrap()
+                .session_id,
+            Some(2)
+        );
     }
 }

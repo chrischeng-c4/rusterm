@@ -8112,32 +8112,45 @@ fn resolve_request_workspace_index(
     resolve_workspace_index(rusterm, params.get("workspace"))
 }
 
-/// Resolves `caller_workspace`, preferring the tab's current workspace when
-/// `caller_workspace_from_env = true` or when `_caller.session_id` names a tab
-/// in this window. Without `_caller` or when the tab is no longer in this
-/// window, `caller_workspace_from_env = true` fails; otherwise the explicit
-/// `caller_workspace` string counts as before.
-fn resolve_caller_workspace_name(
+/// Resolves the caller's workspace, returning `(Some(ws_idx), name)` when the
+/// calling tab is known to this window (preserving the exact workspace index
+/// even if two workspaces temporarily share a name), or `(None, name)` when
+/// only an explicit `caller_workspace` string was supplied.
+fn resolve_caller_workspace(
     rusterm: &Rusterm,
     params: &serde_json::Value,
-) -> Result<Option<String>, String> {
+) -> Result<Option<(Option<usize>, String)>, String> {
     if params
         .get("caller_workspace_from_env")
         .and_then(serde_json::Value::as_bool)
         == Some(true)
     {
         let ws_idx = require_caller_workspace_index(rusterm, params, "caller_workspace_from_env")?;
-        return Ok(rusterm.workspaces.get(ws_idx).map(|w| w.name.clone()));
+        return Ok(rusterm
+            .workspaces
+            .get(ws_idx)
+            .map(|w| (Some(ws_idx), w.name.clone())));
     }
     if let Some(ws_idx) = caller_session_workspace_index(rusterm, params) {
-        return Ok(rusterm.workspaces.get(ws_idx).map(|w| w.name.clone()));
+        return Ok(rusterm
+            .workspaces
+            .get(ws_idx)
+            .map(|w| (Some(ws_idx), w.name.clone())));
     }
     Ok(params
         .get("caller_workspace")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned))
+        .map(|s| (None, s.to_owned())))
+}
+
+/// Resolves `caller_workspace` name for callers that only need to validate it.
+fn resolve_caller_workspace_name(
+    rusterm: &Rusterm,
+    params: &serde_json::Value,
+) -> Result<Option<String>, String> {
+    Ok(resolve_caller_workspace(rusterm, params)?.map(|(_, name)| name))
 }
 
 fn find_session_location(rusterm: &Rusterm, session_id: SessionId) -> Option<(usize, usize)> {
@@ -8976,7 +8989,16 @@ fn text_target(
     sessions: &Sessions,
     params: &serde_json::Value,
 ) -> Result<Target, String> {
-    let to = state.with(|h| match locate(h, params) {
+    text_target_with_caller(state, sessions, params, None)
+}
+
+fn text_target_with_caller(
+    state: ReadSignal<Rusterm>,
+    sessions: &Sessions,
+    params: &serde_json::Value,
+    caller_override: Option<Option<(Option<usize>, &str)>>,
+) -> Result<Target, String> {
+    let to = state.with(|h| match locate_with_caller(h, params, caller_override) {
         Ok((ws_idx, tab_idx, _)) => {
             let ws = &h.workspaces[ws_idx];
             Ok(Target::of(ws, &ws.sessions[tab_idx]))
@@ -8995,7 +9017,30 @@ fn locate(
     rusterm: &Rusterm,
     params: &serde_json::Value,
 ) -> Result<(usize, usize, Option<SessionId>), String> {
-    let caller_ws = resolve_caller_workspace_name(rusterm, params)?;
+    locate_with_caller(rusterm, params, None)
+}
+
+fn locate_with_caller(
+    rusterm: &Rusterm,
+    params: &serde_json::Value,
+    caller_override: Option<Option<(Option<usize>, &str)>>,
+) -> Result<(usize, usize, Option<SessionId>), String> {
+    let resolved_owned;
+    let caller_ws: Option<find_tab::CallerWorkspace<'_>> = match caller_override {
+        Some(Some((Some(index), name))) => Some(find_tab::CallerWorkspace::Index { index, name }),
+        Some(Some((None, name))) => Some(find_tab::CallerWorkspace::Name(name)),
+        Some(None) => None,
+        None => {
+            resolved_owned = resolve_caller_workspace(rusterm, params)?;
+            resolved_owned.as_ref().map(|(idx, name)| match idx {
+                Some(index) => find_tab::CallerWorkspace::Index {
+                    index: *index,
+                    name,
+                },
+                None => find_tab::CallerWorkspace::Name(name),
+            })
+        }
+    };
     let numbered = |id| {
         let (ws_idx, tab_idx) =
             find_session_location(rusterm, id).ok_or_else(|| format!("session {id} not found"))?;
@@ -9047,7 +9092,7 @@ fn locate(
                 })
         })
         .collect();
-    find_tab::find(&candidates, target, caller_ws.as_deref())
+    find_tab::find(&candidates, target, caller_ws)
         .map(|m| (m.ws_idx, m.tab_idx, m.session_id))
         .map_err(|e| e.to_string())
 }
@@ -9282,18 +9327,19 @@ fn rpc_msg_send(
             state.with(|rusterm| sender_tab_name(rusterm, sessions, sid))
         })
         .unwrap_or_else(|| crate::names::CLI.to_owned());
-    let caller_ws = state.with(|rusterm| resolve_caller_workspace_name(rusterm, params))?;
+    let caller_ws = state.with(|rusterm| resolve_caller_workspace(rusterm, params))?;
 
     let mut skipped = 0;
     let targets: Vec<Target> = if to == "@all" {
         state.with(|rusterm| {
             let ws = caller_ws
-                .as_deref()
-                .and_then(|name| {
-                    rusterm
+                .as_ref()
+                .and_then(|(idx, name)| match idx {
+                    Some(i) => rusterm.workspaces.get(*i),
+                    None => rusterm
                         .workspaces
                         .iter()
-                        .find(|w| w.name == name)
+                        .find(|w| w.name == *name)
                         .or_else(|| {
                             let key = unique_names::compare_key(name);
                             let mut hits = rusterm
@@ -9302,7 +9348,7 @@ fn rpc_msg_send(
                                 .filter(|w| unique_names::compare_key(&w.name) == key);
                             let first = hits.next()?;
                             hits.next().is_none().then_some(first)
-                        })
+                        }),
                 })
                 .or_else(|| rusterm.current());
             let Some(ws) = ws else {
@@ -9321,11 +9367,14 @@ fn rpc_msg_send(
                 .collect()
         })
     } else {
-        let lookup = serde_json::json!({
-            "target": to,
-            "caller_workspace": caller_ws,
-        });
-        vec![text_target(state, sessions, &lookup)?]
+        let lookup = serde_json::json!({ "target": to });
+        let caller_override = Some(caller_ws.as_ref().map(|(idx, name)| (*idx, name.as_str())));
+        vec![text_target_with_caller(
+            state,
+            sessions,
+            &lookup,
+            caller_override,
+        )?]
     };
 
     let formatted = msg_queue::format_message(&from_label, from_session_id, &message);
