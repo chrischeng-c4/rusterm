@@ -9320,9 +9320,15 @@ impl Post {
                 }
             }
         }
-        // The same message can go to other tabs too.
+        // The same message can go to other tabs too. Keep the caller's `whom`
+        // (for example `For::ClaudeKeys { enter: false }` from `tab.send`)
+        // unless `Post::start_for` fixed an agent recipient.
+        let whom = match self.whom {
+            deliver::For::Anyone => message.whom,
+            fixed => fixed,
+        };
         let message = Message {
-            whom: self.whom,
+            whom,
             met,
             ..message.clone()
         };
