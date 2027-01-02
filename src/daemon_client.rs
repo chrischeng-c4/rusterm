@@ -283,11 +283,16 @@ pub(crate) fn claim_reopen(socket: &Path) -> bool {
         .map_or_else(|err| err.kind() != io::ErrorKind::AlreadyExists, |_| true)
 }
 
-/// The other end went away in the middle of a request.
+/// The other end went away in the middle of a request. Both callers send a
+/// greeting (`Hello`), which never goes through [`DaemonClient::check`], so
+/// `NotConnected` (`ENOTCONN`, os=57 on macOS) means the peer socket is gone.
 fn closed(error: &io::Error) -> bool {
     matches!(
         error.kind(),
-        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
     )
 }
 
