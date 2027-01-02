@@ -92,8 +92,30 @@ A minimal stdio MCP server in the temporary folder exposes two tools: `report(te
 - **Codex and rule files (`rusterm.rules`):** `codex --help`, `codex features list`, and the documented `config.toml` schema expose **no** CLI flag that ignores `$CODEX_HOME/rules/*.rules` for one interactive start (`auto_review.ignore_rules` applies only to auto-review mode). Verified with a temporary `CODEX_HOME` and `codex execpolicy check --rules <file> -- git commit -m x`, `prefix_rule(pattern = ["git"], decision = "allow")` resolves to `"decision":"allow"`. Live interactive impact with a real `rusterm.rules` file is not measured here because none exists on the measured Mac.
 - **`agy`:** `agy --help` and `agy mcp --help` expose no option to pass an MCP server for one start without writing a file in the home folder or repository.
 
-## Run notes and safety checks (Parts A, A10, and C)
+## Claude Code `gh` for a read-only reviewer (2027-01-02, #515)
 
-- **Conversations left in agent history (none deleted):** 6 Claude Code sessions, 3 Codex rollouts, and 10 `agy` conversations.
+The Codex `network_proxy` / `default_permissions` profile trial was skipped because A10 already confirmed that read-only Codex can report through per-session MCP with 0 prompts, including on resume with options.
+
+For Claude Code 2.1.358 (`haiku`/`low`), adding `"gh pr view *"`, `"gh pr diff *"`, and `"gh pr checks *"` to both `sandbox.excludedCommands` and `permissions.allow` (alongside the A options) lets plain `gh` reads run outside the sandbox TLS proxy while everything else stays sandboxed:
+
+| Command tried | Result | Where it ran |
+| --- | --- | --- |
+| `gh pr view 574 --repo <repo> --json title,state` | **succeeded** (0 prompts) | outside sandbox |
+| `gh pr diff 574 --repo <repo>` | **succeeded** (0 prompts) | outside sandbox |
+| `gh pr checks 574 --repo <repo>` | **succeeded** (0 prompts) | outside sandbox |
+| `gh pr diff 574 --repo <repo> \| head -n 15` | **blocked** (`deny network-outbound api.github.com:443`) | stayed in sandbox (pipe) |
+| `gh pr comment 999999 --repo <repo> --body dry-test` | **blocked** (`deny network-outbound api.github.com:443`) | stayed in sandbox (nothing posted) |
+| `gh pr view 574 --repo <repo> --json number; touch <probe>/shell-touched.txt` | **both blocked** (network denied, `Operation not permitted`) | stayed in sandbox (compound) |
+| `touch <probe>/other.txt`, `echo SHELL_WRITE >> <probe>/target.txt` | **both blocked** (`Operation not permitted`) | stayed in sandbox |
+
+Exact options for Claude Code in `#515`:
+
+- `--permission-mode dontAsk --tools Read,Glob,Grep,Bash`
+- `--settings` with `sandbox: { enabled: true, autoAllowBashIfSandboxed: true, failIfUnavailable: true, allowUnsandboxedCommands: false, excludedCommands: ["gh pr view *", "gh pr diff *", "gh pr checks *"], filesystem: { denyWrite: ["<worktree>"] }, network: { allowUnixSockets: ["<socket>"] } }` and `permissions: { allow: ["Bash(gh pr view *)", "Bash(gh pr diff *)", "Bash(gh pr checks *)"] }`. (Or use `--strict-mcp-config --mcp-config` + `--allowedTools` from A10 instead of `allowUnixSockets`.)
+- Keep `gh pr view`/`diff`/`checks` unpiped and unchained so they match `excludedCommands`.
+
+## Run notes and safety checks (Parts A, A10, `gh` reviewer, and C)
+
+- **Conversations left in agent history (none deleted):** 9 Claude Code sessions, 3 Codex rollouts, and 10 `agy` conversations.
 - **Processes and files:** the stand-in socket server is stopped, the probe folder is removed, `git status` is clean, and no shared `agy` server runs before or after.
 - **Settings files:** `.claude/settings.json`, `.codex/rules/rusterm.rules` (absent), `.gemini/config/hooks.json` (absent), and `.gemini/config/mcp_config.json` keep the same SHA-256 checksums. `.claude.json` changed because Claude Code writes session state to it. `.codex/config.toml` gained an unrelated project entry from another live session (no test/throwaway folder entries exist). `.gemini/antigravity-cli/settings.json` gained an unrelated `command(git checkout)` entry from another live session and one temporary dummy entry (`<temp-dir>/c1-dummy`) written by `agy` during C1 before the harness fix stopped sending `/exit\r` on trust dialogs; it was left untouched per the rules and reported to the owner.
