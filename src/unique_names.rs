@@ -1174,6 +1174,116 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pending_entry_with_split_or_ambiguous_tab_proof_is_dropped() {
+        let dir = Dir::new("pending-strict-proof");
+        let file = dir.0.join("workspaces.json");
+        let mk_tab = |id: &str| {
+            let mut s = Session::new("a", None, Program::Shell, Status::Idle);
+            s.tab_id = id.to_owned();
+            s
+        };
+        let t1 = "11111111-1111-4111-8111-111111111111";
+        let t2 = "22222222-2222-4222-8222-222222222222";
+        let t3 = "33333333-3333-4333-8333-333333333333";
+        let t4 = "44444444-4444-4444-8444-444444444444";
+
+        // Split case: original second `dup` had [t1, t2]. Now `dup-2` holds [t1]
+        // and `dup-3` holds [t2]. Neither fits all recorded tab ids, so both drop.
+        let mut app = Rusterm::new(vec![
+            Workspace::new("dup", vec![mk_tab(t4)]),
+            Workspace::new("dup-2", vec![mk_tab(t1)]),
+            Workspace::new("dup-3", vec![mk_tab(t2)]),
+            Workspace::new("exact-2", vec![mk_tab(t3), mk_tab(t4)]),
+        ]);
+        // Exact single match (recorded [t3], workspace also holds extra t4) stays.
+        let mut exact_app = Rusterm::new(vec![
+            Workspace::new("exact", vec![mk_tab(t1)]),
+            Workspace::new("exact-2", vec![mk_tab(t3), mk_tab(t4)]),
+        ]);
+        store::write(&file, &app.saved()).unwrap();
+        let saver = Saver::new(file.clone(), Some(app.saved())).unwrap();
+        let list = json_pending_list(&[
+            serde_json::json!({
+                "kind": "workspace",
+                "profile": "Default",
+                "old": "dup",
+                "new": "dup-2",
+                "why": "taken",
+                "pending": true,
+                "pending_workspace_tabs": [t1, t2]
+            }),
+            serde_json::json!({
+                "kind": "workspace",
+                "profile": "Default",
+                "old": "dup",
+                "new": "dup-3",
+                "why": "taken",
+                "pending": true,
+                "pending_workspace_tabs": [t1, t2]
+            }),
+        ]);
+        fs::write(
+            names_changed_path(&file),
+            serde_json::to_vec(&list).unwrap(),
+        )
+        .unwrap();
+        apply_first_start_repair(&mut app, Some(&file), Some(&saver));
+        drop(saver);
+        let (after, _) = load_changed_file(&names_changed_path(&file)).unwrap();
+        assert!(
+            after.changes.is_empty(),
+            "split tab proofs must drop both entries: {after:?}"
+        );
+
+        // Exact single match where all recorded tabs are present stays and clears pending.
+        let file2 = dir.0.join("workspaces-exact.json");
+        store::write(&file2, &exact_app.saved()).unwrap();
+        let saver2 = Saver::new(file2.clone(), Some(exact_app.saved())).unwrap();
+        let list2 = json_pending_list(&[serde_json::json!({
+            "kind": "workspace",
+            "profile": "Default",
+            "old": "exact",
+            "new": "exact-2",
+            "why": "taken",
+            "pending": true,
+            "pending_workspace_tabs": [t3]
+        })]);
+        fs::write(
+            names_changed_path(&file2),
+            serde_json::to_vec(&list2).unwrap(),
+        )
+        .unwrap();
+        apply_first_start_repair(&mut exact_app, Some(&file2), Some(&saver2));
+        drop(saver2);
+        let (after2, _) = load_changed_file(&names_changed_path(&file2)).unwrap();
+        assert_eq!(after2.changes.len(), 1);
+        assert!(!after2.changes[0].pending);
+        assert_eq!(after2.changes[0].new, "exact-2");
+
+        // Ambiguous case: two workspaces in the matching profile both fit [t3] -> dropped.
+        let mut amb_app = Rusterm::new(vec![
+            Workspace::new("amb-2", vec![mk_tab(t3)]),
+            Workspace::new("amb-2", vec![mk_tab(t3)]),
+        ]);
+        let mut amb_changes = vec![NameChange {
+            kind: ChangeKind::Workspace,
+            profile: "Default".to_owned(),
+            old: "amb".to_owned(),
+            new: "amb-2".to_owned(),
+            why: ChangeReason::Taken,
+            tab_id: None,
+            pending: true,
+            pending_workspace_tabs: vec![t3.to_owned()],
+        }];
+        reconcile_pending_entries(&mut amb_changes, &amb_app);
+        assert!(
+            amb_changes.is_empty(),
+            "ambiguous matching workspaces must drop pending entry: {amb_changes:?}"
+        );
+        let _ = &mut amb_app;
+    }
+
     fn json_pending_list(entries: &[serde_json::Value]) -> serde_json::Value {
         serde_json::json!({
             "version": CHANGED_VERSION,

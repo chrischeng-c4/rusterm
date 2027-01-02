@@ -1626,3 +1626,104 @@ fn incomplete_caller_identity_is_refused_and_external_shell_still_works() {
     assert_eq!(ext["name"], "alpha");
     assert_eq!(ext["auto_nudge"], "on");
 }
+
+#[test]
+fn workspace_from_env_without_caller_is_refused_without_changing_new_workspace() {
+    let dir = Scratch::new("ws-env-no-caller");
+    let folder_api = dir.folder("api-dir");
+    let folder_other = dir.folder("other-dir");
+    let folder_next = dir.folder("next-dir");
+    let mut win = ControlWin::open("ws-env-no-caller", None);
+    win.rpc(
+        "workspace.create",
+        json!({ "name": "api", "folder": folder_api }),
+    );
+    win.rpc(
+        "workspace.update",
+        json!({ "workspace": "api", "name": "service" }),
+    );
+    win.rpc(
+        "workspace.create",
+        json!({ "name": "api", "folder": folder_other }),
+    );
+
+    // Sending `workspace_from_env: true` with no `_caller` must be refused, and
+    // must NOT touch the new workspace called `api`.
+    let err_update = win
+        .rpc_raw(
+            "workspace.update",
+            json!({
+                "workspace": "api",
+                "workspace_from_env": true,
+                "folder": folder_next
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        err_update.contains("_caller") || err_update.contains("caller"),
+        "expected missing caller error, got: {err_update}"
+    );
+    let err_list = win
+        .rpc_raw("workspace.list", json!({ "workspace_from_env": true }))
+        .unwrap_err();
+    assert!(
+        err_list.contains("_caller") || err_list.contains("caller"),
+        "expected missing caller error on workspace.list, got: {err_list}"
+    );
+
+    let listed = win.rpc("workspace.list", json!({}));
+    let api_ws = listed["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == "api")
+        .expect("new api workspace");
+    assert_eq!(
+        api_ws["folder"].as_str(),
+        Some(folder_other.canonicalize().unwrap().to_str().unwrap()),
+        "new api workspace folder must remain untouched"
+    );
+}
+
+#[test]
+fn wt_new_checks_caller_identity_before_git_check_ref_format() {
+    let dir = Scratch::new("wt-caller-before-git");
+    let bin_dir = dir.0.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let marker = dir.0.join("git-ran");
+    let git_stub = bin_dir.join("git");
+    fs::write(
+        &git_stub,
+        format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&git_stub, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let ctl_sock = dir.0.join("ctl.sock");
+    let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+    let out = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .alone()
+        .args(["wt", "new", "feat-check", "--agent", "claude"])
+        .env("PATH", &path_env)
+        .env("HOME", &dir.0)
+        .env("RUSTERM_SOCKET", &ctl_sock)
+        .env("RUSTERM_TAB_SOCKET", &ctl_sock)
+        .env("RUSTERM_WORKSPACE", "old")
+        .env("RUSTERM_SESSION_ID", "42")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("RUSTERM_PROFILE_ID"),
+        "expected missing RUSTERM_PROFILE_ID error, got: {stderr}"
+    );
+    assert!(
+        !marker.exists(),
+        "git check-ref-format must not run before caller identity is checked"
+    );
+}
