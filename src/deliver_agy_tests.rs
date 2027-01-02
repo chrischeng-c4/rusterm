@@ -107,6 +107,7 @@ impl AgyTab {
             came: self.time,
             whom: For::Anyone,
             met: Met::default(),
+            guard: TurnGuard::default(),
         }
     }
 }
@@ -936,7 +937,7 @@ fn rule2_unknown_front_or_ended_never_sends_even_on_old_rustermd() {
         whom: For::Agent(Program::Agy),
         ..tab.message("never when unknown")
     };
-    refused(&mut tab, &message, Why::Ended);
+    refused(&mut tab, &message, Why::Slow);
 
     struct EndedAgyTab(AgyTab);
     impl Tab for EndedAgyTab {
@@ -2144,4 +2145,251 @@ fn agy_keys_in_time_and_late_letter_between_look_and_paste() {
     assert_eq!(tab.send("hi"), not(Why::TypedBehind));
     assert_eq!(tab.writes.len(), 1);
     assert!(tab.agy.sent.is_empty());
+}
+
+struct StubProc {
+    start_ns: Option<u64>,
+    pgid: Option<u32>,
+    front_job: Option<u32>,
+}
+
+impl crate::turn_over::ProcEnv for StubProc {
+    fn shell_pid(&self) -> Option<u32> {
+        Some(10)
+    }
+    fn is_descendant(&self, _: u32, _: u32) -> bool {
+        true
+    }
+    fn process_start_ns(&self, _: u32) -> Option<u64> {
+        self.start_ns
+    }
+    fn process_pgid(&self, pid: u32) -> Option<u32> {
+        if pid == 10 {
+            Some(10)
+        } else {
+            self.pgid
+        }
+    }
+    fn front_job(&self, _: u32) -> Option<u32> {
+        self.front_job
+    }
+    fn is_inner(&self, _: u32, _: u32) -> Option<bool> {
+        Some(false)
+    }
+    fn claude_session_status(&self, _: u32) -> Option<String> {
+        None
+    }
+}
+
+#[test]
+fn unreadable_front_process_retries_as_slow_not_ended_for_agy() {
+    let dummy_confirmed = crate::turn_over::Confirmed {
+        over: crate::turn_over::OverSign {
+            t: 1,
+            pid: 100,
+            agent: "agy".to_owned(),
+            kinds: vec!["task".to_owned()],
+        },
+        start_ns: 1_000,
+        second: crate::turn_over::SecondSign::AgyFooter(vec![("task".to_owned(), 1)]),
+    };
+    for is_bg in [false, true] {
+        let mut tab = AgyTab::new(FakeAgy::default());
+        tab.front = Some(agent::Front::Unknown);
+        let handover = if is_bg {
+            let h = Handover::new_background(
+                1,
+                Program::Agy,
+                dummy_confirmed.clone(),
+                None,
+                None,
+                Some(10),
+                crate::turn_over::TurnMarks::new(),
+            );
+            Arc::new(
+                Arc::try_unwrap(h)
+                    .ok()
+                    .unwrap()
+                    .with_proc_env(Arc::new(StubProc {
+                        start_ns: Some(1_000),
+                        pgid: Some(100),
+                        front_job: Some(100),
+                    })),
+            )
+        } else {
+            Handover::new_normal(crate::turn_over::TurnMarks::new())
+        };
+        let message = Message {
+            whom: For::Agent(Program::Agy),
+            guard: TurnGuard::from_handover(handover),
+            ..tab.message("hello")
+        };
+        let answer = try_now(&mut tab, &message);
+        assert_eq!(
+            answer,
+            not(Why::Slow),
+            "is_bg={is_bg}: unreadable foreground process must retry as Why::Slow, not fail as Why::Ended; got {answer:?}"
+        );
+        assert!(tab.writes.is_empty());
+        assert!(!crate::msg_queue::is_unclear_delivery(answer));
+    }
+}
+
+#[test]
+fn replaced_agy_process_with_new_pid_or_start_time_gets_zero_bytes() {
+    let confirmed = crate::turn_over::Confirmed {
+        over: crate::turn_over::OverSign {
+            t: 1,
+            pid: 100,
+            agent: "agy".to_owned(),
+            kinds: vec!["task".to_owned()],
+        },
+        start_ns: 1_000,
+        second: crate::turn_over::SecondSign::AgyFooter(vec![("task".to_owned(), 1)]),
+    };
+    for (label, stub) in [
+        (
+            "unreadable start_ns",
+            StubProc {
+                start_ns: None,
+                pgid: Some(100),
+                front_job: Some(100),
+            },
+        ),
+        (
+            "different foreground job",
+            StubProc {
+                start_ns: Some(1_000),
+                pgid: Some(100),
+                front_job: Some(200),
+            },
+        ),
+        (
+            "reused pid with new start time",
+            StubProc {
+                start_ns: Some(2_000),
+                pgid: Some(100),
+                front_job: Some(100),
+            },
+        ),
+    ] {
+        let env = Arc::new(stub);
+        for state_tag in ["idle", "done", "working"] {
+            let mut agy = FakeAgy::default();
+            agy.working = state_tag == "working";
+            let mut tab = AgyTab::new(agy);
+            tab.front = Some(agent::Front::Agent(Program::Agy));
+            if state_tag == "done" {
+                let s = tab.agy.screen().replace("state=idle", "state=done");
+                tab.screen = Some(s);
+            }
+            let h = Handover::new_background(
+                1,
+                Program::Agy,
+                confirmed.clone(),
+                None,
+                None,
+                Some(10),
+                crate::turn_over::TurnMarks::new(),
+            );
+            let handover = Arc::new(Arc::try_unwrap(h).ok().unwrap().with_proc_env(
+                Arc::clone(&env) as Arc<dyn crate::turn_over::ProcEnv + Send + Sync>,
+            ));
+            let message = Message {
+                whom: For::Agent(Program::Agy),
+                guard: TurnGuard::from_handover(handover),
+                ..tab.message("for agy A only")
+            };
+            assert_eq!(
+                try_now(&mut tab, &message),
+                not(Why::Working),
+                "{label} ({state_tag}): must wait with Why::Working"
+            );
+            assert!(
+                tab.writes.is_empty(),
+                "{label} ({state_tag}): zero bytes written"
+            );
+        }
+    }
+}
+
+#[test]
+fn agy_handover_stamps_enter_before_stop_and_allows_second_message() {
+    struct StopDuringAgyEnter {
+        inner: AgyTab,
+        marks: crate::turn_over::TurnMarks,
+        stop_ns: u64,
+        enter_seen_ns: u64,
+    }
+    impl Tab for StopDuringAgyEnter {
+        fn look(&mut self) -> io::Result<Now> {
+            self.inner.look()
+        }
+        fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+            if bytes == ENTER {
+                std::thread::sleep(Duration::from_millis(2));
+                self.stop_ns = crate::turn_over::now_ns();
+                self.enter_seen_ns = self.marks.last_enter_ns();
+            }
+            self.inner.write(bytes)
+        }
+        fn pause(&mut self, pause: Duration) -> io::Result<()> {
+            self.inner.pause(pause)
+        }
+        fn now(&self) -> Instant {
+            self.inner.now()
+        }
+        fn half_written(&self) -> bool {
+            self.inner.half_written()
+        }
+        fn last_keys(&self) -> LastKeys {
+            self.inner.last_keys()
+        }
+        fn keys_are_drawn(&mut self) {
+            self.inner.keys_are_drawn();
+        }
+        fn at_prompt(&mut self) -> bool {
+            self.inner.at_prompt()
+        }
+        fn to_bottom(&mut self) {
+            self.inner.to_bottom();
+        }
+        fn front_job(&mut self) -> Option<u32> {
+            self.inner.front_job()
+        }
+        fn front(&mut self) -> agent::Front {
+            self.inner.front()
+        }
+    }
+
+    let marks = crate::turn_over::TurnMarks::new();
+    let handover1 = Handover::new_normal(marks.clone());
+    let mut tab = StopDuringAgyEnter {
+        inner: AgyTab::new(FakeAgy::default()),
+        marks: marks.clone(),
+        stop_ns: 0,
+        enter_seen_ns: 0,
+    };
+    tab.inner.front = Some(agent::Front::Agent(Program::Agy));
+    let m1 = Message {
+        whom: For::Agent(Program::Agy),
+        guard: TurnGuard::from_handover(Arc::clone(&handover1)),
+        ..tab.inner.message("first")
+    };
+    assert_eq!(try_now(&mut tab, &m1), Answer::Sent(Draft::None));
+    let enter_ns = handover1.enter_sent_ns();
+    assert!(enter_ns > 0);
+    assert!(enter_ns < tab.stop_ns);
+    assert_eq!(tab.enter_seen_ns, enter_ns);
+
+    // Second message after the Stop (which followed Enter) succeeds.
+    tab.inner.agy.sent.clear();
+    let handover2 = Handover::new_normal(marks);
+    let m2 = Message {
+        whom: For::Agent(Program::Agy),
+        guard: TurnGuard::from_handover(handover2),
+        ..tab.inner.message("second")
+    };
+    assert_eq!(try_now(&mut tab, &m2), Answer::Sent(Draft::None));
+    assert_eq!(tab.inner.agy.sent, ["second"]);
 }

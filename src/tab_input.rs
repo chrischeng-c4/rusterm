@@ -316,6 +316,11 @@ impl Queue {
     pub(crate) fn half_written(&self) -> bool {
         self.0.half_written.load(Ordering::Acquire)
     }
+
+    #[cfg(test)]
+    pub(crate) fn waiting_len(&self) -> usize {
+        lock(&self.0.waiting).changes.len()
+    }
 }
 
 impl Drop for Queue {
@@ -459,12 +464,51 @@ impl Shared {
             Change::Message { message, reply } => {
                 // The sender hears of a loss, so the log does not.
                 course.left = 0;
+                let allow_transient = message.guard.is_background();
                 let mut tab = InTurn {
                     shared: self,
                     course,
                     lost: Ok(()),
+                    wrote: false,
+                    allow_transient_look: allow_transient,
                 };
-                let answer = try_now(&mut tab, &message);
+                // Re-check background-handover guard with live state and marks
+                // right when this message gets its turn in the input queue.
+                let answer = if message.guard.has_check() {
+                    match tab.look() {
+                        Ok(now) => match message.guard.may_write(&now) {
+                            Some(why) => Answer::Not {
+                                why,
+                                stashed: false,
+                            },
+                            None => try_now(&mut tab, &message),
+                        },
+                        Err(error) => {
+                            let gone = self.given_up(tab.course)
+                                || crate::window_transport::daemon_gone(&error);
+                            if gone {
+                                tab.lost = Err(error);
+                                Answer::Not {
+                                    why: if self.given_up(tab.course) {
+                                        deliver::Why::Ended
+                                    } else {
+                                        deliver::Why::NoAnswer
+                                    },
+                                    stashed: false,
+                                }
+                            } else {
+                                // Rule 1: nothing was written; keep the tab and
+                                // queued user keys intact, and retry the message.
+                                Answer::Not {
+                                    why: deliver::Why::Slow,
+                                    stashed: false,
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    try_now(&mut tab, &message)
+                };
                 let lost = tab.lost;
                 let _ = reply.send(answer);
                 lost
@@ -714,14 +758,36 @@ struct InTurn<'a> {
     course: &'a mut Course,
     /// The first write that failed. What waits behind it is dropped then.
     lost: io::Result<()>,
+    /// True once any byte write was attempted during this turn.
+    wrote: bool,
+    /// Rule 1: transient `look()` errors before the first byte do not drop
+    /// queued user keys or fail a guarded message.
+    allow_transient_look: bool,
 }
 
 impl Tab for InTurn<'_> {
     fn look(&mut self) -> io::Result<Now> {
-        self.shared.look(self.course)
+        match self.shared.look(self.course) {
+            Ok(now) => Ok(now),
+            Err(error) => {
+                let gone = self.shared.given_up(self.course)
+                    || crate::window_transport::daemon_gone(&error);
+                // Match main's invariant: a transient look() failure never sets
+                // `self.lost` and never drops queued user keys. Only a closed
+                // tab / gone daemon marks the queue lost.
+                if gone && self.lost.is_ok() {
+                    self.lost = Err(error.kind().into());
+                }
+                if self.allow_transient_look && !self.wrote && !gone {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, error));
+                }
+                Err(error)
+            }
+        }
     }
 
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.wrote = true;
         let sent = self.shared.write(bytes, self.course);
         if let (Err(error), Ok(())) = (&sent, &self.lost) {
             self.lost = Err(error.kind().into());
@@ -933,6 +999,7 @@ mod tests {
             came: Instant::now(),
             whom: Default::default(),
             met: Default::default(),
+            guard: Default::default(),
         };
         queue.put(Change::Message { message, reply }).unwrap();
         let deadline = end();
@@ -980,6 +1047,7 @@ mod tests {
             came: Instant::now(),
             whom: Default::default(),
             met: Default::default(),
+            guard: Default::default(),
         };
         queue.put(Change::Message { message, reply }).unwrap();
         let deadline = end();
@@ -1078,5 +1146,406 @@ mod tests {
         assert_eq!(size.columns, 90, "only input is dropped");
         assert_eq!(client.program_status(0).unwrap().user_input_seq, 1);
         server.shutdown();
+    }
+
+    #[test]
+    fn transient_guard_look_error_keeps_user_keys_and_retries_message() {
+        let socket = |end: &str| {
+            std::path::PathBuf::from(format!("/tmp/rt-in-{}-glook{end}.sock", std::process::id()))
+        };
+        let (real, path) = (socket("-real"), socket(""));
+        let server = DaemonServer::start(&real).unwrap();
+        let fail_once = Arc::new(AtomicBool::new(true));
+        let fail_flag = Arc::clone(&fail_once);
+        let listener = UnixListener::bind(&path).unwrap();
+        thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let real = real.clone();
+                let fail_flag = Arc::clone(&fail_flag);
+                thread::spawn(move || {
+                    let Ok(mut upstream) = UnixStream::connect(&real) else {
+                        return;
+                    };
+                    let mut from_client = BufReader::new(client.try_clone().unwrap());
+                    let mut from_server = BufReader::new(upstream.try_clone().unwrap());
+                    let mut client = client;
+                    let (mut req, mut resp) = (String::new(), String::new());
+                    loop {
+                        if from_client.read_line(&mut req).unwrap() == 0 {
+                            return;
+                        }
+                        if req.contains(r#""op":"snapshot""#)
+                            && fail_flag.swap(false, Ordering::AcqRel)
+                        {
+                            let err = "{\"ok\":false,\"error\":\"temporary read error\"}\n";
+                            if client.write_all(err.as_bytes()).is_err() {
+                                return;
+                            }
+                            req.clear();
+                            continue;
+                        }
+                        if upstream.write_all(req.as_bytes()).is_err() {
+                            return;
+                        }
+                        if from_server.read_line(&mut resp).unwrap() == 0
+                            || client.write_all(resp.as_bytes()).is_err()
+                        {
+                            return;
+                        }
+                        req.clear();
+                        resp.clear();
+                    }
+                });
+            }
+        });
+
+        let client = Arc::new(DaemonClient::connect(&path).unwrap());
+        let request = SpawnSessionRequest::from_options(
+            "w".into(),
+            SpawnOptions::new("/bin/cat", "/"),
+            false,
+        );
+        let id = client.spawn_session(request).unwrap().id;
+        let told = Arc::<Told>::default();
+        let queue = Queue::new(&client, id, Arc::clone(&told) as Arc<dyn Heard>);
+
+        // Force order: Hold -> guarded Message -> Write("k1") -> Write("k2").
+        let (go, wait_rx) = sync_channel::<()>(1);
+        queue
+            .put(Change::Hold(Box::new(move |_| {
+                let _ = wait_rx.recv();
+            })))
+            .unwrap();
+        let (reply, answer_rx) = sync_channel(1);
+        let message = Message {
+            text: "hi".to_owned(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now(),
+            whom: Default::default(),
+            met: Default::default(),
+            guard: deliver::TurnGuard {
+                empty_only: true,
+                before_send: Some(Arc::new(|_| None)),
+                handover: None,
+            },
+        };
+        queue.put(Change::Message { message, reply }).unwrap();
+        queue.put(Change::Write(b"k1".to_vec())).unwrap();
+        queue.put(Change::Write(b"k2".to_vec())).unwrap();
+        drop(go);
+
+        let answer = answer_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(queue.flush(end()));
+        assert_eq!(
+            answer,
+            Answer::Not {
+                why: deliver::Why::Slow,
+                stashed: false,
+            },
+            "transient guard look error must stay retryable, got {answer:?}"
+        );
+        assert!(
+            lock(&told.0).is_empty(),
+            "user keys must not be dropped: {:?}",
+            *lock(&told.0)
+        );
+        let seq = client.program_status(id).unwrap().user_input_seq;
+        assert_eq!(seq, 2, "both k1 and k2 must arrive in order");
+        server.shutdown();
+    }
+
+    #[test]
+    fn transient_second_snapshot_error_during_settling_preserves_key_bytes_in_order() {
+        let root = std::env::temp_dir().join(format!("rt-in-2nd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let received = root.join("received.bin");
+        let real = root.join("real.sock");
+        let path = root.join("proxy.sock");
+        let server = DaemonServer::start(&real).unwrap();
+
+        // Fail snapshot #3 (inside settled()), not #1 (guard check) or #2 (try_now initial look).
+        let snap_count = Arc::new(AtomicUsize::new(0));
+        let snap_count_in = Arc::clone(&snap_count);
+        let listener = UnixListener::bind(&path).unwrap();
+        let real_for_listener = real.clone();
+        thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let real = real_for_listener.clone();
+                let snap_count = Arc::clone(&snap_count_in);
+                thread::spawn(move || {
+                    let Ok(mut upstream) = UnixStream::connect(&real) else {
+                        return;
+                    };
+                    let mut from_client = BufReader::new(client.try_clone().unwrap());
+                    let mut from_server = BufReader::new(upstream.try_clone().unwrap());
+                    let mut client = client;
+                    let (mut req, mut resp) = (String::new(), String::new());
+                    loop {
+                        if from_client.read_line(&mut req).unwrap() == 0 {
+                            return;
+                        }
+                        if req.contains(r#""op":"snapshot""#) {
+                            let n = snap_count.fetch_add(1, Ordering::AcqRel) + 1;
+                            if n == 3 {
+                                let err = "{\"ok\":false,\"error\":\"settling snapshot failed\"}\n";
+                                if client.write_all(err.as_bytes()).is_err() {
+                                    return;
+                                }
+                                req.clear();
+                                continue;
+                            }
+                        }
+                        if upstream.write_all(req.as_bytes()).is_err() {
+                            return;
+                        }
+                        if from_server.read_line(&mut resp).unwrap() == 0
+                            || client.write_all(resp.as_bytes()).is_err()
+                        {
+                            return;
+                        }
+                        req.clear();
+                        resp.clear();
+                    }
+                });
+            }
+        });
+
+        let client = Arc::new(DaemonClient::connect(&path).unwrap());
+        let edge = "─".repeat(80);
+        let cases = [
+            (
+                "claude",
+                deliver::For::Claude,
+                format!(
+                    "stty raw -echo; \
+                     printf '\\033[?2004h  effort\\r\\n{edge}\\r\\n❯ \\0337\\r\\n{edge}\\r\\n  status\\0338'; \
+                     printf '\\033]7501;state=working:app=claude-code\\007'; \
+                     exec /usr/bin/tee \"$RECEIVED\""
+                ),
+            ),
+            (
+                "agy",
+                deliver::For::Agent(crate::Program::Agy),
+                format!(
+                    "stty raw -echo; \
+                     printf '\\033[?2004h{edge}\\r\\n> \\0337\\r\\n{edge}\\r\\n? for shortcuts\\0338'; \
+                     printf '\\033]7501;state=working:app=antigravity\\007'; \
+                     exec /usr/bin/tee \"$RECEIVED\""
+                ),
+            ),
+        ];
+        for (label, whom, script) in cases {
+            let case_received = root.join(format!("received-{label}.bin"));
+            let _ = std::fs::remove_file(&case_received);
+            let request = SpawnSessionRequest::from_options(
+                "w".into(),
+                SpawnOptions::new("/bin/sh", &root)
+                    .args(["-c", &script])
+                    .env("RECEIVED", &case_received),
+                false,
+            );
+            let id = client.spawn_session(request).unwrap().id;
+            let deadline = end();
+            while !client
+                .program_status(id)
+                .ok()
+                .and_then(|s| s.status)
+                .is_some_and(|s| s.state == crate::terminal::State::Working)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "{label}: stand-in never reported Working"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            // Reset snapshot counter so the guarded message sees #1 (guard) ok,
+            // #2 (try_now initial look) ok, and #3 (inside settled/rests) fail.
+            snap_count.store(0, Ordering::Release);
+            let told = Arc::<Told>::default();
+            let queue = Queue::new(&client, id, Arc::clone(&told) as Arc<dyn Heard>);
+
+            let (go, wait_rx) = sync_channel::<()>(1);
+            queue
+                .put(Change::Hold(Box::new(move |_| {
+                    let _ = wait_rx.recv();
+                })))
+                .unwrap();
+            let (reply, answer_rx) = sync_channel(1);
+            let message = Message {
+                text: "hi".to_owned(),
+                paste: false,
+                call: Default::default(),
+                came: Instant::now(),
+                whom,
+                met: Default::default(),
+                guard: deliver::TurnGuard {
+                    empty_only: true,
+                    before_send: Some(Arc::new(|_| None)),
+                    handover: None,
+                },
+            };
+            queue.put(Change::Message { message, reply }).unwrap();
+            queue.put(Change::Write(b"abc".to_vec())).unwrap();
+            queue.put(Change::Write(b"def".to_vec())).unwrap();
+            drop(go);
+
+            let answer = answer_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(queue.flush(end()));
+            assert_eq!(
+                answer,
+                Answer::Not {
+                    why: deliver::Why::Slow,
+                    stashed: false,
+                },
+                "{label}: 3rd snapshot failure during settling must retry with Why::Slow, got {answer:?}"
+            );
+            assert!(
+                lock(&told.0).is_empty(),
+                "{label}: queued user keys must not be dropped: {:?}",
+                *lock(&told.0)
+            );
+            let deadline = end();
+            loop {
+                let bytes = std::fs::read(&case_received).unwrap_or_default();
+                if bytes.len() >= 6 {
+                    assert_eq!(
+                        bytes, b"abcdef",
+                        "{label}: user keys must arrive in exact byte order"
+                    );
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{label}: expected exact bytes b\"abcdef\"; got {:?}",
+                    String::from_utf8_lossy(&bytes)
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let _ = received;
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ordinary_message_bad_snapshot_keeps_user_keys_in_order() {
+        let root = std::env::temp_dir().join(format!("rt-in-ord-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let received = root.join("received.bin");
+        let real = root.join("real.sock");
+        let path = root.join("proxy.sock");
+        let server = DaemonServer::start(&real).unwrap();
+
+        let snap_count = Arc::new(AtomicUsize::new(0));
+        let snap_count_in = Arc::clone(&snap_count);
+        let listener = UnixListener::bind(&path).unwrap();
+        let real_for_listener = real.clone();
+        thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let real = real_for_listener.clone();
+                let snap_count = Arc::clone(&snap_count_in);
+                thread::spawn(move || {
+                    let Ok(mut upstream) = UnixStream::connect(&real) else {
+                        return;
+                    };
+                    let mut from_client = BufReader::new(client.try_clone().unwrap());
+                    let mut from_server = BufReader::new(upstream.try_clone().unwrap());
+                    let mut client = client;
+                    let (mut req, mut resp) = (String::new(), String::new());
+                    loop {
+                        if from_client.read_line(&mut req).unwrap() == 0 {
+                            return;
+                        }
+                        if req.contains(r#""op":"snapshot""#)
+                            && snap_count.fetch_add(1, Ordering::AcqRel) == 0
+                        {
+                            let err = "{\"ok\":false,\"error\":\"snapshot failed\"}\n";
+                            let _ = client.write_all(err.as_bytes());
+                            req.clear();
+                            continue;
+                        }
+                        if upstream.write_all(req.as_bytes()).is_err()
+                            || from_server.read_line(&mut resp).unwrap() == 0
+                            || client.write_all(resp.as_bytes()).is_err()
+                        {
+                            return;
+                        }
+                        req.clear();
+                        resp.clear();
+                    }
+                });
+            }
+        });
+
+        let client = Arc::new(DaemonClient::connect(&path).unwrap());
+        let script = "stty raw -echo; exec /usr/bin/tee \"$RECEIVED\"";
+        let request = SpawnSessionRequest::from_options(
+            "w".into(),
+            SpawnOptions::new("/bin/sh", &root)
+                .args(["-c", script])
+                .env("RECEIVED", &received),
+            false,
+        );
+        let id = client.spawn_session(request).unwrap().id;
+        let told = Arc::<Told>::default();
+        let queue = Queue::new(&client, id, Arc::clone(&told) as Arc<dyn Heard>);
+        let (go, wait_rx) = sync_channel::<()>(1);
+        queue
+            .put(Change::Hold(Box::new(move |_| {
+                let _ = wait_rx.recv();
+            })))
+            .unwrap();
+        let (reply, answer_rx) = sync_channel(1);
+        let message = Message {
+            text: "hi".to_owned(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now(),
+            whom: deliver::For::Claude,
+            met: Default::default(),
+            guard: deliver::TurnGuard::default(),
+        };
+        queue.put(Change::Message { message, reply }).unwrap();
+        queue.put(Change::Write(b"abc".to_vec())).unwrap();
+        queue.put(Change::Write(b"def".to_vec())).unwrap();
+        drop(go);
+
+        let answer = answer_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(queue.flush(end()));
+        assert_eq!(
+            answer,
+            Answer::Not {
+                why: deliver::Why::NoAnswer,
+                stashed: false,
+            }
+        );
+        assert!(
+            lock(&told.0).is_empty(),
+            "user keys must never be dropped after one failed look: {:?}",
+            *lock(&told.0)
+        );
+        let deadline = end();
+        loop {
+            let bytes = std::fs::read(&received).unwrap_or_default();
+            if bytes.len() >= 6 {
+                assert_eq!(
+                    bytes, b"abcdef",
+                    "user keys must arrive in exact byte order"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected b\"abcdef\"; got {:?}",
+                String::from_utf8_lossy(&bytes)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

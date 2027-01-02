@@ -4198,6 +4198,9 @@ mod tests {
         fn user_keys(&self) -> u64 {
             self.inner.user_keys()
         }
+        fn turn_marks(&self) -> crate::turn_over::TurnMarks {
+            self.inner.turn_marks()
+        }
         fn note_user_key(&self) {
             self.inner.note_user_key();
         }

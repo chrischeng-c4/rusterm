@@ -174,6 +174,7 @@ mod threads;
 pub mod transport;
 mod tty;
 mod turn_count;
+pub mod turn_over;
 mod typed_ahead;
 mod unique_names;
 pub mod update;
@@ -9550,6 +9551,7 @@ fn rpc_msg_send(
             came: Instant::now(),
             whom: deliver::For::Anyone,
             met: deliver::Met::default(),
+            guard: deliver::TurnGuard::default(),
         };
         let deadline = Instant::now() + msg_queue::SENDER_WAIT_LIMIT;
         // All tabs and queued idle waiters run concurrently under one shared deadline.
@@ -10087,6 +10089,7 @@ fn rpc_tab_send(
                 false => deliver::For::ClaudeKeys { enter },
             },
             met: deliver::Met::default(),
+            guard: deliver::TurnGuard::default(),
         };
         let refused = |(why, outcome): (String, Outcome)| {
             if outcome == Outcome::Unknown {

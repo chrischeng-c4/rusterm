@@ -450,6 +450,9 @@ pub(crate) struct TabState {
     pub(crate) status: Status,
     pub(crate) exited: bool,
     pub(crate) live: Option<SessionId>,
+    /// True when both background-work turn-end signs agree while `status` is
+    /// `Running` (#567). Always false unless verified off the drawing thread.
+    pub(crate) turn_over: bool,
 }
 
 /// Event fed into [`step`].
@@ -521,6 +524,12 @@ fn is_busy(status: Status) -> bool {
     matches!(status, Status::Running | Status::Waiting)
 }
 
+/// Single handover rule (#567): idle, or `Running` with both background-work
+/// turn-end signs confirmed.
+fn may_send(state: TabState) -> bool {
+    is_idle(state.status) || (state.status == Status::Running && state.turn_over)
+}
+
 fn tab_gone_or_shell(state: TabState) -> bool {
     !state.exists || state.exited || state.program == Program::Shell
 }
@@ -569,7 +578,7 @@ pub(crate) fn step(
             if let Some(reason) = fail_reason(msg, state) {
                 return (Phase::Ready, vec![StepEffect::FailTab { reason }]);
             }
-            if state.reported && is_idle(state.status) {
+            if state.reported && may_send(state) {
                 return (
                     Phase::Saving(msg.clone()),
                     vec![
@@ -600,7 +609,7 @@ pub(crate) fn step(
                     ],
                 );
             }
-            if is_busy(state.status) {
+            if !may_send(state) {
                 return (
                     Phase::Ready,
                     vec![
@@ -688,6 +697,9 @@ pub(crate) fn step(
             if front.is_none() && tab_gone_or_shell(state) {
                 return (Phase::Ready, Vec::new());
             }
+            if state.status == Status::Running && state.turn_over {
+                return (Phase::Ready, Vec::new());
+            }
             if is_busy(state.status) {
                 return (Phase::Working, Vec::new());
             }
@@ -703,7 +715,7 @@ pub(crate) fn step(
             if front.is_none() && tab_gone_or_shell(state) {
                 return (Phase::Ready, Vec::new());
             }
-            if is_idle(state.status) {
+            if may_send(state) {
                 return (Phase::Ready, Vec::new());
             }
             (Phase::Working, Vec::new())
@@ -715,11 +727,11 @@ pub(crate) fn step(
             if let Some(fail) = fail_reason(msg, state) {
                 return (Phase::Ready, vec![StepEffect::FailTab { reason: fail }]);
             }
-            if is_busy(state.status) {
+            if !may_send(state) {
                 return (Phase::Ready, Vec::new());
             }
             if now >= at {
-                if !state.reported || !is_idle(state.status) {
+                if !state.reported || !may_send(state) {
                     return (Phase::Ready, Vec::new());
                 }
                 if matches!(reason, RetryReason::Blocked | RetryReason::ScrolledUp) {
@@ -758,7 +770,7 @@ pub(crate) fn step(
                 if let Some(fail) = fail_reason(msg, state) {
                     return (Phase::Ready, vec![StepEffect::FailTab { reason: fail }]);
                 }
-                if state.reported && is_idle(state.status) {
+                if state.reported && may_send(state) {
                     return (
                         Phase::Saving(msg.clone()),
                         vec![
@@ -793,7 +805,7 @@ pub(crate) fn step(
             if front.is_none() && tab_gone_or_shell(state) {
                 return (Phase::Ready, Vec::new());
             }
-            if is_busy(state.status) {
+            if !may_send(state) {
                 return (Phase::Working, Vec::new());
             }
             match deadline {
@@ -851,7 +863,7 @@ pub(crate) fn phase_is_due(
 ) -> bool {
     match phase {
         Phase::Ready => front.is_some_and(|msg| {
-            fail_reason(msg, state).is_some() || (state.reported && is_idle(state.status))
+            fail_reason(msg, state).is_some() || (state.reported && may_send(state))
         }),
         Phase::Saving(_) | Phase::HandingOver(_) => false,
         Phase::AwaitStart { deadline } => {
@@ -863,18 +875,18 @@ pub(crate) fn phase_is_due(
         Phase::Working => {
             front.is_some_and(|f| fail_reason(f, state).is_some())
                 || (front.is_none() && tab_gone_or_shell(state))
-                || is_idle(state.status)
+                || may_send(state)
         }
         Phase::Retry { at, .. } => {
             front.is_none()
                 || front.is_some_and(|f| fail_reason(f, state).is_some())
-                || is_busy(state.status)
+                || !may_send(state)
                 || now >= *at
         }
         Phase::Hold { deadline, .. } => {
             front.is_some_and(|f| fail_reason(f, state).is_some())
                 || (front.is_none() && tab_gone_or_shell(state))
-                || is_busy(state.status)
+                || !may_send(state)
                 || match deadline {
                     Some(d) => now >= *d,
                     None => front.is_some(),
@@ -959,6 +971,12 @@ struct TabQueue {
     /// across `Retry -> BoxChecked(Empty) -> Saving -> HandingOver -> Delivered`
     /// so backoff grows even when the box check disagrees with delivery (#560).
     retry_backoff: Option<(u64, Duration)>,
+    /// Single delivery object for the in-flight `HandingOver` attempt (#567).
+    active_handover: Option<Arc<deliver::Handover>>,
+    /// Timestamp (Unix ns) when the tab was last observed in a busy state
+    /// (`!may_send`) during `Phase::HandingOver`. Only counts for skipping
+    /// `AwaitStart` when `enter_sent_ns > 0 && last_busy_ns >= enter_sent_ns`.
+    last_busy_ns: u64,
 }
 
 impl Default for TabQueue {
@@ -967,13 +985,33 @@ impl Default for TabQueue {
             messages: VecDeque::new(),
             phase: Phase::Ready,
             retry_backoff: None,
+            active_handover: None,
+            last_busy_ns: 0,
         }
+    }
+}
+
+/// Whether `Phase::HandingOver` should observe `state` right now to record
+/// `last_busy_ns` once per pre-Enter foreign turn or once after Enter.
+fn handover_needs_busy_mark(q: &TabQueue, state: TabState) -> bool {
+    if !matches!(q.phase, Phase::HandingOver(_)) || !is_busy(state.status) || may_send(state) {
+        return false;
+    }
+    let enter_ns = q.active_handover.as_ref().map_or(0, |h| h.enter_sent_ns());
+    if enter_ns > 0 {
+        q.last_busy_ns < enter_ns
+    } else {
+        q.last_busy_ns == 0
     }
 }
 
 impl TabQueue {
     fn is_idle(&self) -> bool {
         self.messages.is_empty() && matches!(self.phase, Phase::Ready)
+    }
+
+    fn has_pending_work(&self) -> bool {
+        !self.messages.is_empty() || matches!(self.phase, Phase::Saving(_) | Phase::HandingOver(_))
     }
 
     fn reserved_len(&self) -> usize {
@@ -1049,6 +1087,8 @@ pub(crate) fn is_unclear_delivery(answer: deliver::Answer) -> bool {
             | Why::HalfWritten
             | Why::Menu
             | Why::Typing
+            | Why::ScrolledUp
+            | Why::Working
             | Why::NotDrawn
             | Why::Full
             | Why::NoText
@@ -1090,6 +1130,8 @@ pub(crate) fn is_retryable_delivery(answer: deliver::Answer) -> bool {
             | Why::HalfWritten
             | Why::Menu
             | Why::Typing
+            | Why::ScrolledUp
+            | Why::Working
             | Why::NotDrawn
             | Why::Full
             | Why::HasDraft
@@ -1366,6 +1408,29 @@ fn try_acquire_store_lock(dir: &Path) -> Result<Option<std::fs::File>, String> {
     }
 }
 
+/// One waiting `Running` tab watched for background-work turn-end signs (#567).
+#[derive(Clone)]
+struct WatchTarget {
+    tab_id: String,
+    session_id: SessionId,
+    program: Program,
+    watch_gen: u64,
+    sessions_dir: Option<PathBuf>,
+    turn_over_dir: Option<PathBuf>,
+    transport: Arc<dyn crate::transport::SessionTransport>,
+}
+
+#[derive(Default)]
+struct WatchState {
+    targets: Vec<WatchTarget>,
+    running: bool,
+}
+
+type WatchResults = Arc<Mutex<Vec<(String, u64, Option<crate::turn_over::Confirmed>)>>>;
+
+#[cfg(test)]
+type WatchExitGate = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
 #[derive(Default)]
 pub(crate) struct MsgQueue {
     tabs: HashMap<String, TabQueue>,
@@ -1375,6 +1440,18 @@ pub(crate) struct MsgQueue {
     timer_for: Option<Instant>,
     writer: QueueWriter,
     gap_timeouts: u64,
+    turn_over_cache: HashMap<String, crate::turn_over::Confirmed>,
+    turn_over_gen: u64,
+    watch_gens: HashMap<String, u64>,
+    active_watch_keys: Vec<(String, SessionId, Program)>,
+    watch_state: Arc<Mutex<WatchState>>,
+    watch_results: WatchResults,
+    #[cfg(test)]
+    watch_exit_gate: WatchExitGate,
+    #[cfg(test)]
+    pub(crate) turn_over_dir_override: Option<PathBuf>,
+    #[cfg(test)]
+    pub(crate) sessions_dir_override: Option<PathBuf>,
 }
 
 impl MsgQueue {
@@ -1596,11 +1673,26 @@ impl MsgQueue {
     /// Runs one event through the pure [`step`] function for `tab_id`, updating
     /// `phase` and executing queue mutations (`PopFront`, `PushFront`,
     /// `FailTab`). Returns the remaining side effects for the window shell.
+    ///
+    /// Callers with a pre-read observation timestamp must use
+    /// [`Self::apply_event_observed`]; this wrapper passes `observed_ns = 0` so
+    /// an unknown read time never gets stamped with a fresh post-Enter `now_ns()`.
     pub(crate) fn apply_event(
         &mut self,
         tab_id: &str,
         event: StepEvent,
         state: TabState,
+        now: Instant,
+    ) -> Vec<StepEffect> {
+        self.apply_event_observed(tab_id, event, state, 0, now)
+    }
+
+    pub(crate) fn apply_event_observed(
+        &mut self,
+        tab_id: &str,
+        event: StepEvent,
+        state: TabState,
+        observed_ns: u64,
         now: Instant,
     ) -> Vec<StepEffect> {
         let Some(q) = self.tabs.get_mut(tab_id) else {
@@ -1617,7 +1709,28 @@ impl MsgQueue {
             .filter(|(id, _)| active_msg_id == Some(*id))
             .map(|(_, delay)| delay);
         let is_delivered_event = matches!(event, StepEvent::Delivered { .. });
+        let saw_busy_now =
+            matches!(prev, Phase::HandingOver(_)) && is_busy(state.status) && !may_send(state);
+        if saw_busy_now && observed_ns > 0 {
+            q.last_busy_ns = q.last_busy_ns.max(observed_ns);
+        }
+        let enter_ns = q.active_handover.as_ref().map_or(0, |h| h.enter_sent_ns());
         let (mut next, effects) = step(prev, event, front.as_ref(), state, now);
+        if is_delivered_event
+            && matches!(next, Phase::AwaitStart { .. })
+            && enter_ns > 0
+            && q.last_busy_ns >= enter_ns
+        {
+            if is_idle(state.status) {
+                next = Phase::Ready;
+            } else if is_busy(state.status) {
+                next = Phase::Working;
+            }
+        }
+        if !matches!(next, Phase::HandingOver(_)) {
+            q.active_handover = None;
+            q.last_busy_ns = 0;
+        }
         // Keep retry backoff across Retry -> BoxChecked(Empty) -> Saving ->
         // HandingOver -> Delivered(retryable) so the delay grows even when the
         // box check disagrees with delivery (#560).
@@ -1993,7 +2106,17 @@ impl Rusterm {
     /// Whether `move_queued_messages` has work right now. Derived purely from
     /// pending worker events, delayed lock handoff, and [`phase_is_due`].
     pub(crate) fn msg_queue_is_due(&self, sessions: &Sessions) -> bool {
-        if self.msg_queue.has_events() || self.msg_queue.has_pending_lock() {
+        if self.msg_queue.has_events()
+            || self.msg_queue.has_pending_lock()
+            || self
+                .msg_queue
+                .watch_results
+                .lock()
+                .is_ok_and(|r| !r.is_empty())
+        {
+            return true;
+        }
+        if self.wanted_watch_keys(sessions) != self.msg_queue.active_watch_keys {
             return true;
         }
         if self.msg_queue.is_empty() {
@@ -2002,11 +2125,20 @@ impl Rusterm {
         let now = Instant::now();
         for (tab_id, q) in &self.msg_queue.tabs {
             let state = self.queue_tab_state(tab_id, sessions);
-            if phase_is_due(&q.phase, q.messages.front(), state, now) {
+            if handover_needs_busy_mark(q, state)
+                || phase_is_due(&q.phase, q.messages.front(), state, now)
+            {
                 return true;
             }
         }
         false
+    }
+
+    /// Captures the observation timestamp strictly BEFORE reading `state`, so
+    /// an old `Running` observation can never receive a post-Enter timestamp.
+    fn queue_tab_state_observed(&self, tab_id: &str, sessions: &Sessions) -> (TabState, u64) {
+        let observed_ns = crate::turn_over::now_ns().max(1);
+        (self.queue_tab_state(tab_id, sessions), observed_ns)
     }
 
     fn queue_tab_state(&self, tab_id: &str, sessions: &Sessions) -> TabState {
@@ -2018,11 +2150,13 @@ impl Rusterm {
                 status: Status::Idle,
                 exited: false,
                 live: None,
+                turn_over: false,
             };
         };
         let tab = self.tab_at(place);
         let live = tab.live.and_then(|id| sessions.live(id));
         let exited = tab.exit.is_some() || live.as_ref().is_some_and(|l| l.exit().is_some());
+        let turn_over = self.tab_turn_over_now(tab_id, tab, sessions);
         TabState {
             exists: true,
             program: tab.program,
@@ -2030,6 +2164,7 @@ impl Rusterm {
             status: tab.status,
             exited,
             live: tab.live,
+            turn_over,
         }
     }
 
@@ -2116,9 +2251,239 @@ impl Rusterm {
         }
     }
 
+    fn tab_claude_sessions_dir(&self, tab_id: &str) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(dir) = &self.msg_queue.sessions_dir_override {
+            return Some(dir.clone());
+        }
+        let (p, _, _) = self.place_of(tab_id)?;
+        let binding = self.profiles.get(p)?.profile.binding();
+        binding.directory().map(|dir| dir.join("sessions"))
+    }
+
+    fn turn_over_dir(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(dir) = &self.msg_queue.turn_over_dir_override {
+            return Some(dir.clone());
+        }
+        crate::turn_over::default_dir()
+    }
+
+    fn wanted_watch_keys(&self, sessions: &Sessions) -> Vec<(String, SessionId, Program)> {
+        let mut keys = Vec::new();
+        for (tab_id, q) in &self.msg_queue.tabs {
+            if !q.has_pending_work() {
+                continue;
+            }
+            let Some(place) = self.place_of(tab_id) else {
+                continue;
+            };
+            let tab = self.tab_at(place);
+            if tab.status != Status::Running
+                || !matches!(tab.program, Program::Claude | Program::Agy)
+                || !tab.reported
+            {
+                continue;
+            }
+            let Some(session_id) = tab.live else {
+                continue;
+            };
+            if sessions.live(session_id).is_none() {
+                continue;
+            }
+            keys.push((tab_id.clone(), session_id, tab.program));
+        }
+        keys.sort_by(|a, b| a.0.cmp(&b.0));
+        keys
+    }
+
+    fn tab_turn_over_now(&self, tab_id: &str, tab: &crate::Session, sessions: &Sessions) -> bool {
+        if tab.status != Status::Running || !matches!(tab.program, Program::Claude | Program::Agy) {
+            return false;
+        }
+        let Some(confirmed) = self.msg_queue.turn_over_cache.get(tab_id) else {
+            return false;
+        };
+        let Some(live) = tab.live.and_then(|id| sessions.live(id)) else {
+            return false;
+        };
+        let marks = live.transport().turn_marks();
+        let t = confirmed.over.t;
+        t > marks.last_enter_ns()
+            && t > marks.last_subtasks_change_ns()
+            && t > marks.last_idle_or_done_ns()
+    }
+
+    fn drain_turn_over_results(&mut self) {
+        let results = self
+            .msg_queue
+            .watch_results
+            .lock()
+            .map(|mut r| std::mem::take(&mut *r))
+            .unwrap_or_default();
+        for (tab_id, watch_gen, confirmed) in results {
+            if self.msg_queue.watch_gens.get(&tab_id) != Some(&watch_gen) {
+                continue;
+            }
+            match confirmed {
+                Some(c) => {
+                    self.msg_queue.turn_over_cache.insert(tab_id, c);
+                }
+                None => {
+                    self.msg_queue.turn_over_cache.remove(&tab_id);
+                }
+            }
+        }
+    }
+
+    fn sync_turn_over_watcher(&mut self, sessions: &Sessions) {
+        let keys = self.wanted_watch_keys(sessions);
+        let turn_over_dir = self.turn_over_dir();
+        let mut targets = Vec::new();
+        for (tab_id, session_id, program) in &keys {
+            let Some(live) = sessions.live(*session_id) else {
+                continue;
+            };
+            let watch_gen = match self.msg_queue.watch_gens.get(tab_id) {
+                Some(&g) => g,
+                None => {
+                    self.msg_queue.turn_over_gen = self.msg_queue.turn_over_gen.wrapping_add(1);
+                    let g = self.msg_queue.turn_over_gen;
+                    self.msg_queue.watch_gens.insert(tab_id.clone(), g);
+                    g
+                }
+            };
+            targets.push(WatchTarget {
+                tab_id: tab_id.clone(),
+                session_id: *session_id,
+                program: *program,
+                watch_gen,
+                sessions_dir: self.tab_claude_sessions_dir(tab_id),
+                turn_over_dir: turn_over_dir.clone(),
+                transport: Arc::clone(live.transport()),
+            });
+        }
+        // Drop cached entries and generations for tabs no longer waiting/running.
+        self.msg_queue
+            .turn_over_cache
+            .retain(|id, _| targets.iter().any(|t| &t.tab_id == id));
+        self.msg_queue
+            .watch_gens
+            .retain(|id, _| targets.iter().any(|t| &t.tab_id == id));
+        self.msg_queue.active_watch_keys = keys;
+        let should_spawn = {
+            let Ok(mut state) = self.msg_queue.watch_state.lock() else {
+                return;
+            };
+            state.targets = targets;
+            if state.targets.is_empty() || state.running {
+                false
+            } else {
+                state.running = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let watch_state = Arc::clone(&self.msg_queue.watch_state);
+        let watch_results = Arc::clone(&self.msg_queue.watch_results);
+        #[cfg(test)]
+        let exit_gate = Arc::clone(&self.msg_queue.watch_exit_gate);
+        let tx = self.starts.tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("msg-queue-turn-watch".into())
+            .spawn(move || {
+                struct ResetOnPanic(Arc<Mutex<WatchState>>, bool);
+                impl Drop for ResetOnPanic {
+                    fn drop(&mut self) {
+                        if !self.1 {
+                            if let Ok(mut state) = self.0.lock() {
+                                state.running = false;
+                            }
+                        }
+                    }
+                }
+                let mut reset = ResetOnPanic(Arc::clone(&watch_state), false);
+                let mut last: HashMap<String, (u64, Option<crate::turn_over::Confirmed>)> =
+                    HashMap::new();
+                loop {
+                    #[cfg(test)]
+                    let is_empty = watch_state
+                        .lock()
+                        .map(|state| state.targets.is_empty())
+                        .unwrap_or(true);
+                    #[cfg(test)]
+                    if is_empty {
+                        if let Some(gate) = exit_gate.lock().ok().and_then(|mut g| g.take()) {
+                            gate();
+                        }
+                    }
+                    let snapshot_targets: Vec<WatchTarget> = {
+                        let Ok(mut state) = watch_state.lock() else {
+                            return;
+                        };
+                        if state.targets.is_empty() {
+                            state.running = false;
+                            reset.1 = true;
+                            return;
+                        }
+                        state.targets.clone()
+                    };
+                    last.retain(|id, _| snapshot_targets.iter().any(|t| &t.tab_id == id));
+                    let mut changed = false;
+                    for target in snapshot_targets {
+                        let found = target.turn_over_dir.as_deref().and_then(|dir| {
+                            let (_exit, Some(status)) = target.transport.program_status() else {
+                                return None;
+                            };
+                            if status.state != State::Working {
+                                return None;
+                            }
+                            let screen = target.transport.fresh_snapshot().ok()?;
+                            let env = crate::turn_over::LiveProcEnv::snapshot(
+                                target.transport.pid(),
+                                target.sessions_dir,
+                            );
+                            let marks = target.transport.turn_marks();
+                            crate::turn_over::evaluate(
+                                dir,
+                                target.session_id,
+                                target.program,
+                                &status,
+                                &marks,
+                                &screen,
+                                &env,
+                                crate::turn_over::now_ns(),
+                            )
+                        });
+                        if last.get(&target.tab_id) != Some(&(target.watch_gen, found.clone())) {
+                            last.insert(target.tab_id.clone(), (target.watch_gen, found.clone()));
+                            if let Ok(mut out) = watch_results.lock() {
+                                out.push((target.tab_id, target.watch_gen, found));
+                            }
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        if let Some(tx) = &tx {
+                            tx.send(Told::TextsAreLate);
+                        }
+                    }
+                    std::thread::sleep(crate::turn_over::POLL_INTERVAL);
+                }
+            });
+        if spawned.is_err() {
+            if let Ok(mut state) = self.msg_queue.watch_state.lock() {
+                state.running = false;
+            }
+        }
+    }
+
     pub(crate) fn move_queued_messages(&mut self, sessions: &Sessions) {
         let now = Instant::now();
         let mut persist_needed = false;
+        self.drain_turn_over_results();
 
         // 0. Finish delayed lock acquisition after "Restart Rusterm".
         if let Some(pending) = self.msg_queue.take_pending_lock() {
@@ -2144,7 +2509,7 @@ impl Rusterm {
 
         // 1. Apply completed background events (Saved / Delivered / BoxChecked).
         for pending in self.msg_queue.drain_events() {
-            let state = self.queue_tab_state(&pending.tab_id, sessions);
+            let (state, observed_ns) = self.queue_tab_state_observed(&pending.tab_id, sessions);
             let was_retry = self
                 .msg_queue
                 .tabs
@@ -2159,9 +2524,13 @@ impl Rusterm {
                 .tabs
                 .get(&pending.tab_id)
                 .map(|q| phase_persist_key(&q.phase, q.messages.len()));
-            let effects = self
-                .msg_queue
-                .apply_event(&pending.tab_id, pending.event, state, now);
+            let effects = self.msg_queue.apply_event_observed(
+                &pending.tab_id,
+                pending.event,
+                state,
+                observed_ns,
+                now,
+            );
             let next_tag = self
                 .msg_queue
                 .tabs
@@ -2190,7 +2559,12 @@ impl Rusterm {
         let tab_ids = self.msg_queue.tab_ids();
         for tab_id in tab_ids {
             for _ in 0..3 {
-                let state = self.queue_tab_state(&tab_id, sessions);
+                let (state, observed_ns) = self.queue_tab_state_observed(&tab_id, sessions);
+                if let Some(q) = self.msg_queue.tabs.get_mut(&tab_id) {
+                    if handover_needs_busy_mark(q, state) {
+                        q.last_busy_ns = q.last_busy_ns.max(observed_ns);
+                    }
+                }
                 let due = self
                     .msg_queue
                     .tabs
@@ -2209,9 +2583,13 @@ impl Rusterm {
                     .tabs
                     .get(&tab_id)
                     .map(|q| phase_persist_key(&q.phase, q.messages.len()));
-                let effects = self
-                    .msg_queue
-                    .apply_event(&tab_id, StepEvent::Tick, state, now);
+                let effects = self.msg_queue.apply_event_observed(
+                    &tab_id,
+                    StepEvent::Tick,
+                    state,
+                    observed_ns,
+                    now,
+                );
                 let next_tag = self
                     .msg_queue
                     .tabs
@@ -2221,7 +2599,7 @@ impl Rusterm {
                     persist_needed = true;
                 }
                 if was_retry
-                    && is_busy(state.status)
+                    && !may_send(state)
                     && self
                         .msg_queue
                         .tabs
@@ -2247,6 +2625,7 @@ impl Rusterm {
                 let _ = self.msg_queue.persist_async(dir);
             }
         }
+        self.sync_turn_over_watcher(sessions);
         self.schedule_queue_wake(now);
     }
 
@@ -2280,6 +2659,8 @@ impl Rusterm {
                     if let Some(id) = to_session_id {
                         crate::ask::window::clear_stopped(self, id);
                     }
+                    self.msg_queue.turn_over_cache.remove(tab_id);
+                    self.msg_queue.watch_gens.remove(tab_id);
                     settle_message_status(msg.id, to_session_id, "delivered", None);
                     if let Some(reply) = msg.direct_reply {
                         reply.send_once(reply_json);
@@ -2291,6 +2672,8 @@ impl Rusterm {
                     reason,
                     reply_json,
                 } => {
+                    self.msg_queue.turn_over_cache.remove(tab_id);
+                    self.msg_queue.watch_gens.remove(tab_id);
                     crate::settle_message_outcome(
                         msg.id,
                         to_session_id,
@@ -2447,10 +2830,39 @@ impl Rusterm {
         let pending_events = Arc::clone(&self.msg_queue.pending_events);
         let tx = self.starts.tx.clone();
         let tab_id = msg.tab_id.clone();
+        // Rule 2: fix the recipient before the first look. Only shell tabs use
+        // `For::Anyone`; agent messages can never fall back to a shell command.
         let whom = match msg.expected_program {
             ProgramKind::Claude => For::Claude,
-            _ => For::Anyone,
+            ProgramKind::Agy => For::Agent(Program::Agy),
+            ProgramKind::Codex => For::Agent(Program::Codex),
+            ProgramKind::Shell => For::Anyone,
         };
+        let msg_for_reply = msg.clone();
+        let msg_id = msg.id;
+        let turn_over_expected = (state.status == Status::Running && state.turn_over)
+            .then(|| self.msg_queue.turn_over_cache.get(&msg.tab_id).cloned())
+            .flatten();
+        let sessions_dir = self.tab_claude_sessions_dir(&msg.tab_id);
+        let turn_over_dir = self.turn_over_dir();
+        let program = state.program;
+        let marks = to.turn_marks();
+        let handover = match turn_over_expected.clone() {
+            Some(expected) => deliver::Handover::new_background(
+                live_id,
+                program,
+                expected,
+                turn_over_dir.clone(),
+                sessions_dir.clone(),
+                to.pid(),
+                marks,
+            ),
+            None => deliver::Handover::new_normal(marks),
+        };
+        if let Some(q) = self.msg_queue.tabs.get_mut(&msg.tab_id) {
+            q.active_handover = Some(Arc::clone(&handover));
+            q.last_busy_ns = 0;
+        }
         let message = Message {
             text: msg.formatted.clone(),
             paste: false,
@@ -2458,19 +2870,123 @@ impl Rusterm {
             came: Instant::now(),
             whom,
             met: deliver::Met::default(),
+            guard: deliver::TurnGuard::from_handover(Arc::clone(&handover)),
         };
-        let msg_for_reply = msg.clone();
-        let msg_id = msg.id;
         let spawned = std::thread::Builder::new()
             .name("msg-queue-deliver".into())
             .spawn(move || {
+                let check_turn_over = || -> Option<crate::turn_over::Confirmed> {
+                    let dir = turn_over_dir.as_deref()?;
+                    let (_exit, Some(status)) = to.program_status() else {
+                        return None;
+                    };
+                    let screen = to.fresh_snapshot().ok()?;
+                    let env =
+                        crate::turn_over::LiveProcEnv::snapshot(to.pid(), sessions_dir.clone());
+                    let marks = to.turn_marks();
+                    crate::turn_over::evaluate(
+                        dir,
+                        live_id,
+                        program,
+                        &status,
+                        &marks,
+                        &screen,
+                        &env,
+                        crate::turn_over::now_ns(),
+                    )
+                };
+                if let Some(expected) = &turn_over_expected {
+                    // Check box before waiting 250 ms so draft/stash/scrolled-up
+                    // retry immediately without pointless delay.
+                    let now_check = Instant::now();
+                    let box_block = match to.fresh_snapshot() {
+                        Ok(screen) => {
+                            let keys = to.last_keys();
+                            let (check, reason) =
+                                check_box_state(program, &screen, &keys, now_check, now_check);
+                            (check != BoxCheck::Empty)
+                                .then(|| reason.unwrap_or("the input box is busy"))
+                        }
+                        Err(_) => Some(deliver::Why::NoBox.queued_text()),
+                    };
+                    if let Some(reason) = box_block {
+                        if let Ok(mut list) = pending_events.lock() {
+                            list.push(PendingEvent {
+                                tab_id,
+                                event: StepEvent::Delivered {
+                                    msg_id,
+                                    delivered: false,
+                                    retryable: true,
+                                    unclear: false,
+                                    reason: Some(reason.to_owned()),
+                                    to_session_id: Some(live_id),
+                                    reply_json: queued_reply_json(&msg_for_reply, reason),
+                                },
+                                reason: None,
+                            });
+                        }
+                        if let Some(tx) = tx {
+                            tx.send(Told::TextsAreLate);
+                        }
+                        return;
+                    }
+                    // Run the 250 ms confirmation outside the input queue so
+                    // user keys are not held back during the gap.
+                    let confirmed =
+                        crate::turn_over::confirm_twice(crate::turn_over::CONFIRM_GAP, || {
+                            check_turn_over().filter(|c| c == expected)
+                        });
+                    if confirmed.is_none() {
+                        if let Ok(mut list) = pending_events.lock() {
+                            list.push(PendingEvent {
+                                tab_id,
+                                event: StepEvent::Delivered {
+                                    msg_id,
+                                    delivered: false,
+                                    retryable: true,
+                                    unclear: false,
+                                    reason: Some("the agent is working".to_owned()),
+                                    to_session_id: Some(live_id),
+                                    reply_json: queued_reply_json(
+                                        &msg_for_reply,
+                                        "the agent is working",
+                                    ),
+                                },
+                                reason: None,
+                            });
+                        }
+                        if let Some(tx) = tx {
+                            tx.send(Told::TextsAreLate);
+                        }
+                        return;
+                    }
+                }
                 let overall_end = Instant::now() + DELIVERY_WINDOW;
                 let mut stopped_state: Option<State> = None;
                 let outcome = deliver::deliver_until_if(&*to, &message, overall_end, || {
-                    if let (_exit, Some(status)) = to.program_status() {
-                        if matches!(status.state, State::Working | State::Blocked) {
-                            stopped_state = Some(status.state);
-                            return true;
+                    match to.program_status() {
+                        (_exit, None) => {
+                            if turn_over_expected.is_some() {
+                                stopped_state = None;
+                                return true;
+                            }
+                        }
+                        (_exit, Some(status)) => {
+                            if status.state == State::Blocked
+                                || (status.state == State::Error && turn_over_expected.is_some())
+                            {
+                                stopped_state = Some(status.state);
+                                return true;
+                            }
+                            if status.state == State::Working {
+                                let still_over = turn_over_expected
+                                    .as_ref()
+                                    .is_some_and(|exp| check_turn_over().as_ref() == Some(exp));
+                                if !still_over {
+                                    stopped_state = Some(status.state);
+                                    return true;
+                                }
+                            }
                         }
                     }
                     false
@@ -2478,8 +2994,10 @@ impl Rusterm {
                 let (delivered, retryable, unclear, reason, reply_json) = match outcome {
                     DeliverOr::Stopped => {
                         let reason = match stopped_state {
-                            Some(State::Working) => "the agent is working".to_owned(),
-                            _ => "the program waits for an answer of the user".to_owned(),
+                            Some(State::Blocked) => {
+                                "the program waits for an answer of the user".to_owned()
+                            }
+                            _ => "the agent is working".to_owned(),
                         };
                         (
                             false,

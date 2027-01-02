@@ -133,7 +133,11 @@ More on what reaches the agent, and on hooks:
 | Injected text stays in the history of the conversation | documentation |
 | Hooks for every session are in `~/.gemini/config/hooks.json` and in `hooks.json` of a plugin below `~/.gemini/config/plugins/`; hooks in `settings.json` are not loaded | documentation |
 
-Rusterm's hook uses `SessionStart` only. It adds no `PreToolUse` hook.
+Rusterm's `agent-start/agy/.agents/hooks.json` installs `SessionStart` (start
+text), `PreInvocation`, and `Stop` (turn-boundary signs for background-work
+handover, #567; see [start-hook.md](start-hook.md#turn-boundary-hooks-567) and
+[message-queue.md](message-queue.md#3-queue-behavior)). It adds no `PreToolUse`
+hook.
 
 Not measured: ⌘V of a picture (#301) and of files (#305), whether `--conversation` keeps the model, what files a session with
 the agent view holds open.
