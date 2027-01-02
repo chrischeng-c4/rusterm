@@ -200,7 +200,7 @@ fn open_tab(win: &mut ControlWin, ws: &str, cwd: &Path, name: Option<&str>) -> V
 fn short_name_finds_prefixed_tab_in_own_workspace_and_never_crosses() {
     let dir = Scratch::new("ft-own-ws");
     let f_rusterm = dir.folder("rusterm-dir");
-    let f_docs = dir.folder("docs-dir");
+    let f_notes = dir.folder("notes-dir");
     let f_only_folder = dir.folder("only-folder");
     let mut win = ControlWin::open("ft-own-ws", None);
 
@@ -215,19 +215,19 @@ fn short_name_finds_prefixed_tab_in_own_workspace_and_never_crosses() {
 
     win.rpc(
         "workspace.create",
-        json!({ "name": "docs", "folder": f_docs }),
+        json!({ "name": "notes", "folder": f_notes }),
     );
-    let d_rev = open_tab(&mut win, "docs", &f_docs, Some("docs:reviewer"));
+    let d_rev = open_tab(&mut win, "notes", &f_notes, Some("notes:reviewer"));
     let d_rev_sid = d_rev["session_id"].as_u64().unwrap();
-    let d_only = open_tab(&mut win, "docs", &f_docs, Some("docs:only-docs"));
+    let d_only = open_tab(&mut win, "notes", &f_notes, Some("notes:only-notes"));
     let d_only_sid = d_only["session_id"].as_u64().unwrap();
-    let d_folder = open_tab(&mut win, "docs", &f_only_folder, None);
+    let d_folder = open_tab(&mut win, "notes", &f_only_folder, None);
     let d_folder_sid = d_folder["session_id"].as_u64().unwrap();
 
     let caller_env = win.caller_env(caller_sid, "rusterm");
     let envs = env_refs(&caller_env);
 
-    // `tab wait` finds rusterm:reviewer by short name (not docs:reviewer).
+    // `tab wait` finds rusterm:reviewer by short name (not notes:reviewer).
     let waited = win.run_cli(&["tab", "wait", "reviewer", "--json"], &envs);
     assert_eq!(waited["session_id"], r_rev_sid);
 
@@ -271,20 +271,20 @@ fn short_name_finds_prefixed_tab_in_own_workspace_and_never_crosses() {
         serde_json::from_str(mcp_msg["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(mcp_msg_body["deliveries"][0]["session_id"], r_rev_sid);
 
-    // Name only in `docs` must NOT match from `rusterm`, and error must name docs:only-docs (#id).
+    // Name only in `notes` must NOT match from `rusterm`, and error must name notes:only-notes (#id).
     let err_only = win.run_cli_raw(
-        &["msg", "send", "only-docs", "should-not-send"],
+        &["msg", "send", "only-notes", "should-not-send"],
         &envs,
         None,
     );
     assert!(!err_only.status.success());
     let stderr_only = String::from_utf8_lossy(&err_only.stderr);
     assert!(
-        stderr_only.contains("docs:only-docs") && stderr_only.contains(&format!("#{d_only_sid}")),
-        "expected hint naming docs:only-docs (#{d_only_sid}), got: {stderr_only}"
+        stderr_only.contains("notes:only-notes") && stderr_only.contains(&format!("#{d_only_sid}")),
+        "expected hint naming notes:only-notes (#{d_only_sid}), got: {stderr_only}"
     );
 
-    // Folder only in `docs` must NOT match from `rusterm`, and error must name docs:only-folder (#id).
+    // Folder only in `notes` must NOT match from `rusterm`, and error must name notes:only-folder (#id).
     let err_folder = win.run_cli_raw(
         &["tab", "send", "only-folder", "should-not-send"],
         &envs,
@@ -293,13 +293,13 @@ fn short_name_finds_prefixed_tab_in_own_workspace_and_never_crosses() {
     assert!(!err_folder.status.success());
     let stderr_folder = String::from_utf8_lossy(&err_folder.stderr);
     assert!(
-        stderr_folder.contains("docs:only-folder")
+        stderr_folder.contains("notes:only-folder")
             && stderr_folder.contains(&format!("#{d_folder_sid}")),
-        "expected hint naming docs:only-folder (#{d_folder_sid}), got: {stderr_folder}"
+        "expected hint naming notes:only-folder (#{d_folder_sid}), got: {stderr_folder}"
     );
 
-    // Whole name `docs:reviewer` still explicitly reaches `docs`.
-    let explicit = win.run_cli(&["tab", "wait", "docs:reviewer", "--json"], &envs);
+    // Whole name `notes:reviewer` still explicitly reaches `notes`.
+    let explicit = win.run_cli(&["tab", "wait", "notes:reviewer", "--json"], &envs);
     assert_eq!(explicit["session_id"], d_rev_sid);
 
     // `tab rename` and `tab close` use short name in caller's workspace.
@@ -414,8 +414,11 @@ fn ask_to_uses_shared_lookup_and_accepts_only_own_live_console() {
     let r_worker = open_tab(&mut win, "rusterm", &f_r, Some("rusterm:worker"));
     let r_worker_sid = r_worker["session_id"].as_u64().unwrap();
 
-    win.rpc("workspace.create", json!({ "name": "docs", "folder": f_d }));
-    let d_console = open_tab(&mut win, "docs", &f_d, Some("docs:console"));
+    win.rpc(
+        "workspace.create",
+        json!({ "name": "notes", "folder": f_d }),
+    );
+    let d_console = open_tab(&mut win, "notes", &f_d, Some("notes:console"));
     let d_console_sid = d_console["session_id"].as_u64().unwrap();
 
     // Designate rusterm:console as the workspace console.
@@ -434,7 +437,7 @@ fn ask_to_uses_shared_lookup_and_accepts_only_own_live_console() {
     // Invalid targets are refused immediately without waiting.
     for bad in [
         "worker".to_owned(),
-        "docs:console".to_owned(),
+        "notes:console".to_owned(),
         d_console_sid.to_string(),
     ] {
         let out = win.run_cli_raw(

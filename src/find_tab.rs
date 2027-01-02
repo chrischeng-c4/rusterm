@@ -336,7 +336,7 @@ mod tests {
             // Whole name in rusterm
             tab(0, 0, Some(1), u1, "rusterm", Some("rusterm:planner"), "app"),
             // Legacy unprefixed whole name in another workspace (step 3 still finds it until 2b)
-            tab(1, 0, Some(2), u2, "docs", Some("legacy"), "dir"),
+            tab(1, 0, Some(2), u2, "notes", Some("legacy"), "dir"),
             // Name with a colon inside
             tab(
                 0,
@@ -350,15 +350,15 @@ mod tests {
             // Short name in rusterm vs folder with the same name in rusterm (step 4 beats step 5)
             tab(0, 2, Some(4), u4, "rusterm", Some("rusterm:alpha"), "other"),
             tab(0, 3, Some(5), u5, "rusterm", None, "alpha"),
-            // Folder in docs matching name in rusterm
-            tab(1, 1, Some(6), u6, "docs", Some("docs:solo"), "planner"),
+            // Folder in notes matching name in rusterm
+            tab(1, 1, Some(6), u6, "notes", Some("notes:solo"), "planner"),
             // Exact case beats folded case within a step
             tab(0, 4, Some(7), u7, "rusterm", Some("rusterm:CaseTab"), "c1"),
             tab(0, 5, Some(8), u8, "rusterm", Some("rusterm:casetab"), "c2"),
         ];
 
         // Step 1: number (and missing number never falls through).
-        assert_eq!(find(&list, "3", Some("docs")).unwrap().session_id, Some(3));
+        assert_eq!(find(&list, "3", Some("notes")).unwrap().session_id, Some(3));
         assert!(matches!(
             find(&list, "99", Some("rusterm")),
             Err(FindError::SessionNotFound(99))
@@ -382,7 +382,7 @@ mod tests {
 
         // Step 3: whole name in any workspace, including legacy unprefixed and colon inside.
         assert_eq!(
-            find(&list, "rusterm:planner", Some("docs"))
+            find(&list, "rusterm:planner", Some("notes"))
                 .unwrap()
                 .session_id,
             Some(1)
@@ -392,7 +392,7 @@ mod tests {
             Some(2)
         );
         assert_eq!(
-            find(&list, "rusterm:fix:login", Some("docs"))
+            find(&list, "rusterm:fix:login", Some("notes"))
                 .unwrap()
                 .session_id,
             Some(3)
@@ -426,13 +426,13 @@ mod tests {
 
         // Step 5: folder `<folder>` in caller's workspace and `<workspace>:<folder>`.
         assert_eq!(
-            find(&list, "docs:planner", Some("rusterm"))
+            find(&list, "notes:planner", Some("rusterm"))
                 .unwrap()
                 .session_id,
             Some(6)
         );
         assert_eq!(
-            find(&list, "planner", Some("docs")).unwrap().session_id,
+            find(&list, "planner", Some("notes")).unwrap().session_id,
             Some(6)
         );
         assert_eq!(
@@ -444,8 +444,8 @@ mod tests {
         let err = find(&list, "solo", Some("rusterm")).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("docs:solo (#6)"),
-            "expected docs:solo (#6) hint, got: {msg}"
+            msg.contains("notes:solo (#6)"),
+            "expected notes:solo (#6) hint, got: {msg}"
         );
 
         // External caller: unique short name works; missing fails without hints.
@@ -462,7 +462,7 @@ mod tests {
         // Step 3 beats step 4: legacy whole name `planner` in another workspace wins over `rusterm:planner`.
         let with_legacy_planner = vec![
             tab(0, 0, Some(1), u1, "rusterm", Some("rusterm:planner"), "app"),
-            tab(1, 0, Some(2), u2, "docs", Some("planner"), "dir"),
+            tab(1, 0, Some(2), u2, "notes", Some("planner"), "dir"),
         ];
         assert_eq!(
             find(&with_legacy_planner, "planner", Some("rusterm"))
@@ -473,11 +473,11 @@ mod tests {
 
         // Name looking like folder of another tab: step 3/4 beats step 5.
         let name_vs_folder = vec![
-            tab(0, 0, Some(1), u1, "rusterm", Some("docs:box"), "a"),
-            tab(1, 0, Some(2), u2, "docs", None, "box"),
+            tab(0, 0, Some(1), u1, "rusterm", Some("notes:box"), "a"),
+            tab(1, 0, Some(2), u2, "notes", None, "box"),
         ];
         assert_eq!(
-            find(&name_vs_folder, "docs:box", Some("docs"))
+            find(&name_vs_folder, "notes:box", Some("notes"))
                 .unwrap()
                 .session_id,
             Some(1)
@@ -486,14 +486,14 @@ mod tests {
         // Ambiguous in the same step stops and lists both without double prefix.
         let dup = vec![
             tab(0, 0, Some(1), u1, "rusterm", Some("rusterm:rev"), "a"),
-            tab(1, 0, Some(2), u2, "docs", Some("docs:rev"), "b"),
+            tab(1, 0, Some(2), u2, "notes", Some("notes:rev"), "b"),
         ];
         let err = find(&dup, "rev", None).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.starts_with("ambiguous_target:")
                 && msg.contains("rusterm:rev (#1)")
-                && msg.contains("docs:rev (#2)")
+                && msg.contains("notes:rev (#2)")
                 && !msg.contains("rusterm:rusterm:"),
             "unexpected ambiguous error: {msg}"
         );
@@ -509,7 +509,7 @@ mod tests {
 
         // Not-started tab label uses tab_id.
         let cold = vec![tab(0, 0, None, u1, "rusterm", Some("rusterm:Sleep"), "dir")];
-        let err = find(&cold, "sleep", Some("docs")).unwrap_err().to_string();
+        let err = find(&cold, "sleep", Some("notes")).unwrap_err().to_string();
         assert!(err.contains(&format!("rusterm:Sleep ({u1})")), "{err}");
     }
 }
