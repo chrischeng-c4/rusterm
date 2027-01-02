@@ -786,12 +786,35 @@ impl Rusterm {
         self.inspected()
             .is_some_and(|session| self.active_section_drag(session).is_some())
     }
+}
+
+/// Retained pointer drag session scoped to the shown `(tab_id, pin_key)` so
+/// any tab, workspace, profile, or pin change invalidates pending gestures.
+#[derive(Default)]
+pub(crate) struct SectionDragSession {
+    owner: Option<(String, Option<PinKey>)>,
+    session: PointDragSession,
+}
+
+impl Rusterm {
+    /// Returns the pointer drag session for `session`, rotating it whenever the
+    /// shown `(tab_id, pin_key)` changes so pending gestures end immediately
+    /// even before the first pointer move.
+    pub(crate) fn drag_session_for(&self, session: &Session) -> PointDragSession {
+        let key = Some((session.tab_id.clone(), pin_key(self, session)));
+        let mut slot = self.section_drag_session.borrow_mut();
+        if slot.owner != key {
+            slot.owner = key;
+            slot.session = PointDragSession::new();
+        }
+        slot.session.clone()
+    }
 
     /// Cancels any active or pending drag and replaces the drag session so
     /// Surface drops remaining events even if the gesture has not moved yet.
     pub(crate) fn cancel_section_drag(&mut self) {
         self.inspector_section_drag = None;
-        self.section_drag_session = PointDragSession::new();
+        self.section_drag_session.borrow_mut().session = PointDragSession::new();
     }
 
     /// Cancels the active drag if the shown tab or its pin state changed.
@@ -1174,7 +1197,7 @@ fn section_header(
                             return;
                         };
                         let Some(session) = rusterm.inspected().cloned() else {
-                            rusterm.section_drag_session = PointDragSession::new();
+                            rusterm.cancel_section_drag();
                             return;
                         };
                         let key = pin_key(rusterm, &session);
@@ -1183,7 +1206,7 @@ fn section_header(
                             || existing.pin_key != key
                             || (section == InspectorSection::Questions && key.is_some())
                         {
-                            rusterm.section_drag_session = PointDragSession::new();
+                            rusterm.cancel_section_drag();
                             return;
                         }
                         let movable = rusterm.movable_section_order(&session);

@@ -1310,7 +1310,7 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
                 waiting,
                 pinned,
                 dragging,
-                drag_session: app.section_drag_session.clone(),
+                drag_session: app.drag_session_for(session),
                 movable_ids: Rc::clone(&movable_ids),
                 grow,
                 min_height,

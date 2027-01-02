@@ -1656,8 +1656,9 @@ pub struct Rusterm {
     inspector_sections: process_page::InspectorSections,
     /// Active drag state for reordering Inspector sections (#539 PR 3).
     inspector_section_drag: Option<process_page::SectionDrag>,
-    /// Retained pointer drag session shared by Inspector section grips.
-    section_drag_session: surface_app::PointDragSession,
+    /// Retained pointer drag session scoped to the shown `(tab_id, pin_key)`
+    /// so any tab, workspace, profile, or pin change invalidates pending gestures.
+    section_drag_session: std::cell::RefCell<process_page::SectionDragSession>,
     /// Per-tab transient fold overrides while a waiting question is pinned.
     inspector_pin_overrides: std::collections::HashMap<String, process_page::PinOverride>,
     /// The changed files of the folders that the Inspector showed.
@@ -1776,7 +1777,7 @@ impl Rusterm {
             plain_terminal: false,
             inspector_sections: Default::default(),
             inspector_section_drag: None,
-            section_drag_session: Default::default(),
+            section_drag_session: std::cell::RefCell::default(),
             messages_panel: Default::default(),
             inspector_pin_overrides: Default::default(),
             changes: Default::default(),
