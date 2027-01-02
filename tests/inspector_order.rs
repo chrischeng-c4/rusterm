@@ -814,6 +814,103 @@ fn tab_switch_by_key_before_first_move_ends_gesture() {
     );
 }
 
+fn active_tab_id(h: &mut Harness, sock: &Path) -> String {
+    let tabs = rpc(h, sock, "tab.list", json!({}));
+    tabs["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["active"] == true)
+        .and_then(|t| t["tab_id"].as_str())
+        .expect("active tab_id")
+        .to_owned()
+}
+
+#[test]
+fn cmd_t_close_and_workspace_switch_before_first_move_end_gesture() {
+    let sock = socket_path("shown-tab-changes");
+    let scratch = Scratch::new("shown-tab-changes");
+    let ws_dir = scratch.path().join("second-ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let mut h = open_window(
+        WIDE,
+        &format!("{AGENT_REPORT}; exec cat"),
+        None,
+        Some(sock.clone()),
+    );
+    ensure_inspector_open(&mut h);
+    wait_for(&mut h, "processes section on tab 0", |h| {
+        has(h, "inspector-section-processes")
+    });
+    press(&mut h, "inspector-section-overview");
+    let tab0 = active_tab_id(&mut h, &sock);
+
+    // 1. Cmd+T before first move: old gesture must not start on the new tab.
+    let (sx, sy) = center(bounds(&h, "inspector-grip-messages"));
+    let ov_b = bounds(&h, "inspector-card-overview");
+    pointer_event(&mut h, sx, sy, DragStep::Down);
+    key(&mut h, Key::Character("t".into()), meta());
+    wait_for(&mut h, "new tab after Cmd+T", |h| {
+        has(h, "session-1") && has(h, "inspector-section-processes")
+    });
+    let tab1 = active_tab_id(&mut h, &sock);
+    assert_ne!(tab1, tab0, "Cmd+T must switch to a new tab");
+    pointer_event(&mut h, sx, ov_b.y + 4., DragStep::Move);
+    assert!(
+        !has(&h, "inspector-drop-line"),
+        "Cmd+T before first move must end the old gesture"
+    );
+    pointer_event(&mut h, sx, ov_b.y + 4., DragStep::Up);
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "questions", "messages"]
+    );
+
+    // 2. Cmd+W (close) before first move: old gesture must not start on tab 0.
+    let (sx, sy) = center(bounds(&h, "inspector-grip-messages"));
+    pointer_event(&mut h, sx, sy, DragStep::Down);
+    key(&mut h, Key::Character("w".into()), meta());
+    wait_for(&mut h, "back on tab 0 after Cmd+W", |h| {
+        !has(h, "session-1") && has(h, "inspector-section-processes")
+    });
+    assert_eq!(active_tab_id(&mut h, &sock), tab0);
+    pointer_event(&mut h, sx, ov_b.y + 4., DragStep::Move);
+    assert!(
+        !has(&h, "inspector-drop-line"),
+        "Cmd+W before first move must end the old gesture"
+    );
+    pointer_event(&mut h, sx, ov_b.y + 4., DragStep::Up);
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "questions", "messages"]
+    );
+
+    // 3. External RPC switching workspace/tab before first move.
+    let (sx, sy) = center(bounds(&h, "inspector-grip-messages"));
+    pointer_event(&mut h, sx, sy, DragStep::Down);
+    rpc(
+        &mut h,
+        &sock,
+        "workspace.create",
+        json!({ "name": "other", "folder": ws_dir }),
+    );
+    wait_for(&mut h, "new workspace tab", |h| {
+        has(h, "inspector-section-processes")
+    });
+    let tab_other = active_tab_id(&mut h, &sock);
+    assert_ne!(tab_other, tab0, "workspace.create must switch to new tab");
+    pointer_event(&mut h, sx, ov_b.y + 4., DragStep::Move);
+    assert!(
+        !has(&h, "inspector-drop-line"),
+        "external workspace switch before first move must end the old gesture"
+    );
+    pointer_event(&mut h, sx, ov_b.y + 4., DragStep::Up);
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "questions", "messages"]
+    );
+}
+
 #[test]
 #[ignore = "writes pictures to RUSTERM_TEST_PICTURES"]
 fn inspector_order_pictures() {
