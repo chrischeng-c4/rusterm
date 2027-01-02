@@ -28,9 +28,9 @@ Each run launches one real CLI inside a pseudo-terminal (`120×40`) wrapped in `
 
 Before running Part A, only the rule lists were checked (no credentials or unrelated values read):
 
-- **Claude Code:** 1 allow rule (`Bash(rusterm *)`); no `git`, `cargo`, or `gh` rules, and no `ask` or `deny` rules.
-- **`agy`:** 8 allow rules (including `command(rusterm)`, `command(gh)`, `command(git add)`, `command(git push)`, `command(git status)`, `command(git merge)`, `command(git commit)`, and `command(echo)`) and 6 ask rules (`gh pr merge`, `gh release`, `gh repo delete`, `git push --force`, `git push -f`, `git push --force-with-lease`); no `deny` rules and no `cargo` rule.
-- **Codex:** neither `rusterm.rules` nor `default.rules` exists.
+- **Claude Code:** no `git`, `cargo`, or `gh` rules, and no `ask` or `deny` rules.
+- **`agy`:** had existing allow rules covering `git` and `echo` (among others), no `deny` rules, and no `cargo` rule.
+- **Codex:** no `rusterm.rules` or `default.rules` file was present.
 
 ## Detailed results (A1–A9)
 
@@ -118,4 +118,4 @@ Exact options for Claude Code in `#515`:
 
 - **Conversations left in agent history (none deleted):** 9 Claude Code sessions, 3 Codex rollouts, and 10 `agy` conversations.
 - **Processes and files:** the stand-in socket server is stopped, the probe folder is removed, `git status` is clean, and no shared `agy` server runs before or after.
-- **Settings files:** `.claude/settings.json`, `.codex/rules/rusterm.rules` (absent), `.gemini/config/hooks.json` (absent), and `.gemini/config/mcp_config.json` keep the same SHA-256 checksums. `.claude.json` changed because Claude Code writes session state to it. `.codex/config.toml` gained an unrelated project entry from another live session (no test/throwaway folder entries exist). `.gemini/antigravity-cli/settings.json` gained an unrelated `command(git checkout)` entry from another live session and one temporary dummy entry (`<temp-dir>/c1-dummy`) written by `agy` during C1 before the harness fix stopped sending `/exit\r` on trust dialogs; it was left untouched per the rules and reported to the owner.
+- **Settings files:** `.claude/settings.json`, `.codex/rules/rusterm.rules` (absent), `.gemini/config/hooks.json` (absent), and `.gemini/config/mcp_config.json` keep the same SHA-256 checksums. `.claude.json` changed because Claude Code writes session state to it. `.codex/config.toml` also changed during the measurement window outside these runs (no test/throwaway folder entries were added). `.gemini/antigravity-cli/settings.json` also changed outside these runs, and gained one temporary dummy entry written by `agy` during C1 before the harness fix stopped sending `/exit\r` on trust dialogs; that entry was left untouched per the rules and reported to the owner.
