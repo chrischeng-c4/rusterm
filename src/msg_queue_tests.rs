@@ -5253,13 +5253,14 @@ fn handover_that_already_saw_running_then_idle_does_not_wait_30s() {
     q.apply_event("tab-fast-turn", StepEvent::Tick, running_over, now);
 
     // Real program / queue_560 interleaving: Enter is recorded on the Handover
-    // before the write returns, then Running and Idle arrive BEFORE
-    // StepEvent::Delivered is processed.
+    // before the write returns, then Running (observed strictly after Enter)
+    // and Idle arrive BEFORE StepEvent::Delivered is processed.
     let handover = deliver::Handover::new_normal(crate::turn_over::TurnMarks::new());
     handover.note_before_enter();
     q.tabs.get_mut("tab-fast-turn").unwrap().active_handover = Some(handover);
-    q.apply_event("tab-fast-turn", StepEvent::Tick, running, now);
-    q.apply_event("tab-fast-turn", StepEvent::Tick, idle, now);
+    let t_run = crate::turn_over::now_ns().max(1);
+    q.apply_event_observed("tab-fast-turn", StepEvent::Tick, running, t_run, now);
+    q.apply_event_observed("tab-fast-turn", StepEvent::Tick, idle, t_run + 1, now);
 
     q.apply_event(
         "tab-fast-turn",
@@ -5510,12 +5511,19 @@ fn foreign_turn_before_first_enter_does_not_release_second_message() {
         Phase::HandingOver(_)
     ));
 
-    // Foreign turn runs and finishes BEFORE message 1's Enter is ever sent!
-    q.apply_event("tab-foreign", StepEvent::Tick, running, now);
-    q.apply_event("tab-foreign", StepEvent::Tick, idle, now);
+    // Attach Handover and run a foreign turn BEFORE message 1's Enter is sent.
+    let handover1 = deliver::Handover::new_normal(crate::turn_over::TurnMarks::new());
+    q.tabs.get_mut("tab-foreign").unwrap().active_handover = Some(Arc::clone(&handover1));
+    let t_foreign = crate::turn_over::now_ns().max(1);
+    q.apply_event_observed("tab-foreign", StepEvent::Tick, running, t_foreign, now);
+    q.apply_event_observed("tab-foreign", StepEvent::Tick, idle, t_foreign + 1, now);
+    // Now message 1 actually sends its Enter strictly after the foreign turn.
+    std::thread::sleep(Duration::from_millis(2));
+    handover1.note_before_enter();
 
-    // Message 1's delivery finishes without having recorded an Enter before the foreign turn.
-    q.apply_event(
+    // Message 1's delivery finishes after Enter; the earlier foreign turn must
+    // NOT release message 2.
+    q.apply_event_observed(
         "tab-foreign",
         StepEvent::Delivered {
             msg_id: 1,
@@ -5527,6 +5535,7 @@ fn foreign_turn_before_first_enter_does_not_release_second_message() {
             reply_json: serde_json::json!({ "status": "delivered" }),
         },
         idle,
+        crate::turn_over::now_ns().max(1),
         now,
     );
     assert!(
@@ -5539,61 +5548,85 @@ fn foreign_turn_before_first_enter_does_not_release_second_message() {
     );
 
     // Foreign turn followed by real turn after Enter: real turn MUST still be
-    // marked and skip AwaitStart.
-    let mut q2 = MsgQueue::default();
-    q2.enqueue(sample(10, "tab-foreign-then-real", Some(1), "one"))
-        .unwrap();
-    q2.enqueue(sample(11, "tab-foreign-then-real", Some(1), "two"))
-        .unwrap();
-    let _ = start_next(&mut q2, "tab-foreign-then-real", idle, now).unwrap();
-    let handover = deliver::Handover::new_normal(crate::turn_over::TurnMarks::new());
-    q2.tabs
-        .get_mut("tab-foreign-then-real")
-        .unwrap()
-        .active_handover = Some(Arc::clone(&handover));
-    // Foreign turn before Enter.
-    assert!(handover_needs_busy_mark(
-        q2.tabs.get("tab-foreign-then-real").unwrap(),
-        running
-    ));
-    q2.apply_event("tab-foreign-then-real", StepEvent::Tick, running, now);
-    assert!(!handover_needs_busy_mark(
-        q2.tabs.get("tab-foreign-then-real").unwrap(),
-        running
-    ));
-    q2.apply_event("tab-foreign-then-real", StepEvent::Tick, idle, now);
-    // Wait strictly past foreign busy timestamp, then Enter and real turn run.
-    std::thread::sleep(Duration::from_millis(2));
-    handover.note_before_enter();
-    assert!(handover_needs_busy_mark(
-        q2.tabs.get("tab-foreign-then-real").unwrap(),
-        running
-    ));
-    q2.apply_event("tab-foreign-then-real", StepEvent::Tick, running, now);
-    assert!(!handover_needs_busy_mark(
-        q2.tabs.get("tab-foreign-then-real").unwrap(),
-        running
-    ));
-    q2.apply_event("tab-foreign-then-real", StepEvent::Tick, idle, now);
-    q2.apply_event(
-        "tab-foreign-then-real",
-        StepEvent::Delivered {
-            msg_id: 10,
-            delivered: true,
-            retryable: false,
-            unclear: false,
-            reason: None,
-            to_session_id: Some(10),
-            reply_json: serde_json::json!({ "status": "delivered" }),
-        },
-        idle,
-        now,
-    );
-    assert_eq!(
-        q2.tabs.get("tab-foreign-then-real").unwrap().phase,
-        Phase::Ready,
-        "real turn after Enter must still release m2 even after an earlier foreign turn"
-    );
+    // marked and skip AwaitStart, for both Claude Code and agy.
+    for (tab_id, base_id, base_state, kind) in [
+        (
+            "tab-foreign-then-real-claude",
+            10,
+            idle_claude(),
+            ProgramKind::Claude,
+        ),
+        (
+            "tab-foreign-then-real-agy",
+            20,
+            TabState {
+                program: Program::Agy,
+                ..idle_claude()
+            },
+            ProgramKind::Agy,
+        ),
+    ] {
+        let base_running = TabState {
+            status: Status::Running,
+            ..base_state
+        };
+        let mut q2 = MsgQueue::default();
+        let mut m1 = sample(base_id, tab_id, Some(1), "one");
+        m1.expected_program = kind;
+        let mut m2 = sample(base_id + 1, tab_id, Some(1), "two");
+        m2.expected_program = kind;
+        q2.enqueue(m1).unwrap();
+        q2.enqueue(m2).unwrap();
+        let _ = start_next(&mut q2, tab_id, base_state, now).unwrap();
+        let handover = deliver::Handover::new_normal(crate::turn_over::TurnMarks::new());
+        q2.tabs.get_mut(tab_id).unwrap().active_handover = Some(Arc::clone(&handover));
+        // Foreign turn before Enter.
+        let t_before = crate::turn_over::now_ns().max(1);
+        assert!(handover_needs_busy_mark(
+            q2.tabs.get(tab_id).unwrap(),
+            base_running
+        ));
+        q2.apply_event_observed(tab_id, StepEvent::Tick, base_running, t_before, now);
+        assert!(!handover_needs_busy_mark(
+            q2.tabs.get(tab_id).unwrap(),
+            base_running
+        ));
+        q2.apply_event_observed(tab_id, StepEvent::Tick, base_state, t_before + 1, now);
+        // Wait strictly past foreign busy timestamp, then Enter and real turn run.
+        std::thread::sleep(Duration::from_millis(2));
+        handover.note_before_enter();
+        assert!(handover_needs_busy_mark(
+            q2.tabs.get(tab_id).unwrap(),
+            base_running
+        ));
+        let t_after = crate::turn_over::now_ns().max(1);
+        q2.apply_event_observed(tab_id, StepEvent::Tick, base_running, t_after, now);
+        assert!(!handover_needs_busy_mark(
+            q2.tabs.get(tab_id).unwrap(),
+            base_running
+        ));
+        q2.apply_event_observed(tab_id, StepEvent::Tick, base_state, t_after + 1, now);
+        q2.apply_event_observed(
+            tab_id,
+            StepEvent::Delivered {
+                msg_id: base_id,
+                delivered: true,
+                retryable: false,
+                unclear: false,
+                reason: None,
+                to_session_id: Some(base_id),
+                reply_json: serde_json::json!({ "status": "delivered" }),
+            },
+            base_state,
+            t_after + 2,
+            now,
+        );
+        assert_eq!(
+            q2.tabs.get(tab_id).unwrap().phase,
+            Phase::Ready,
+            "{tab_id}: real turn after Enter must still release m2 even after an earlier foreign turn"
+        );
+    }
 }
 
 #[test]

@@ -1673,11 +1673,26 @@ impl MsgQueue {
     /// Runs one event through the pure [`step`] function for `tab_id`, updating
     /// `phase` and executing queue mutations (`PopFront`, `PushFront`,
     /// `FailTab`). Returns the remaining side effects for the window shell.
+    ///
+    /// Callers with a pre-read observation timestamp must use
+    /// [`Self::apply_event_observed`]; this wrapper passes `observed_ns = 0` so
+    /// an unknown read time never gets stamped with a fresh post-Enter `now_ns()`.
     pub(crate) fn apply_event(
         &mut self,
         tab_id: &str,
         event: StepEvent,
         state: TabState,
+        now: Instant,
+    ) -> Vec<StepEffect> {
+        self.apply_event_observed(tab_id, event, state, 0, now)
+    }
+
+    pub(crate) fn apply_event_observed(
+        &mut self,
+        tab_id: &str,
+        event: StepEvent,
+        state: TabState,
+        observed_ns: u64,
         now: Instant,
     ) -> Vec<StepEffect> {
         let Some(q) = self.tabs.get_mut(tab_id) else {
@@ -1696,8 +1711,8 @@ impl MsgQueue {
         let is_delivered_event = matches!(event, StepEvent::Delivered { .. });
         let saw_busy_now =
             matches!(prev, Phase::HandingOver(_)) && is_busy(state.status) && !may_send(state);
-        if saw_busy_now {
-            q.last_busy_ns = q.last_busy_ns.max(crate::turn_over::now_ns().max(1));
+        if saw_busy_now && observed_ns > 0 {
+            q.last_busy_ns = q.last_busy_ns.max(observed_ns);
         }
         let enter_ns = q.active_handover.as_ref().map_or(0, |h| h.enter_sent_ns());
         let (mut next, effects) = step(prev, event, front.as_ref(), state, now);
@@ -2119,6 +2134,13 @@ impl Rusterm {
         false
     }
 
+    /// Captures the observation timestamp strictly BEFORE reading `state`, so
+    /// an old `Running` observation can never receive a post-Enter timestamp.
+    fn queue_tab_state_observed(&self, tab_id: &str, sessions: &Sessions) -> (TabState, u64) {
+        let observed_ns = crate::turn_over::now_ns().max(1);
+        (self.queue_tab_state(tab_id, sessions), observed_ns)
+    }
+
     fn queue_tab_state(&self, tab_id: &str, sessions: &Sessions) -> TabState {
         let Some(place) = self.place_of(tab_id) else {
             return TabState {
@@ -2487,7 +2509,7 @@ impl Rusterm {
 
         // 1. Apply completed background events (Saved / Delivered / BoxChecked).
         for pending in self.msg_queue.drain_events() {
-            let state = self.queue_tab_state(&pending.tab_id, sessions);
+            let (state, observed_ns) = self.queue_tab_state_observed(&pending.tab_id, sessions);
             let was_retry = self
                 .msg_queue
                 .tabs
@@ -2502,9 +2524,13 @@ impl Rusterm {
                 .tabs
                 .get(&pending.tab_id)
                 .map(|q| phase_persist_key(&q.phase, q.messages.len()));
-            let effects = self
-                .msg_queue
-                .apply_event(&pending.tab_id, pending.event, state, now);
+            let effects = self.msg_queue.apply_event_observed(
+                &pending.tab_id,
+                pending.event,
+                state,
+                observed_ns,
+                now,
+            );
             let next_tag = self
                 .msg_queue
                 .tabs
@@ -2533,10 +2559,10 @@ impl Rusterm {
         let tab_ids = self.msg_queue.tab_ids();
         for tab_id in tab_ids {
             for _ in 0..3 {
-                let state = self.queue_tab_state(&tab_id, sessions);
+                let (state, observed_ns) = self.queue_tab_state_observed(&tab_id, sessions);
                 if let Some(q) = self.msg_queue.tabs.get_mut(&tab_id) {
                     if handover_needs_busy_mark(q, state) {
-                        q.last_busy_ns = q.last_busy_ns.max(crate::turn_over::now_ns().max(1));
+                        q.last_busy_ns = q.last_busy_ns.max(observed_ns);
                     }
                 }
                 let due = self
@@ -2557,9 +2583,13 @@ impl Rusterm {
                     .tabs
                     .get(&tab_id)
                     .map(|q| phase_persist_key(&q.phase, q.messages.len()));
-                let effects = self
-                    .msg_queue
-                    .apply_event(&tab_id, StepEvent::Tick, state, now);
+                let effects = self.msg_queue.apply_event_observed(
+                    &tab_id,
+                    StepEvent::Tick,
+                    state,
+                    observed_ns,
+                    now,
+                );
                 let next_tag = self
                     .msg_queue
                     .tabs
@@ -2829,6 +2859,11 @@ impl Rusterm {
             ),
             None => deliver::Handover::new_normal(marks),
         };
+        if whom != For::Anyone {
+            if let Some(proc_id) = deliver::agent::front_process(to.pid()) {
+                handover.fix_recipient(proc_id);
+            }
+        }
         if let Some(q) = self.msg_queue.tabs.get_mut(&msg.tab_id) {
             q.active_handover = Some(Arc::clone(&handover));
             q.last_busy_ns = 0;

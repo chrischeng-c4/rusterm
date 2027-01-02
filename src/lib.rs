@@ -9139,9 +9139,20 @@ fn rpc_msg_send(
         .into_iter()
         .map(|(fate, to)| {
             let live = to.id.and_then(|id| sessions.live(id));
+            let known_program = state.with(|h| {
+                let place = h.place_of(&to.tab_id)?;
+                Some(h.tab_at(place).program)
+            });
+            let whom = match (known_program, live.as_ref()) {
+                (_, Some(l)) if l.claude_session().is_some() => deliver::For::Claude,
+                (Some(Program::Claude), _) => deliver::For::Claude,
+                (Some(Program::Agy), _) => deliver::For::Agent(Program::Agy),
+                (Some(Program::Codex), _) => deliver::For::Agent(Program::Codex),
+                _ => deliver::For::Anyone,
+            };
             let post = match (fate, live) {
                 (TextFor::Refused(why), _) => Err(why.to_owned()),
-                (_, Some(live)) => Post::start(&live, &formatted, true, false, call),
+                (_, Some(live)) => Post::start_for(&live, &formatted, true, false, whom, call),
                 (_, None) => Err("the tab has no terminal".to_owned()),
             };
             if post.is_ok() {
@@ -9228,6 +9239,7 @@ fn rpc_msg_send(
 struct Post {
     to: Arc<dyn SessionTransport>,
     bytes: usize,
+    whom: deliver::For,
     /// It is in the queue already. A text with Enter comes back when the
     /// program has an input box. `None`: the window knows that it has one.
     fate: Option<mpsc::Receiver<live::Fate>>,
@@ -9242,15 +9254,32 @@ impl Post {
         paste: bool,
         call: &control::Call,
     ) -> Result<Self, String> {
-        let (bytes, fate) = if enter && !text.is_empty() && live.reports() {
-            (text.len() + 1, None)
-        } else {
-            let (bytes, fate) = live.send_control_input(text, enter, paste, call)?;
-            (bytes, Some(fate))
-        };
+        Self::start_for(live, text, enter, paste, deliver::For::Anyone, call)
+    }
+
+    /// Like [`Self::start`], fixing `whom` so messages for an agent (including
+    /// a Claude Code known only by its session file, `reported = false`) never
+    /// fall through to typing text and Enter into a shell if the agent exits
+    /// while input is held.
+    fn start_for(
+        live: &live::Live,
+        text: &str,
+        enter: bool,
+        paste: bool,
+        whom: deliver::For,
+        call: &control::Call,
+    ) -> Result<Self, String> {
+        let (bytes, fate) =
+            if enter && !text.is_empty() && (live.reports() || whom != deliver::For::Anyone) {
+                (text.len() + 1, None)
+            } else {
+                let (bytes, fate) = live.send_control_input(text, enter, paste, call)?;
+                (bytes, Some(fate))
+            };
         Ok(Self {
             to: Arc::clone(live.transport()),
             bytes,
+            whom,
             fate,
         })
     }
@@ -9293,6 +9322,7 @@ impl Post {
         }
         // The same message can go to other tabs too.
         let message = Message {
+            whom: self.whom,
             met,
             ..message.clone()
         };
@@ -11647,7 +11677,8 @@ mod no_claude_tests {
             let _ = held.recv();
         }));
         let call = control::Call::default();
-        let post = Post::start(&live, "echo PWNED", true, false, &call).unwrap();
+        let post =
+            Post::start_for(&live, "echo PWNED", true, false, deliver::For::Claude, &call).unwrap();
         // While input is held, the unreported agent ends and only the shell remains.
         drop(go);
         let message = Message {

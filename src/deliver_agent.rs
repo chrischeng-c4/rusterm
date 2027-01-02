@@ -6,8 +6,8 @@
 
 use super::{
     agy, asks, codex, is_several_lines, letters, look, may_arrive, note_work, question, remember,
-    steps, until_now, write_to_submit, Course, Draft, For, Message, Tab, Why, BEFORE_ENTER, ENTER,
-    QUIET, SHOWS,
+    steps, until_now, write_to_submit, Course, Draft, For, Message, ProcessId, Tab, Why,
+    BEFORE_ENTER, ENTER, QUIET, SHOWS,
 };
 use crate::input;
 use crate::input_box::Content;
@@ -153,6 +153,19 @@ pub(crate) fn front_job(shell: Option<u32>) -> Option<u32> {
     (group != 0).then_some(if group == shell.pbi_pgid { 0 } else { group })
 }
 
+/// Identity (`pid`, `start_ns`) of the foreground process group leader.
+pub(crate) fn front_process(shell: Option<u32>) -> Option<ProcessId> {
+    let group = shell.and_then(process)?.e_tpgid;
+    if group == 0 {
+        return None;
+    }
+    let start_ns = crate::claude_session::process_start_ns(group)?;
+    Some(ProcessId {
+        pid: group,
+        start_ns,
+    })
+}
+
 fn name(pid: u32) -> Option<Vec<u8>> {
     let process = process(pid)?;
     let letters = process.pbi_name.iter().take_while(|&&c| c != 0);
@@ -239,20 +252,42 @@ pub(super) fn has_box(agent: &Agent, now: &Now) -> bool {
 ///      `status.job` to exist and equal `front_job`;
 ///    - when not `strict` (normal `For::Anyone`), keep `main`'s behavior and
 ///      allow it as long as report and box are valid.
-pub(super) fn same_front_agent(agent: &Agent, tab: &mut dyn Tab, now: &Now, strict: bool) -> bool {
+/// Distinguishes definitely ended / mismatched foreground processes (`Why::Ended`)
+/// from temporarily unreadable ones (`Why::Slow`, rule 1 / review 4 point 5).
+pub(super) fn check_front_agent(
+    agent: &Agent,
+    tab: &mut dyn Tab,
+    now: &Now,
+    strict: bool,
+) -> Result<(), Why> {
     if now.exit.is_some() || !agent.reports(now) || tab.at_prompt() {
-        return false;
+        return Err(Why::Ended);
     }
     let job = tab.front_job();
     let other = now.status.as_ref().and_then(|status| status.job);
     if other.is_some_and(|of| job.is_some_and(|job| job != of)) {
-        return false;
+        return Err(Why::Ended);
     }
     match tab.front() {
-        Front::Shell | Front::Unknown => false,
-        Front::Agent(program) => program == agent.program,
-        Front::Other => !strict || matches!((other, job), (Some(of), Some(front)) if of == front),
+        Front::Shell => Err(Why::Ended),
+        Front::Unknown => Err(Why::Slow),
+        Front::Agent(program) if program == agent.program => Ok(()),
+        Front::Agent(_) => Err(Why::Ended),
+        Front::Other => {
+            if !strict {
+                return Ok(());
+            }
+            match (other, job) {
+                (Some(of), Some(front)) if of == front => Ok(()),
+                (Some(_), None) => Err(Why::Slow),
+                _ => Err(Why::Ended),
+            }
+        }
     }
+}
+
+pub(super) fn same_front_agent(agent: &Agent, tab: &mut dyn Tab, now: &Now, strict: bool) -> bool {
+    check_front_agent(agent, tab, now, strict).is_ok()
 }
 
 /// The agent still runs, and it takes a text as a paste.
@@ -303,11 +338,21 @@ pub(super) fn attempt(
     if matches!((agent.hindrance)(&now.screen), Some(Why::MenuBehind)) {
         return Ok(Err(Why::Menu));
     }
-    if !same_front_agent(agent, tab, &now, strict) {
-        return Ok(Err(Why::Ended));
+    if let Some(why) = message.guard.check_recipient(tab.front_process()) {
+        return Ok(Err(why));
+    }
+    if let Err(why) = check_front_agent(agent, tab, &now, strict) {
+        return Ok(Err(why));
+    }
+    let proc_now = tab.front_process();
+    if let Some(why) = message.guard.check_recipient(proc_now) {
+        return Ok(Err(why));
+    }
+    if let Some(proc_id) = proc_now {
+        message.guard.fix_recipient(proc_id);
     }
     // Re-check background-handover guard after rests() directly before the first byte.
-    if let Some(why) = message.guard.may_write(&now) {
+    if let Some(why) = message.guard.may_write_with_proc(&now, proc_now) {
         return Ok(Err(why));
     }
     if !message.call.begin() {
@@ -454,8 +499,11 @@ fn rests(
     loop {
         tab.pause(QUIET)?;
         let (now, fresh) = look(tab)?;
-        if !same_front_agent(agent, tab, &now, strict) {
-            return Ok(Err(Why::Ended));
+        if let Err(why) = check_front_agent(agent, tab, &now, strict) {
+            return Ok(Err(why));
+        }
+        if let Some(why) = message.guard.check_recipient(tab.front_process()) {
+            return Ok(Err(why));
         }
         if asks(&now) {
             return Ok(Err(Why::Question));

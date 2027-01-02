@@ -1786,7 +1786,12 @@ mod tests {
             let (tell, fate) = std::sync::mpsc::channel();
             tell.send(crate::live::Fate::HandedBack(met)).unwrap();
             let (to, fate) = (Arc::clone(to), Some(fate));
-            let post = crate::Post { to, bytes: 0, fate };
+            let post = crate::Post {
+                to,
+                bytes: 0,
+                whom: crate::deliver::For::Anyone,
+                fate,
+            };
             post.finish(&message).unwrap().unwrap()
         };
         let (server, direct, _readers, tab) = attached("met");

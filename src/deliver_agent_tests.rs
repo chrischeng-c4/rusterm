@@ -604,7 +604,16 @@ fn codex_front_rules_refuse_shell_unknown_and_wrong_agent_but_allow_other() {
             met: Met::default(),
             guard: TurnGuard::default(),
         };
-        assert_eq!(try_now(&mut tab, &message), not(Why::Ended), "{front:?}");
+        let expected_why = if matches!(front, agent::Front::Unknown) {
+            Why::Slow
+        } else {
+            Why::Ended
+        };
+        assert_eq!(
+            try_now(&mut tab, &message),
+            not(expected_why),
+            "{front:?}"
+        );
         assert!(tab.writes.is_empty(), "{front:?}: {:?}", tab.writes);
     }
 

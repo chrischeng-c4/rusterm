@@ -106,6 +106,18 @@ pub(crate) trait Tab {
     fn front(&mut self) -> agent::Front {
         agent::Front::Unknown
     }
+    /// Identity (`pid`, `start_ns`) of the foreground process group leader.
+    fn front_process(&mut self) -> Option<ProcessId> {
+        None
+    }
+}
+
+/// Process identity combining PID and start timestamp in Unix nanoseconds so
+/// a reused PID is never confused with the original recipient (#571 rule 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProcessId {
+    pub(crate) pid: u32,
+    pub(crate) start_ns: u64,
 }
 
 /// One delivery attempt's fixed recipient, background-handover proof, and
@@ -118,6 +130,7 @@ pub(crate) struct Handover {
     sessions_dir: Option<std::path::PathBuf>,
     shell_pid: Option<u32>,
     marks: crate::turn_over::TurnMarks,
+    recipient: std::sync::OnceLock<ProcessId>,
     enter_sent_ns: std::sync::atomic::AtomicU64,
     empty_only_flag: bool,
     #[cfg(test)]
@@ -136,6 +149,7 @@ impl Handover {
             sessions_dir: None,
             shell_pid: None,
             marks,
+            recipient: std::sync::OnceLock::new(),
             enter_sent_ns: std::sync::atomic::AtomicU64::new(0),
             empty_only_flag: false,
             #[cfg(test)]
@@ -163,11 +177,29 @@ impl Handover {
             sessions_dir,
             shell_pid,
             marks,
+            recipient: std::sync::OnceLock::new(),
             enter_sent_ns: std::sync::atomic::AtomicU64::new(0),
             empty_only_flag: true,
             #[cfg(test)]
             test_check: None,
         })
+    }
+
+    /// Fixes the recipient process identity once (first caller wins).
+    pub(crate) fn fix_recipient(&self, proc_id: ProcessId) {
+        let _ = self.recipient.set(proc_id);
+    }
+
+    /// Verifies `current` against the fixed recipient process identity.
+    /// A changed PID or start time returns `Some(Why::Ended)`; an unreadable
+    /// process returns `Some(Why::Slow)` (never treated as ended).
+    pub(crate) fn check_recipient(&self, current: Option<ProcessId>) -> Option<Why> {
+        let expected = self.recipient.get().copied()?;
+        match current {
+            Some(now) if now == expected => None,
+            Some(_) => Some(Why::Ended),
+            None => Some(Why::Slow),
+        }
     }
 
     pub(crate) fn empty_only(&self) -> bool {
@@ -191,6 +223,20 @@ impl Handover {
     pub(crate) fn enter_sent_ns(&self) -> u64 {
         self.enter_sent_ns
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn may_write_with_proc(
+        &self,
+        now: &Now,
+        current: Option<ProcessId>,
+    ) -> Option<Why> {
+        if now.exit.is_some() {
+            return Some(Why::Ended);
+        }
+        if let Some(why) = self.check_recipient(current) {
+            return Some(why);
+        }
+        self.may_write(now)
     }
 
     /// Rule 5: single decision point checked before any blank or paste byte.
@@ -276,6 +322,32 @@ impl TurnGuard {
 
     pub(crate) fn has_check(&self) -> bool {
         self.handover.as_ref().is_some_and(|h| h.is_background()) || self.before_send.is_some()
+    }
+
+    pub(crate) fn fix_recipient(&self, proc_id: ProcessId) {
+        if let Some(h) = &self.handover {
+            h.fix_recipient(proc_id);
+        }
+    }
+
+    pub(crate) fn check_recipient(&self, current: Option<ProcessId>) -> Option<Why> {
+        self.handover
+            .as_ref()
+            .and_then(|h| h.check_recipient(current))
+    }
+
+    pub(crate) fn may_write_with_proc(
+        &self,
+        now: &Now,
+        current: Option<ProcessId>,
+    ) -> Option<Why> {
+        if let Some(h) = &self.handover {
+            return h.may_write_with_proc(now, current);
+        }
+        if let Some(check) = &self.before_send {
+            return check(now);
+        }
+        None
     }
 
     pub(crate) fn may_write(&self, now: &Now) -> Option<Why> {
@@ -1056,6 +1128,13 @@ fn attempt(
     if !message.whom.allows_claude() {
         return Ok(Err(Why::Ended));
     }
+    let proc_now = tab.front_process();
+    if let Some(why) = message.guard.check_recipient(proc_now) {
+        return Ok(Err(why));
+    }
+    if let Some(proc_id) = proc_now {
+        message.guard.fix_recipient(proc_id);
+    }
     let Some(found) = input_box::read(&now.screen).filter(|_| now.screen.bracketed_paste) else {
         if tab.at_prompt() {
             return as_before(tab, message, &now, course);
@@ -1111,7 +1190,7 @@ fn attempt(
     }
 
     // Check before any blank or paste byte is written (and before call.begin()).
-    if let Some(why) = message.guard.may_write(&now) {
+    if let Some(why) = message.guard.may_write_with_proc(&now, tab.front_process()) {
         return Ok(Err(why));
     }
     if !course.stashed && !message.call.begin() {
@@ -1125,7 +1204,7 @@ fn attempt(
             Ok(after_blank) => {
                 writes = after_blank.typed;
                 now = after_blank;
-                if let Some(why) = message.guard.may_write(&now) {
+                if let Some(why) = message.guard.may_write_with_proc(&now, tab.front_process()) {
                     return Ok(Err(why));
                 }
             }
@@ -1666,6 +1745,9 @@ impl Tab for Direct<'_> {
     fn front(&mut self) -> agent::Front {
         agent::front(self.agents(), self.to.pid())
     }
+    fn front_process(&mut self) -> Option<ProcessId> {
+        agent::front_process(self.to.pid())
+    }
 }
 
 /// A tab that is only looked at, each time in its turn of the queue. The screen
@@ -1743,6 +1825,9 @@ impl Tab for Watched<'_> {
     }
     fn front(&mut self) -> agent::Front {
         agent::front(self.agents(), self.to.pid())
+    }
+    fn front_process(&mut self) -> Option<ProcessId> {
+        agent::front_process(self.to.pid())
     }
 }
 
@@ -4280,6 +4365,84 @@ mod tests {
             "TurnMarks must already carry Enter timestamp while Enter write is in flight"
         );
         assert_eq!(marks.last_enter_ns(), enter_ns);
+
+        // Second message after the Stop (which followed Enter) goes through.
+        let handover2 = Handover::new_normal(marks);
+        let msg2 = Message {
+            whom: For::Claude,
+            guard: TurnGuard::from_handover(handover2),
+            ..message("second")
+        };
+        assert_eq!(try_now(&mut tab, &msg2), Answer::Sent(Draft::None));
+        assert_eq!(tab.inner.claude.sent, ["hello", "second"]);
+    }
+
+    #[test]
+    fn replaced_claude_process_with_new_pid_or_start_time_gets_zero_bytes() {
+        struct ProcModel {
+            inner: Model,
+            proc_id: Option<ProcessId>,
+        }
+        impl Tab for ProcModel {
+            fn look(&mut self) -> io::Result<Now> {
+                self.inner.look()
+            }
+            fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+                self.inner.write(bytes)
+            }
+            fn pause(&mut self, pause: Duration) -> io::Result<()> {
+                self.inner.pause(pause)
+            }
+            fn now(&self) -> Instant {
+                self.inner.now()
+            }
+            fn half_written(&self) -> bool {
+                self.inner.half_written()
+            }
+            fn last_keys(&self) -> LastKeys {
+                self.inner.last_keys()
+            }
+            fn keys_are_drawn(&mut self) {
+                self.inner.keys_are_drawn();
+            }
+            fn at_prompt(&mut self) -> bool {
+                self.inner.at_prompt()
+            }
+            fn to_bottom(&mut self) {
+                self.inner.to_bottom();
+            }
+            fn front_process(&mut self) -> Option<ProcessId> {
+                self.proc_id
+            }
+        }
+
+        for replacement in [
+            ProcessId {
+                pid: 200,
+                start_ns: 1_000,
+            },
+            ProcessId {
+                pid: 100,
+                start_ns: 2_000,
+            },
+        ] {
+            let handover = Handover::new_normal(crate::turn_over::TurnMarks::new());
+            handover.fix_recipient(ProcessId {
+                pid: 100,
+                start_ns: 1_000,
+            });
+            let mut tab = ProcModel {
+                inner: Model::new(FakeClaude::default()),
+                proc_id: Some(replacement),
+            };
+            let msg = Message {
+                whom: For::Claude,
+                guard: TurnGuard::from_handover(handover),
+                ..message("for claude A only")
+            };
+            assert_eq!(try_now(&mut tab, &msg), not(Why::Ended));
+            assert!(tab.inner.writes.is_empty());
+        }
     }
 
     #[test]

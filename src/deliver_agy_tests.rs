@@ -29,6 +29,8 @@ struct AgyTab {
     in_front: bool,
     /// Optional explicit foreground classification override.
     front: Option<agent::Front>,
+    /// Optional explicit foreground process identity override (`pid`, `start_ns`).
+    front_proc: Option<Option<ProcessId>>,
     /// The job in front: 0 is the one that the stand-in reports from.
     job: u32,
     /// Its `rustermd` does not say which job sent a report.
@@ -64,6 +66,7 @@ impl AgyTab {
             pauses: 0,
             in_front: false,
             front: None,
+            front_proc: None,
             job: 0,
             old_rustermd: false,
             at: Vec::new(),
@@ -202,6 +205,9 @@ impl Tab for AgyTab {
         } else {
             agent::Front::Other
         }
+    }
+    fn front_process(&mut self) -> Option<ProcessId> {
+        self.front_proc.flatten()
     }
 }
 
@@ -937,7 +943,7 @@ fn rule2_unknown_front_or_ended_never_sends_even_on_old_rustermd() {
         whom: For::Agent(Program::Agy),
         ..tab.message("never when unknown")
     };
-    refused(&mut tab, &message, Why::Ended);
+    refused(&mut tab, &message, Why::Slow);
 
     struct EndedAgyTab(AgyTab);
     impl Tab for EndedAgyTab {
@@ -2163,4 +2169,128 @@ fn unreadable_front_process_retries_as_slow_not_ended_for_agy() {
     );
     assert!(tab.writes.is_empty());
     assert!(!crate::msg_queue::is_unclear_delivery(answer));
+}
+
+#[test]
+fn replaced_agy_process_with_new_pid_or_start_time_gets_zero_bytes() {
+    for (label, replacement) in [
+        (
+            "new pid",
+            ProcessId {
+                pid: 200,
+                start_ns: 1_000,
+            },
+        ),
+        (
+            "reused pid with new start time",
+            ProcessId {
+                pid: 100,
+                start_ns: 2_000,
+            },
+        ),
+    ] {
+        let mut tab = AgyTab::new(FakeAgy::default());
+        tab.front = Some(agent::Front::Agent(Program::Agy));
+        tab.front_proc = Some(Some(replacement));
+        let handover = Handover::new_normal(crate::turn_over::TurnMarks::new());
+        handover.fix_recipient(ProcessId {
+            pid: 100,
+            start_ns: 1_000,
+        });
+        let message = Message {
+            whom: For::Agent(Program::Agy),
+            guard: TurnGuard::from_handover(handover),
+            ..tab.message("for agy A only")
+        };
+        assert_eq!(
+            try_now(&mut tab, &message),
+            not(Why::Ended),
+            "{label}: agy B must never receive agy A's message"
+        );
+        assert!(tab.writes.is_empty(), "{label}: zero bytes written");
+    }
+}
+
+#[test]
+fn agy_handover_stamps_enter_before_stop_and_allows_second_message() {
+    struct StopDuringAgyEnter {
+        inner: AgyTab,
+        marks: crate::turn_over::TurnMarks,
+        stop_ns: u64,
+        enter_seen_ns: u64,
+    }
+    impl Tab for StopDuringAgyEnter {
+        fn look(&mut self) -> io::Result<Now> {
+            self.inner.look()
+        }
+        fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+            if bytes == ENTER {
+                std::thread::sleep(Duration::from_millis(2));
+                self.stop_ns = crate::turn_over::now_ns();
+                self.enter_seen_ns = self.marks.last_enter_ns();
+            }
+            self.inner.write(bytes)
+        }
+        fn pause(&mut self, pause: Duration) -> io::Result<()> {
+            self.inner.pause(pause)
+        }
+        fn now(&self) -> Instant {
+            self.inner.now()
+        }
+        fn half_written(&self) -> bool {
+            self.inner.half_written()
+        }
+        fn last_keys(&self) -> LastKeys {
+            self.inner.last_keys()
+        }
+        fn keys_are_drawn(&mut self) {
+            self.inner.keys_are_drawn();
+        }
+        fn at_prompt(&mut self) -> bool {
+            self.inner.at_prompt()
+        }
+        fn to_bottom(&mut self) {
+            self.inner.to_bottom();
+        }
+        fn front_job(&mut self) -> Option<u32> {
+            self.inner.front_job()
+        }
+        fn front(&mut self) -> agent::Front {
+            self.inner.front()
+        }
+        fn front_process(&mut self) -> Option<ProcessId> {
+            self.inner.front_process()
+        }
+    }
+
+    let marks = crate::turn_over::TurnMarks::new();
+    let handover1 = Handover::new_normal(marks.clone());
+    let mut tab = StopDuringAgyEnter {
+        inner: AgyTab::new(FakeAgy::default()),
+        marks: marks.clone(),
+        stop_ns: 0,
+        enter_seen_ns: 0,
+    };
+    tab.inner.front = Some(agent::Front::Agent(Program::Agy));
+    let m1 = Message {
+        whom: For::Agent(Program::Agy),
+        guard: TurnGuard::from_handover(Arc::clone(&handover1)),
+        ..tab.inner.message("first")
+    };
+    assert_eq!(try_now(&mut tab, &m1), Answer::Sent(Draft::None));
+    let enter_ns = handover1.enter_sent_ns();
+    assert!(enter_ns > 0);
+    assert!(enter_ns < tab.stop_ns);
+    assert_eq!(tab.enter_seen_ns, enter_ns);
+
+    // Second message after the Stop (which followed Enter) succeeds.
+    tab.inner.agy.sent.clear();
+    let handover2 = Handover::new_normal(marks);
+    let m2 = Message {
+        whom: For::Agent(Program::Agy),
+        guard: TurnGuard::from_handover(handover2),
+        ..tab.inner.message("second")
+    };
+    assert_eq!(try_now(&mut tab, &m2), Answer::Sent(Draft::None));
+    assert_eq!(tab.inner.agy.sent, ["second"]);
 }
