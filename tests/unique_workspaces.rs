@@ -900,13 +900,14 @@ fn running_tab_tab_open_wt_new_and_ws_update_across_profiles_and_after_first_sta
         ),
     );
 
-    // Stub `agy` that emits OSC 7501 idle and waits on stdin so `wt new` completes cleanly
-    // without touching any real agent binary (`Work` uses `oauth`, so `claude` would pick `RUSTERM_CLAUDE`).
+    // Stub `agy` that emits OSC 7501 working and waits on stdin so `wt new` completes cleanly
+    // without waiting 3 × settle (15 s) for `idle` (#324) or touching any real agent binary
+    // (`Work` uses `oauth`, so `claude` would pick `RUSTERM_CLAUDE`).
     let bin_dir = dir.folder("bin");
     let fake_agy = bin_dir.join("agy");
     fs::write(
         &fake_agy,
-        "#!/bin/sh\nprintf '\\033]7501;app=agy:state=idle\\007'\nexec /bin/cat\n",
+        "#!/bin/sh\nprintf '\\033]7501;app=agy:state=working\\007'\nexec /bin/cat\n",
     )
     .unwrap();
     let mut perms = fs::metadata(&fake_agy).unwrap().permissions();
@@ -1069,7 +1070,7 @@ fn mcp_tools_use_workspace_from_env_after_rename() {
     let fake_agy = bin_dir.join("agy");
     fs::write(
         &fake_agy,
-        "#!/bin/sh\nprintf '\\033]7501;app=agy:state=idle\\007'\nexec /bin/cat\n",
+        "#!/bin/sh\nprintf '\\033]7501;app=agy:state=working\\007'\nexec /bin/cat\n",
     )
     .unwrap();
     let mut perms = fs::metadata(&fake_agy).unwrap().permissions();
