@@ -284,8 +284,9 @@ pub(crate) fn claim_reopen(socket: &Path) -> bool {
 }
 
 /// The other end went away in the middle of a request. Both callers send a
-/// greeting (`Hello`), which never goes through [`DaemonClient::check`], so
-/// `NotConnected` (`ENOTCONN`, os=57 on macOS) means the peer socket is gone.
+/// greeting (`Hello`): [`DaemonClient::call_on`] calls [`DaemonClient::check`],
+/// which returns early because `Hello` names no tab, so `NotConnected`
+/// (`ENOTCONN`, os=57 on macOS) means the peer socket is gone.
 fn closed(error: &io::Error) -> bool {
     matches!(
         error.kind(),
