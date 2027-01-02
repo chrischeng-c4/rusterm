@@ -679,3 +679,255 @@ fn section_headers_report_disclosure_expanded_state() {
     assert_eq!(live.expanded("inspector-section-overview"), Some(false));
     assert_eq!(live.expanded("inspector-section-processes"), Some(true));
 }
+
+#[test]
+fn move_visible_by_handles_every_section_ends_and_round_trips() {
+    use InspectorSection::{Messages, Overview, Processes, Questions};
+    let all = [Overview, Processes, Questions, Messages];
+
+    let mut sections = InspectorSections::default();
+    // Ends are no-ops.
+    assert!(!sections.move_visible_by(Overview, &all, -1));
+    assert!(!sections.move_visible_by(Messages, &all, 1));
+    assert!(sections.to_saved().is_empty());
+
+    // Move Messages up twice: [Overview, Messages, Processes, Questions].
+    assert!(sections.move_visible_by(Messages, &all, -1));
+    let o1 = sections.order();
+    assert_eq!(o1, vec![Overview, Processes, Messages, Questions]);
+    assert_eq!(
+        InspectorSections::from_saved(&sections.to_saved()).order(),
+        o1
+    );
+
+    assert!(sections.move_visible_by(Messages, &o1, -1));
+    let o2 = sections.order();
+    assert_eq!(o2, vec![Overview, Messages, Processes, Questions]);
+    assert_eq!(
+        InspectorSections::from_saved(&sections.to_saved()).order(),
+        o2
+    );
+
+    // Move Overview down past Messages: [Messages, Overview, Processes, Questions].
+    assert!(sections.move_visible_by(Overview, &o2, 1));
+    let o3 = sections.order();
+    assert_eq!(o3, vec![Messages, Overview, Processes, Questions]);
+    assert_eq!(
+        InspectorSections::from_saved(&sections.to_saved()).order(),
+        o3
+    );
+
+    // Moving back to default makes to_saved() empty again.
+    assert!(sections.move_visible_by(Messages, &o3, 1));
+    assert!(sections.move_visible_by(Messages, &sections.order(), 1));
+    assert!(sections.move_visible_by(Messages, &sections.order(), 1));
+    assert_eq!(sections.order(), all);
+    assert!(sections.to_saved().is_empty());
+}
+
+#[test]
+fn move_visible_skips_hidden_sections_and_keeps_their_relative_order() {
+    use InspectorSection::{Messages, Overview, Processes, Questions};
+    // Shell tab: only Overview and Messages are visible; Processes (index 1)
+    // and Questions (index 2) stay at their saved indices.
+    let mut sections = InspectorSections::default();
+    assert!(sections.move_visible_by(Overview, &[Overview, Messages], 1));
+    assert_eq!(
+        sections.order(),
+        vec![Messages, Processes, Questions, Overview]
+    );
+    let round = InspectorSections::from_saved(&sections.to_saved());
+    assert_eq!(
+        round.order(),
+        vec![Messages, Processes, Questions, Overview]
+    );
+
+    // Moving Overview back up past Messages restores the default order.
+    assert!(sections.move_visible_by(Overview, &[Messages, Overview], -1));
+    assert_eq!(
+        sections.order(),
+        vec![Overview, Processes, Questions, Messages]
+    );
+
+    // Drag Messages (pos 1 in [Overview, Messages]) to slot 0.
+    let mut s2 = InspectorSections::default();
+    assert!(s2.move_section_to_slot(Messages, &[Overview, Messages], 0));
+    assert_eq!(s2.order(), vec![Messages, Processes, Questions, Overview]);
+    // Dropping at own slot (pos or pos + 1) is a no-op.
+    assert!(!s2.move_section_to_slot(Messages, &[Messages, Overview], 0));
+    assert!(!s2.move_section_to_slot(Messages, &[Messages, Overview], 1));
+}
+
+#[test]
+fn move_preserves_unknown_sections_at_start_middle_and_end() {
+    use InspectorSection::{Messages, Overview};
+    let entry = |id: &str, open: bool| SavedInspectorSection {
+        id: id.to_owned(),
+        open,
+    };
+    let raw = vec![
+        entry("future_start", true),
+        entry("overview", true),
+        entry("future_mid", false),
+        entry("processes", false),
+        entry("questions", false),
+        entry("messages", false),
+        entry("future_end", true),
+    ];
+    let mut sections = InspectorSections::from_saved(&raw);
+    assert!(sections.move_section_to_slot(Messages, &InspectorSection::ALL, 0));
+    let ids: Vec<&str> = sections.entries().iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "future_start",
+            "messages",
+            "future_mid",
+            "overview",
+            "processes",
+            "questions",
+            "future_end",
+        ]
+    );
+    // Round-trip through to_saved -> from_saved keeps exact indices and open flags.
+    let round = InspectorSections::from_saved(&sections.to_saved());
+    assert_eq!(round.entries(), sections.entries());
+    assert!(round.is_open(Overview));
+    assert!(!round.is_open(Messages));
+    assert_eq!(
+        InspectorSections::from_saved(&round.to_saved()).entries()[0].id,
+        "future_start"
+    );
+    assert_eq!(
+        InspectorSections::from_saved(&round.to_saved()).entries()[2].id,
+        "future_mid"
+    );
+    assert_eq!(
+        InspectorSections::from_saved(&round.to_saved()).entries()[6].id,
+        "future_end"
+    );
+}
+
+#[test]
+fn move_with_pinned_question_keeps_questions_saved_place() {
+    use InspectorSection::{Messages, Overview, Processes, Questions};
+    let mut sections = InspectorSections::default();
+    // Questions is pinned at top visually (saved at index 2), so movable is
+    // [Overview, Processes, Messages].
+    let movable = [Overview, Processes, Messages];
+    assert!(sections.move_visible_by(Messages, &movable, -1));
+    assert_eq!(
+        sections.order(),
+        vec![Overview, Messages, Questions, Processes]
+    );
+    // Move Overview down past Messages while Questions is still excluded.
+    let movable2 = [Overview, Messages, Processes];
+    assert!(sections.move_visible_by(Overview, &movable2, 1));
+    // Saved Questions stays at index 2!
+    assert_eq!(sections.order()[2], Questions);
+    assert_eq!(
+        sections.order(),
+        vec![Messages, Overview, Questions, Processes]
+    );
+    // Dropping via slot keeps Questions untouched at index 2.
+    assert!(sections.move_section_to_slot(Processes, &[Messages, Overview, Processes], 0));
+    assert_eq!(
+        sections.order(),
+        vec![Processes, Messages, Questions, Overview]
+    );
+}
+
+#[test]
+fn insertion_slot_uses_card_vertical_midpoints() {
+    use surface::Rect;
+    use InspectorSection::{Messages, Overview, Processes};
+    let cards = [
+        (Overview, Rect::new(0., 100., 300., 40.)),  // mid 120
+        (Processes, Rect::new(0., 146., 300., 40.)), // mid 166
+        (Messages, Rect::new(0., 192., 300., 40.)),  // mid 212
+    ];
+    assert_eq!(crate::process_page::insertion_slot(90., &cards), 0);
+    assert_eq!(crate::process_page::insertion_slot(119., &cards), 0);
+    assert_eq!(crate::process_page::insertion_slot(121., &cards), 1);
+    assert_eq!(crate::process_page::insertion_slot(165., &cards), 1);
+    assert_eq!(crate::process_page::insertion_slot(167., &cards), 2);
+    assert_eq!(crate::process_page::insertion_slot(211., &cards), 2);
+    assert_eq!(crate::process_page::insertion_slot(250., &cards), 3);
+}
+
+#[test]
+fn stale_drag_session_is_inactive_for_every_owner_change_and_move_replaces_it() {
+    use InspectorSection::{Messages, Overview};
+
+    let make_app = || {
+        let mut s1 = Session::new("~/a", Some("main"), Program::Claude, Status::Running);
+        s1.live = Some(10);
+        let mut s2 = Session::new("~/b", Some("dev"), Program::Claude, Status::Running);
+        s2.live = Some(20);
+        let mut app = Rusterm::new(vec![Workspace::new("w", vec![s1, s2])]);
+        app.window = (1280., 800.);
+        app.inspector_open = true;
+        app
+    };
+
+    // 1. Inspector closed and reopened.
+    let mut app = make_app();
+    let s_old = app.current_drag_session().expect("open");
+    app.record_section_drag_move(Messages, &s_old, 0);
+    assert!(app.has_active_section_drag());
+    app.inspector_open = false;
+    assert_eq!(app.current_drag_session(), None);
+    assert!(!app.has_active_section_drag());
+    app.inspector_open = true;
+    let s_new = app.current_drag_session().expect("reopened");
+    assert_ne!(s_new, s_old);
+    assert!(!app.has_active_section_drag());
+    let shown = app.workspaces[0].sessions[0].clone();
+    assert!(app.active_section_drag(&shown).is_none());
+    // A Move of the new session replaces the stale record.
+    app.record_section_drag_move(Overview, &s_new, 2);
+    assert!(app.has_active_section_drag());
+    assert_eq!(
+        app.active_section_drag(&shown)
+            .map(|d| (d.section, d.target_slot)),
+        Some((Overview, 2))
+    );
+
+    // 2. Shown tab changed.
+    let mut app = make_app();
+    let s_old = app.current_drag_session().expect("tab 0");
+    app.record_section_drag_move(Messages, &s_old, 0);
+    app.workspaces[0].selected = 1;
+    let s_new = app.current_drag_session().expect("tab 1");
+    assert_ne!(s_new, s_old);
+    assert!(!app.has_active_section_drag());
+    app.record_section_drag_move(Messages, &s_new, 1);
+    assert!(app.has_active_section_drag());
+
+    // 3. Waiting question pinned.
+    let mut app = make_app();
+    let s_old = app.current_drag_session().expect("unpinned");
+    app.record_section_drag_move(Messages, &s_old, 0);
+    app.asks.push_test_waiting("tok-1", 10);
+    app.workspaces[0].sessions[0].asking = true;
+    let s_new = app.current_drag_session().expect("pinned");
+    assert_ne!(s_new, s_old);
+    assert!(!app.has_active_section_drag());
+    app.record_section_drag_move(Messages, &s_new, 0);
+    assert!(app.has_active_section_drag());
+
+    // 4. Movable section list changed (agent tab becomes shell, losing Processes).
+    let mut app = make_app();
+    let s_old = app.current_drag_session().expect("agent");
+    app.record_section_drag_move(Messages, &s_old, 0);
+    app.workspaces[0].sessions[0].program = Program::Shell;
+    let s_new = app.current_drag_session().expect("shell");
+    assert_ne!(s_new, s_old);
+    assert!(!app.has_active_section_drag());
+    // A stale Move from s_old does nothing.
+    app.record_section_drag_move(Messages, &s_old, 1);
+    assert!(!app.has_active_section_drag());
+    // A Move from s_new replaces the old record.
+    app.record_section_drag_move(Messages, &s_new, 0);
+    assert!(app.has_active_section_drag());
+}

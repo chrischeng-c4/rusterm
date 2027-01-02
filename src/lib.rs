@@ -1692,6 +1692,11 @@ pub struct Rusterm {
     /// Ordered folding state of the Inspector sections, shared across all
     /// tabs and profiles (#539).
     inspector_sections: process_page::InspectorSections,
+    /// Active drag state for reordering Inspector sections (#539 PR 3).
+    inspector_section_drag: Option<process_page::SectionDrag>,
+    /// Retained pointer drag session scoped to the shown `(tab_id, pin_key)`
+    /// so any tab, workspace, profile, or pin change invalidates pending gestures.
+    section_drag_session: std::cell::RefCell<process_page::SectionDragSession>,
     /// Per-tab transient fold overrides while a waiting question is pinned.
     inspector_pin_overrides: std::collections::HashMap<String, process_page::PinOverride>,
     /// The changed files of the folders that the Inspector showed.
@@ -1809,6 +1814,8 @@ impl Rusterm {
             inspector_overlay_open: false,
             plain_terminal: false,
             inspector_sections: Default::default(),
+            inspector_section_drag: None,
+            section_drag_session: std::cell::RefCell::default(),
             messages_panel: Default::default(),
             inspector_pin_overrides: Default::default(),
             changes: Default::default(),
@@ -4693,6 +4700,7 @@ fn view_of(
                 // keeping `inspector_open` intact for docked wide mode.
                 if was_wide != is_wide {
                     rusterm.inspector_overlay_open = false;
+                    rusterm.cancel_section_drag();
                 }
             });
         }
@@ -6563,8 +6571,14 @@ fn set_inspector((_, set_state): Shared, ui: &Ui, open: Option<bool>) -> Action 
         set_state.update(|rusterm| {
             if rusterm.inspector_fits() {
                 rusterm.inspector_open = open.unwrap_or(!rusterm.inspector_open);
+                if !rusterm.inspector_open {
+                    rusterm.cancel_section_drag();
+                }
             } else {
                 rusterm.inspector_overlay_open = open.unwrap_or(!rusterm.inspector_overlay_open);
+                if !rusterm.inspector_overlay_open {
+                    rusterm.cancel_section_drag();
+                }
             }
             shown = rusterm.shown_live();
         });
@@ -7089,33 +7103,40 @@ fn shortcuts(
         ));
     }
     // Only bind Escape as an application shortcut when a non-modal overlay
-    // (telemetry, search bar, or narrow Inspector overlay) is open and no
-    // modal dialog is active; when a modal dialog is open, Escape must pass
-    // through to Surface's Event::Cancel.
+    // (telemetry, search bar, or narrow Inspector overlay) or an active
+    // Inspector section drag is open and no modal dialog is active; when a
+    // modal dialog is open, Escape must pass through to Surface's Event::Cancel.
     if state.with(|rusterm| {
         !rusterm.has_modal_open()
-            && (rusterm.telemetry_open || rusterm.search_open || rusterm.inspector_overlay())
+            && (rusterm.has_active_section_drag()
+                || rusterm.telemetry_open
+                || rusterm.search_open
+                || rusterm.inspector_overlay())
     }) {
         let ui = ui.clone();
         shortcuts.push(Shortcut::new(
             Key::Escape,
             Modifiers::default(),
             action(move || {
-                let (close_telemetry_now, close_search_now, close_overlay_now) =
+                let (cancel_drag_now, close_telemetry_now, close_search_now, close_overlay_now) =
                     state.with(|rusterm| {
                         if rusterm.has_modal_open() {
-                            (false, false, false)
+                            (false, false, false, false)
+                        } else if rusterm.has_active_section_drag() {
+                            (true, false, false, false)
                         } else if rusterm.telemetry_open {
-                            (true, false, false)
+                            (false, true, false, false)
                         } else if rusterm.search_open {
-                            (false, true, false)
+                            (false, false, true, false)
                         } else if rusterm.inspector_overlay() {
-                            (false, false, true)
+                            (false, false, false, true)
                         } else {
-                            (false, false, false)
+                            (false, false, false, false)
                         }
                     });
-                if close_telemetry_now {
+                if cancel_drag_now {
+                    set_state.update(Rusterm::cancel_section_drag);
+                } else if close_telemetry_now {
                     let mut shown = None;
                     set_state.update(|rusterm| {
                         rusterm.telemetry_open = false;

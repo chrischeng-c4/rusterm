@@ -9,14 +9,14 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use surface::{Align, Color, Edges, Length, Node, Role, Style};
-use surface_app::View;
+use surface_app::{CursorStyle, PointDrag, PointDragSession, View};
 use surface_material::MaterialSymbol;
 use weave_desktop::{action, Action};
 use weave_reactive::{effect, ReadSignal};
 
 use crate::inspector::{fitted, memory, one_line, WHOLE, WIDTH};
 use crate::look::{
-    ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT, SECONDARY_CONTAINER, SURFACE,
+    ON_SECONDARY_CONTAINER, ON_SURFACE, ON_SURFACE_VARIANT, PRIMARY, SECONDARY_CONTAINER, SURFACE,
     SURFACE_HIGH, WAITING, WARNING_CONTAINER,
 };
 use crate::processes::{ProcessRow, RowOrigin, TabProcesses};
@@ -42,6 +42,14 @@ pub(crate) const CARD_BODY_TOP: f32 = 2.;
 pub(crate) const CARD_BODY_BOTTOM: f32 = 11.;
 /// Border width around a pinned `Questions` card.
 pub(crate) const CARD_PINNED_BORDER: f32 = 1.;
+/// Width of the right-side drag grip inside a movable section header.
+const GRIP_WIDTH: f32 = 28.;
+/// Accessible name and tooltip text for a movable section grip (#539 PR 3).
+const GRIP_LABEL: &str = "Drag to move. Keyboard: Option and up or down.";
+/// Border width around the section card being dragged.
+const CARD_DRAG_BORDER: f32 = 2.;
+/// Height of the insertion bar shown while dragging a section card.
+pub(crate) const DROP_LINE_HEIGHT: f32 = 3.;
 /// Folded section card height plus the gap to the next card.
 pub(crate) const FOLDED_SLOT_HEIGHT: f32 = HEADER_HEIGHT + 6.;
 
@@ -87,6 +95,15 @@ impl InspectorSection {
             Self::Processes => "inspector-section-processes",
             Self::Questions => "inspector-section-questions",
             Self::Messages => "inspector-section-messages",
+        }
+    }
+
+    pub(crate) const fn grip_id(self) -> &'static str {
+        match self {
+            Self::Overview => "inspector-grip-overview",
+            Self::Processes => "inspector-grip-processes",
+            Self::Questions => "inspector-grip-questions",
+            Self::Messages => "inspector-grip-messages",
         }
     }
 
@@ -204,10 +221,130 @@ impl InspectorSections {
             .collect()
     }
 
+    /// Moves `section` by `delta` steps within `visible_order` (excluding
+    /// hidden sections and any pinned question). Unknown entries keep their
+    /// exact positions in `entries`. Returns `true` only if the order changed.
+    pub(crate) fn move_visible_by(
+        &mut self,
+        section: InspectorSection,
+        visible_order: &[InspectorSection],
+        delta: isize,
+    ) -> bool {
+        let Some(pos) = visible_order.iter().position(|s| *s == section) else {
+            return false;
+        };
+        let target_pos = pos as isize + delta;
+        if target_pos < 0 || target_pos >= visible_order.len() as isize || delta == 0 {
+            return false;
+        }
+        let target = visible_order[target_pos as usize];
+        self.move_movable_relative(section, visible_order, target, delta > 0)
+    }
+
+    /// Moves `section` to insertion slot `slot` (`0..=movable.len()`) relative
+    /// to `movable`. Dropping at `pos` or `pos + 1` is a no-op and returns
+    /// `false`. Unknown entries, hidden sections, and pinned `Questions` keep
+    /// their exact saved positions in `entries`.
+    pub(crate) fn move_section_to_slot(
+        &mut self,
+        section: InspectorSection,
+        movable: &[InspectorSection],
+        slot: usize,
+    ) -> bool {
+        let Some(pos) = movable.iter().position(|s| *s == section) else {
+            return false;
+        };
+        if slot > movable.len() || slot == pos || slot == pos + 1 {
+            return false;
+        }
+        let (target, after) = if slot < pos {
+            (movable[slot], false)
+        } else {
+            (movable[slot - 1], true)
+        };
+        self.move_movable_relative(section, movable, target, after)
+    }
+
+    /// Moves `section` immediately before (`after == false`) or after
+    /// (`after == true`) `target` among `movable` entries while leaving every
+    /// unknown entry, hidden section, and excluded (pinned) section at its
+    /// exact saved index in `entries`.
+    fn move_movable_relative(
+        &mut self,
+        section: InspectorSection,
+        movable: &[InspectorSection],
+        target: InspectorSection,
+        after: bool,
+    ) -> bool {
+        if section == target {
+            return false;
+        }
+        let movable_indices: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let sec = InspectorSection::parse(&e.id)?;
+                movable.contains(&sec).then_some(i)
+            })
+            .collect();
+        let mut items: Vec<SavedInspectorSection> = movable_indices
+            .iter()
+            .map(|&i| self.entries[i].clone())
+            .collect();
+        let Some(from) = items.iter().position(|e| e.id == section.id()) else {
+            return false;
+        };
+        let moved = items.remove(from);
+        let Some(to) = items.iter().position(|e| e.id == target.id()) else {
+            return false;
+        };
+        let insert_at = if after { to + 1 } else { to };
+        items.insert(insert_at, moved);
+        let mut changed = false;
+        for (slot, entry) in movable_indices.into_iter().zip(items) {
+            if self.entries[slot] != entry {
+                self.entries[slot] = entry;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     #[cfg(test)]
     pub(crate) fn entries(&self) -> &[SavedInspectorSection] {
         &self.entries
     }
+}
+
+/// Computes the insertion slot (`0..=bounds.len()`) for pointer `y` given the
+/// rendered bounds of the movable cards in visual order.
+pub(crate) fn insertion_slot(
+    pointer_y: f32,
+    bounds: &[(InspectorSection, surface::Rect)],
+) -> usize {
+    bounds
+        .iter()
+        .filter(|(_, r)| r.y + r.height / 2. < pointer_y)
+        .count()
+}
+
+/// Transient state of an in-progress Inspector section drag (#539 PR 3).
+/// The record belongs to `session` and counts only while it matches the
+/// current session returned by [`Rusterm::current_drag_session`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SectionDrag {
+    pub section: InspectorSection,
+    pub session: PointDragSession,
+    pub target_slot: usize,
+}
+
+/// Everything that ends an active Inspector section gesture when it changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SectionDragOwner {
+    tab_id: String,
+    pin_key: Option<PinKey>,
+    movable: Vec<InspectorSection>,
 }
 
 /// Identifies the waiting question, forwarded card, or notice currently pinned
@@ -629,6 +766,132 @@ impl Rusterm {
         }
     }
 
+    /// Movable sections for `session` in their effective order (excluding a
+    /// pinned waiting `Questions` card).
+    pub(crate) fn movable_section_order(&self, session: &Session) -> Vec<InspectorSection> {
+        let mut order = self.effective_section_order(session);
+        if pin_key(self, session).is_some() {
+            order.retain(|s| *s != InspectorSection::Questions);
+        }
+        order
+    }
+
+    /// Returns the active drag if its session matches the current one.
+    pub(crate) fn active_section_drag(&self, _session: &Session) -> Option<&SectionDrag> {
+        let current = self.current_drag_session()?;
+        self.inspector_section_drag
+            .as_ref()
+            .filter(|drag| drag.session == current)
+    }
+
+    /// Whether a live drag is currently active for the current session.
+    pub(crate) fn has_active_section_drag(&self) -> bool {
+        let Some(current) = self.current_drag_session() else {
+            return false;
+        };
+        self.inspector_section_drag
+            .as_ref()
+            .is_some_and(|drag| drag.session == current)
+    }
+}
+
+/// Retained pointer drag session scoped to [`SectionDragOwner`] so any change
+/// of Inspector visibility, shown tab, waiting question, or movable section list
+/// invalidates pending and recorded gestures immediately.
+#[derive(Default)]
+pub(crate) struct SectionDragSession {
+    owner: Option<SectionDragOwner>,
+    session: PointDragSession,
+}
+
+impl Rusterm {
+    /// Returns the current pointer drag session, replacing it whenever what the
+    /// Inspector shows changes (visibility, tab, waiting question, or movable
+    /// sections).
+    pub(crate) fn current_drag_session(&self) -> Option<PointDragSession> {
+        let next = self.inspected().map(|session| SectionDragOwner {
+            tab_id: session.tab_id.clone(),
+            pin_key: pin_key(self, session),
+            movable: self.movable_section_order(session),
+        });
+        let mut slot = self.section_drag_session.borrow_mut();
+        if slot.owner != next {
+            slot.owner = next;
+            slot.session = PointDragSession::new();
+        }
+        slot.owner.is_some().then(|| slot.session.clone())
+    }
+
+    /// Applies a `Move` event for `handler_session`. Stale sessions are ignored;
+    /// a current session updates its own record or replaces any older record
+    /// without cancelling the running gesture.
+    pub(crate) fn record_section_drag_move(
+        &mut self,
+        section: InspectorSection,
+        handler_session: &PointDragSession,
+        slot: usize,
+    ) {
+        let Some(current) = self.current_drag_session() else {
+            return;
+        };
+        if *handler_session != current {
+            return;
+        }
+        match self.inspector_section_drag.as_mut() {
+            Some(existing)
+                if existing.session == *handler_session && existing.section == section =>
+            {
+                existing.target_slot = slot;
+            }
+            _ => {
+                self.inspector_section_drag = Some(SectionDrag {
+                    section,
+                    session: handler_session.clone(),
+                    target_slot: slot,
+                });
+            }
+        }
+    }
+
+    /// Applies an `End` event for `handler_session`, committing only when the
+    /// recorded drag belongs to this exact session and section.
+    pub(crate) fn finish_section_drag(
+        &mut self,
+        section: InspectorSection,
+        handler_session: &PointDragSession,
+        slot: usize,
+    ) {
+        let Some(current) = self.current_drag_session() else {
+            return;
+        };
+        if *handler_session != current {
+            return;
+        }
+        let matches = self
+            .inspector_section_drag
+            .as_ref()
+            .is_some_and(|existing| {
+                existing.session == *handler_session && existing.section == section
+            });
+        if !matches {
+            return;
+        }
+        self.inspector_section_drag = None;
+        if let Some(session) = self.inspected().cloned() {
+            let movable = self.movable_section_order(&session);
+            let _ = self
+                .inspector_sections
+                .move_section_to_slot(section, &movable, slot);
+        }
+    }
+
+    /// Cancels any active or pending drag and replaces the drag session so
+    /// Surface drops remaining events even if the gesture has not moved yet.
+    pub(crate) fn cancel_section_drag(&mut self) {
+        self.inspector_section_drag = None;
+        self.section_drag_session.borrow_mut().session = PointDragSession::new();
+    }
+
     /// Drops transient pin overrides whose waiting item has ended or changed.
     pub(crate) fn clear_stale_inspector_pin_overrides(&mut self) {
         if self.inspector_pin_overrides.is_empty() {
@@ -740,7 +1003,7 @@ fn section_summary(
     match section {
         InspectorSection::Overview => {
             let summary = overview_summary(app, session)?;
-            let shown = fitted(&summary, 148., 11.);
+            let shown = fitted(&summary, 120., 11.);
             Some(group(
                 "",
                 Style::row().shrink(0.).clip(true),
@@ -802,13 +1065,59 @@ fn section_summary(
     }
 }
 
+fn move_section_action(
+    (_, set_state): Shared,
+    ui: &Ui,
+    section: InspectorSection,
+    delta: isize,
+) -> Action {
+    let ui = ui.clone();
+    action(move || {
+        let mut moved = false;
+        set_state.update(|rusterm| {
+            let Some(session) = rusterm
+                .current()
+                .and_then(crate::Workspace::current)
+                .cloned()
+            else {
+                return;
+            };
+            if section == InspectorSection::Questions && pin_key(rusterm, &session).is_some() {
+                return;
+            }
+            let movable = rusterm.movable_section_order(&session);
+            moved = rusterm
+                .inspector_sections
+                .move_visible_by(section, &movable, delta);
+        });
+        if moved {
+            if let Some(sessions) = &ui {
+                sessions.focus_node(section.header_id());
+                sessions.scroll_to_child_top("inspector-scroll", section.header_id());
+            }
+        }
+    })
+}
+
+struct HeaderDrag {
+    can_drag: bool,
+    session: PointDragSession,
+    movable_ids: Rc<[String]>,
+}
+
 fn section_header(
     section: InspectorSection,
     open: bool,
     summary: Option<V>,
+    drag: HeaderDrag,
     state: Shared,
     ui: &Ui,
 ) -> V {
+    let HeaderDrag {
+        can_drag,
+        session: drag_session,
+        movable_ids,
+    } = drag;
     let chevron = if open {
         MaterialSymbol::ArrowDropDown
     } else {
@@ -825,7 +1134,7 @@ fn section_header(
     ];
     children.extend(summary);
     let key_ui = ui.clone();
-    V::new(
+    let header_btn = V::new(
         crate::look::focusable(
             Role::Button,
             section.label(),
@@ -834,28 +1143,117 @@ fn section_header(
                 .gap(7.)
                 .padding_edges(Edges {
                     left: 10.,
-                    right: 10.,
+                    right: if can_drag { 4. } else { 10. },
                     top: 0.,
                     bottom: 0.,
                 })
                 .radius(12.)
                 .align(Align::Center)
                 .state_layer(ON_SURFACE)
-                .shrink(0.),
+                .clip(true)
+                .grow(1.),
         )
         .id(section.header_id())
-        .disclosure_expanded(open),
+        .disclosure_expanded(open)
+        .shrink_to_fit_width(),
     )
     .children(children)
-    .cursor(surface_app::CursorStyle::Pointer)
+    .cursor(CursorStyle::Pointer)
     .on_key(move |press| {
-        if press.modifiers != surface_app::Modifiers::default() {
-            return None;
+        if press.modifiers == surface_app::Modifiers::default() {
+            return matches!(press.key, surface_app::Key::Enter | surface_app::Key::Space)
+                .then(|| toggle_section_action(state, &key_ui, section, false));
         }
-        matches!(press.key, surface_app::Key::Enter | surface_app::Key::Space)
-            .then(|| toggle_section_action(state, &key_ui, section, false))
+        if press.modifiers
+            == (surface_app::Modifiers {
+                alt: true,
+                ..surface_app::Modifiers::default()
+            })
+        {
+            let delta = match press.key {
+                surface_app::Key::ArrowUp => -1,
+                surface_app::Key::ArrowDown => 1,
+                _ => return None,
+            };
+            return Some(move_section_action(state, &key_ui, section, delta));
+        }
+        None
     })
-    .on_press(toggle_section_action(state, ui, section, true))
+    .on_press(toggle_section_action(state, ui, section, true));
+
+    if !can_drag {
+        return header_btn;
+    }
+
+    let (_, set_state) = state;
+    let handler_session = drag_session.clone();
+    let grip = V::new(
+        Node::new(Role::Group, GRIP_LABEL)
+            .id(section.grip_id())
+            .styled(
+                Style::row()
+                    .width(Length::Px(GRIP_WIDTH))
+                    .height(Length::Px(HEADER_HEIGHT))
+                    .justify(Align::Center)
+                    .align(Align::Center)
+                    .shrink(0.),
+            ),
+    )
+    .children([symbol(
+        &format!("inspector-grip-icon-{}", section.id()),
+        MaterialSymbol::DragIndicator,
+        ON_SURFACE_VARIANT,
+    )])
+    .cursor(CursorStyle::Grab)
+    .on_point_drag_with_layout(drag_session, movable_ids, move |drag, _bounds, layout| {
+        let mut card_bounds: Vec<(InspectorSection, surface::Rect)> = layout
+            .targets()
+            .filter_map(|(id, target)| {
+                let sec = InspectorSection::parse(id.strip_prefix("inspector-card-")?)?;
+                Some((sec, target?.bounds))
+            })
+            .collect();
+        card_bounds.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+        match drag {
+            PointDrag::Tap { .. } => None,
+            PointDrag::Cancel => {
+                let session_token = handler_session.clone();
+                Some(action(move || {
+                    set_state.update(|rusterm| {
+                        if rusterm.current_drag_session().as_ref() == Some(&session_token) {
+                            rusterm.cancel_section_drag();
+                        }
+                    });
+                }))
+            }
+            PointDrag::Move { position, .. } => {
+                let slot = insertion_slot(position.1, &card_bounds);
+                let session_token = handler_session.clone();
+                Some(action(move || {
+                    set_state.update(|rusterm| {
+                        rusterm.record_section_drag_move(section, &session_token, slot);
+                    });
+                }))
+            }
+            PointDrag::End { position, .. } => {
+                let slot = insertion_slot(position.1, &card_bounds);
+                let session_token = handler_session.clone();
+                Some(action(move || {
+                    set_state.update(|rusterm| {
+                        rusterm.finish_section_drag(section, &session_token, slot);
+                    });
+                }))
+            }
+            _ => None,
+        }
+    });
+
+    View::new(
+        Node::new(Role::Group, "")
+            .styled(Style::row().align(Align::Center).shrink(0.))
+            .shrink_to_fit_width(),
+    )
+    .children([header_btn, grip])
 }
 
 /// Layout flags for rendering one Inspector section card.
@@ -864,6 +1262,9 @@ pub(crate) struct CardState<'a> {
     pub open: bool,
     pub waiting: bool,
     pub pinned: bool,
+    pub dragging: bool,
+    pub drag_session: PointDragSession,
+    pub movable_ids: Rc<[String]>,
     pub grow: bool,
     pub min_height: f32,
     pub explicit_height: Option<f32>,
@@ -884,16 +1285,36 @@ pub(crate) fn section_card(
         open,
         waiting,
         pinned,
+        dragging,
+        drag_session,
+        movable_ids,
         grow,
         min_height,
         explicit_height,
         body,
         tab,
     } = card;
+    let can_drag = !(section == InspectorSection::Questions && pinned);
     let summary = section_summary(app, session, section, tab, waiting);
-    let header = section_header(section, open, summary, state, ui);
-    let mut style = Style::column().radius(12.).background(SURFACE).clip(true);
-    if section == InspectorSection::Questions && pinned {
+    let header = section_header(
+        section,
+        open,
+        summary,
+        HeaderDrag {
+            can_drag,
+            session: drag_session,
+            movable_ids,
+        },
+        state,
+        ui,
+    );
+    let mut style = Style::column()
+        .radius(12.)
+        .background(if dragging { SURFACE_HIGH } else { SURFACE })
+        .clip(true);
+    if dragging {
+        style = style.border(CARD_DRAG_BORDER, PRIMARY);
+    } else if section == InspectorSection::Questions && pinned {
         style = style.border(CARD_PINNED_BORDER, WAITING);
     }
     if grow {

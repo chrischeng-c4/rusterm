@@ -2571,7 +2571,17 @@ impl Live {
         command_actions: bool,
         on_terminal_focus: impl Fn() + 'static,
     ) -> V {
+        self.view_with_escape(command_actions, on_terminal_focus, || None)
+    }
+
+    pub fn view_with_escape(
+        self: &Rc<Self>,
+        command_actions: bool,
+        on_terminal_focus: impl Fn() + 'static,
+        on_escape: impl Fn() -> Option<Action> + 'static,
+    ) -> V {
         let on_terminal_focus = Rc::new(on_terminal_focus);
+        let on_escape: Rc<dyn Fn() -> Option<Action>> = Rc::new(on_escape);
         let shown = self.shown.borrow();
         if let Some(times) = self.transport.times() {
             times.built(shown.screens);
@@ -2591,7 +2601,7 @@ impl Live {
         if let Some(composed) = &composed {
             children.extend(composed.underlines(self.session_id, shown.cell));
         }
-        children.push(self.input_view(&shown, composed.as_ref()));
+        children.push(self.input_view(&shown, composed.as_ref(), on_escape));
 
         let pointer = Rc::clone(self);
         let drag_pointer = Rc::clone(self);
@@ -2761,7 +2771,12 @@ impl Live {
 
     /// The input method writes where the cursor is. Its value is always
     /// empty: committed text goes to the program at once.
-    fn input_view(self: &Rc<Self>, shown: &Shown, composed: Option<&Composed>) -> V {
+    fn input_view(
+        self: &Rc<Self>,
+        shown: &Shown,
+        composed: Option<&Composed>,
+        on_escape: Rc<dyn Fn() -> Option<Action>>,
+    ) -> V {
         let (column, row) = shown.snapshot.cursor_cell.unwrap_or_default();
         let columns = shown.snapshot.size.columns.saturating_sub(column).max(1);
         let cell = shown.cell;
@@ -2796,6 +2811,11 @@ impl Live {
         // where copy can read the grid and paste can use the PTY protocol.
         .translate_command_keys()
         .on_key(move |press| {
+            if press.key == Key::Escape && press.modifiers.is_empty() {
+                if let Some(cancel) = on_escape() {
+                    return Some(cancel);
+                }
+            }
             keys.start_field.set(false);
             keys.key(press)
         })
