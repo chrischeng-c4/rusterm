@@ -894,3 +894,66 @@ fn inner_claude_does_not_steal_another_tabs_conversation() {
     assert_eq!(tabs[1]["claude_session_id"], "sess-b");
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn unreadable_ancestor_name_remembers_pass_while_idle_and_keeps_saved_id() {
+    let home = scratch("idle-unknown-ancestry");
+    let sessions_dir = home.join(".claude/sessions");
+    fs::write(
+        sessions_dir.join("102.json"),
+        r#"{"sessionId":"sess-maybe-inner","startedAt":200}"#,
+    )
+    .unwrap();
+    let _names = ProcessNamesGuard::set(&[]);
+    let shells_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let shells_count = Arc::clone(&shells_calls);
+    let mut scanner = Scanner::new(
+        Arc::new(move || {
+            shells_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(HashMap::from([(
+                1,
+                Shell {
+                    pid: 100,
+                    ended: false,
+                },
+            )]))
+        }),
+        Arc::new(|| vec![(100, 1), (101, 100), (102, 101)]),
+    );
+    scanner.set_dir(sessions_dir.clone());
+    scanner.rewalk = Duration::from_millis(1);
+    let prev = super::tests::info("sess-prev", None);
+    let s = super::tests::slot(Some(prev.clone()));
+    scanner.register(1, Arc::clone(&s));
+
+    // Initial scan: ancestry is unreadable (101 has no name), so nothing saved changes.
+    assert!(scanner.scan().is_empty());
+    assert_eq!(super::tests::value(&s), Some(prev.clone()));
+    assert_eq!(shells_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(scanner.walks(), 1);
+
+    // Idle periodic checks (even after `rewalk` elapses) must NOT re-read rustermd or process table.
+    std::thread::sleep(Duration::from_millis(5));
+    for _ in 0..3 {
+        assert!(scanner.periodic().is_empty());
+        assert_eq!(super::tests::value(&s), Some(prev.clone()));
+    }
+    assert_eq!(
+        shells_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "idle window must not re-read rustermd"
+    );
+    assert_eq!(scanner.walks(), 1, "idle window must not re-walk processes");
+
+    // Once a session file changes, the next periodic check runs a fresh pass.
+    fs::write(
+        sessions_dir.join("103.json"),
+        r#"{"sessionId":"sess-new","startedAt":300}"#,
+    )
+    .unwrap();
+    let _ = scanner.periodic();
+    assert_eq!(shells_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(scanner.walks(), 2);
+
+    let _ = fs::remove_dir_all(&home);
+}

@@ -601,3 +601,144 @@ fn shown_under_and_pid_of_session_skip_inner_claude() {
     assert_eq!(seen, None);
     fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }
+
+#[test]
+fn exec_claude_agy_codex_and_real_shell_under_shell_pid() {
+    // 1. `exec claude`: outer Claude Code replaced shell PID 100; inner claude is PID 101.
+    let dir = claude_folder(
+        "exec-claude",
+        &[
+            (
+                100,
+                r#"{"sessionId":"outer-exec","name":"main","startedAt":100}"#,
+            ),
+            (
+                101,
+                r#"{"sessionId":"inner-child","name":"inner","startedAt":200}"#,
+            ),
+        ],
+    );
+    let found = detect_one(&dir, 100, vec![(100, 1), (101, 100)], &[], &[]);
+    assert_eq!(
+        found_id(&found),
+        "outer-exec",
+        "exec claude at shell pid must win over inner claude"
+    );
+    assert!(!is_inner_flag(&found));
+    // `exec claude` alone with no child also returns outer.
+    let alone = detect_one(&dir, 100, vec![(100, 1)], &[], &[]);
+    assert_eq!(found_id(&alone), "outer-exec");
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+
+    // 2. `exec agy` / `exec antigravity` at shell PID 100 with inner claude at PID 101.
+    let dir = claude_folder(
+        "exec-agy",
+        &[(101, r#"{"sessionId":"inner","startedAt":200}"#)],
+    );
+    for agent_name in ["agy", "antigravity"] {
+        let found = detect_one(
+            &dir,
+            100,
+            vec![(100, 1), (101, 100)],
+            &[(100, agent_name)],
+            &[],
+        );
+        assert_eq!(found, Detection::Gone, "exec {agent_name} at shell pid");
+    }
+
+    // 3. `exec codex` at shell PID 100 with inner claude at PID 101.
+    let found = detect_one(
+        &dir,
+        100,
+        vec![(100, 1), (101, 100)],
+        &[(100, "codex")],
+        &[],
+    );
+    assert_eq!(found, Detection::Gone, "exec codex at shell pid");
+
+    // 4. Real shell (`zsh`, `bash`) at shell PID 100 with interactive claude at PID 101.
+    for shell_name in ["zsh", "bash"] {
+        let found = detect_one(
+            &dir,
+            100,
+            vec![(100, 1), (101, 100)],
+            &[(100, shell_name)],
+            &[],
+        );
+        assert_eq!(
+            found_id(&found),
+            "inner",
+            "real shell {shell_name} at shell pid"
+        );
+        assert!(!is_inner_flag(&found));
+    }
+    fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn claude_attach_as_ancestor_keeps_attached_job_conversation() {
+    let root = scratch("attach-ancestor");
+    let dir = root.join("sessions");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(root.join("projects/-p")).unwrap();
+    fs::write(
+        dir.join("111.json"),
+        r#"{"sessionId":"bg-a","kind":"bg","jobId":"aaaa","startedAt":9}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("302.json"),
+        r#"{"sessionId":"inner","startedAt":200}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("303.json"),
+        r#"{"sessionId":"inner-via-bash","startedAt":200}"#,
+    )
+    .unwrap();
+    fs::write(root.join("projects/-p/bg-a.jsonl"), "{}").unwrap();
+
+    // Direct child: shell (300) -> claude attach aaaa (301) -> inner claude (302).
+    let found = detect_one(
+        &dir,
+        300,
+        vec![(300, 1), (301, 300), (302, 301), (111, 1)],
+        &[(300, "zsh"), (301, "claude")],
+        &[(301, &["/x/bin/claude", "attach", "aaaa"])],
+    );
+    assert_eq!(
+        found_id(&found),
+        "bg-a",
+        "inner claude directly below claude attach must not win"
+    );
+
+    // Through bash: shell (300) -> claude attach aaaa (301) -> bash (304) -> inner claude (303).
+    let via_bash = detect_one(
+        &dir,
+        300,
+        vec![(300, 1), (301, 300), (304, 301), (303, 304), (111, 1)],
+        &[(300, "zsh"), (301, "claude"), (304, "bash")],
+        &[(301, &["/x/bin/claude", "attach", "aaaa"])],
+    );
+    assert_eq!(
+        found_id(&via_bash),
+        "bg-a",
+        "inner claude below claude attach via bash must not win"
+    );
+
+    // `exec claude attach aaaa`: shell PID 300 itself is `claude attach aaaa`.
+    let exec_attach = detect_one(
+        &dir,
+        300,
+        vec![(300, 1), (302, 300), (111, 1)],
+        &[(300, "claude")],
+        &[(300, &["/x/bin/claude", "attach", "aaaa"])],
+    );
+    assert_eq!(
+        found_id(&exec_attach),
+        "bg-a",
+        "inner claude below exec claude attach must not win"
+    );
+
+    fs::remove_dir_all(&root).unwrap();
+}
