@@ -714,8 +714,9 @@ fn submit_name(state: Shared, ui: &Ui) -> Action {
 }
 fn name_form(app: &Rusterm, state: Shared, ui: &Ui) -> Vec<V> {
     let ui = ui.clone();
-    let field = dialog::theme().outlined_text_field_with_submit(
+    let field = dialog::theme().outlined_text_field_with_submit_and_font(
         OutlinedTextFieldOptions::new("profile-name", "Profile name", &app.panel.name),
+        &dialog::ui_font(),
         move |v| action(move || state.1.update(|h| h.panel.name.clone_from(&v))),
         move || Some(submit_name(state, &ui)),
     );
@@ -792,8 +793,9 @@ fn copy_form(app: &Rusterm, state: Shared) -> Vec<V> {
             ),
         ],
     )];
-    if let Some(field) = dialog::theme().outlined_text_field_with_submit(
+    if let Some(field) = dialog::theme().outlined_text_field_with_submit_and_font(
         OutlinedTextFieldOptions::new("copy-filter", "Filter workspaces", &app.panel.filter),
+        &dialog::ui_font(),
         move |v| action(move || state.1.update(|h| h.panel.filter.clone_from(&v))),
         || None,
     ) {

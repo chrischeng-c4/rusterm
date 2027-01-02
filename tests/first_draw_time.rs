@@ -23,13 +23,14 @@ const SAMPLES: usize = 40;
 const PAUSE: Duration = Duration::from_millis(50);
 
 /// The screens of the measurement: the size in cells and what the words are.
-const CASES: [((usize, usize), Words, &str); 6] = [
+const CASES: [((usize, usize), Words, &str); 7] = [
     ((200, 60), Words::Half, "200x60 half Chinese"),
     ((200, 60), Words::All, "200x60 all Chinese"),
     ((200, 60), Words::Emoji, "200x60 emoji"),
     ((287, 158), Words::Half, "287x158 half Chinese"),
     ((287, 158), Words::All, "287x158 all Chinese"),
     ((287, 158), Words::Emoji, "287x158 emoji"),
+    ((287, 158), Words::Latin, "287x158 Latin"),
 ];
 
 #[derive(Clone, Copy)]
@@ -40,6 +41,8 @@ enum Words {
     All,
     /// Every second word starts with an emoji, the others are hex.
     Emoji,
+    /// Every word is hex.
+    Latin,
 }
 
 /// The CPU time of the calling thread, in ms.
@@ -74,7 +77,7 @@ fn screen((columns, rows): (usize, usize), seed: usize, words: Words) -> Vec<Cel
             let chinese = match words {
                 Words::Half => word % 2 == 0,
                 Words::All => true,
-                Words::Emoji => false,
+                Words::Emoji | Words::Latin => false,
             };
             let emoji = matches!(words, Words::Emoji) && word % 2 == 0;
             if emoji {

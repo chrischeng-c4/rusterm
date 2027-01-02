@@ -262,7 +262,11 @@ fn held(profile: Option<(&str, &str)>) -> Back {
 const WHOLE: (f32, f32) = (1280., 800.);
 
 /// The app that shows an artboard. "Rename-checking" also needs a press.
-fn app_for(name: &str, size: (f32, f32), wake: impl Fn() + Send + Sync + 'static) -> WeaveApp {
+pub(crate) fn app_for(
+    name: &str,
+    size: (f32, f32),
+    wake: impl Fn() + Send + Sync + 'static,
+) -> WeaveApp {
     let (screen, seen) = match name {
         "Rename-found" | "Rename-checking" => (found(Window::Closed), seen(Back::Refused)),
         "Rename-found-hangar-open" => (found(Window::Open), seen(Back::Refused)),

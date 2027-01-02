@@ -142,6 +142,8 @@ pub mod pull_request;
 mod restart_ui_tests;
 pub mod rush_bridge;
 mod sample;
+#[cfg(test)]
+mod screens_tests;
 pub mod seen;
 mod sessions;
 pub mod setup_permission;
