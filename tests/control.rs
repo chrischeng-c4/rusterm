@@ -1406,6 +1406,16 @@ fn tab_list_and_reuse_existing_start_unstarted_restored_tab() {
 }
 
 fn start_tty(win: &ControlWindow, cwd: &Path, caller: u64, script: &str) -> std::process::Child {
+    start_tty_in(win, cwd, caller, "default", script)
+}
+
+fn start_tty_in(
+    win: &ControlWindow,
+    cwd: &Path,
+    caller: u64,
+    profile: &str,
+    script: &str,
+) -> std::process::Child {
     use std::process::Stdio;
     assert!(
         rusterm::cli::parse_command(&["rusterm".into(), "tty".into(), "--help".into()], None)
@@ -1417,6 +1427,7 @@ fn start_tty(win: &ControlWindow, cwd: &Path, caller: u64, script: &str) -> std:
         .env("PATH", "/usr/bin:/bin")
         .env("RUSTERM_SOCKET", &win.socket)
         .env("RUSTERM_SESSION_ID", caller.to_string())
+        .env("RUSTERM_PROFILE_ID", profile)
         .args([
             "tty",
             "--",
@@ -1982,7 +1993,7 @@ esac
     );
     // A caller that disconnects during a sign-in still cancels its terminal.
     let parent = two.as_u64().unwrap();
-    let mut child = start_tty(&w, root.path(), parent, "touch tty-ready; read x");
+    let mut child = start_tty_in(&w, root.path(), parent, &id, "touch tty-ready; read x");
     let tty = wait_for_tty(&mut w, &root.path().join("tty-ready"));
     click(&mut w, "profile-menu-button");
     click(&mut w, "profile-manage");

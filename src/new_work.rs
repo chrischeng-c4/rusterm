@@ -876,7 +876,8 @@ pub(crate) fn start(
     patience: &mut Patience,
 ) -> Result<Started, Failed> {
     // Without `--role`, keep exact `origin/main` check order:
-    // agent -> worktree name -> branch -> base -> agent_catalog -> session_name -> prompt -> git check-ref-format.
+    // agent -> worktree name -> branch -> base -> agent_catalog -> session_name -> prompt -> caller -> git check-ref-format.
+    let mut caller_id = None;
     let checked = if request.role.is_none() {
         let name = request.agent.as_deref().unwrap_or(AGENTS[0]);
         let agent = Agent::parse(name)
@@ -907,6 +908,11 @@ pub(crate) fn start(
         if let Some(prompt) = &prompt {
             check_prompt(agent, prompt)?;
         }
+        caller_id = if request.workspace_from_env {
+            crate::caller_identity(&env.socket)?
+        } else {
+            None
+        };
         let valid = Command::new("git")
             .args(["check-ref-format", &format!("refs/heads/{branch}")])
             .status()
@@ -943,6 +949,11 @@ pub(crate) fn start(
             request.prompt.as_deref(),
             request.prompt_file.as_deref(),
         )?;
+        caller_id = if request.workspace_from_env {
+            crate::caller_identity(&env.socket)?
+        } else {
+            None
+        };
         let selection = resolve_selection(
             request.role.as_deref(),
             request.agent.as_deref(),
@@ -958,11 +969,6 @@ pub(crate) fn start(
             params["profile_id"] = json!(id);
         }
         params
-    };
-    let caller_id = if request.workspace_from_env {
-        crate::caller_identity(&env.socket)?
-    } else {
-        None
     };
     let from_caller = caller_id.is_some();
     let workspace = if let Some((sid, _)) = caller_id {

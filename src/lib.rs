@@ -8052,11 +8052,13 @@ fn caller_session_workspace_index(rusterm: &Rusterm, params: &serde_json::Value)
 
 /// Resolves the target workspace for a request that may carry
 /// `workspace_from_env = true` (set by the CLI/MCP when the workspace came from
-/// `RUSTERM_WORKSPACE` rather than an explicit flag). When true and `_caller`
-/// points to a tab in this window, uses the workspace currently holding that
-/// tab so renamed workspaces keep working for running tabs (`#561`). If
-/// `_caller` is present but the tab is no longer in this window, fails instead
-/// of falling back to the stale environment name.
+/// Resolves the target workspace index for a control request.
+///
+/// `workspace_from_env = true` (set by the CLI/MCP when the workspace came from
+/// `RUSTERM_WORKSPACE` rather than an explicit flag) requires `_caller` and
+/// resolves to the workspace currently holding that tab so renamed workspaces
+/// keep working for running tabs (`#561`). Without `_caller` or when the tab is
+/// no longer in this window, fails instead of falling back to the stale name.
 fn resolve_request_workspace_index(
     rusterm: &Rusterm,
     params: &serde_json::Value,
@@ -8066,14 +8068,13 @@ fn resolve_request_workspace_index(
         .and_then(serde_json::Value::as_bool)
         == Some(true)
     {
-        if params.get("_caller").is_some() {
-            return caller_session_workspace_index(rusterm, params).ok_or_else(|| {
+        return caller_session_workspace_index(rusterm, params).ok_or_else(|| {
+            if params.get("_caller").is_some() {
                 "calling tab not found; cannot determine its current workspace".to_owned()
-            });
-        }
-        if let Some(ws_idx) = caller_session_workspace_index(rusterm, params) {
-            return Ok(ws_idx);
-        }
+            } else {
+                "missing caller identity for workspace_from_env; cannot determine its current workspace".to_owned()
+            }
+        });
     }
     resolve_workspace_index(rusterm, params.get("workspace"))
 }

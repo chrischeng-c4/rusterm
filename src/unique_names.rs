@@ -422,21 +422,22 @@ fn workspace_matches_pending(rusterm: &Rusterm, change: &NameChange) -> bool {
         .profiles
         .iter()
         .filter(|desk| desk.profile.name == change.profile)
-        .any(|desk| {
-            desk.workspaces.iter().any(|ws| {
-                ws.name == change.new
-                    && ws
-                        .sessions
-                        .iter()
-                        .any(|s| change.pending_workspace_tabs.contains(&s.tab_id))
-            })
+        .flat_map(|desk| desk.workspaces.iter())
+        .filter(|ws| {
+            ws.name == change.new
+                && change
+                    .pending_workspace_tabs
+                    .iter()
+                    .all(|tab_id| ws.sessions.iter().any(|s| s.tab_id == *tab_id))
         })
+        .count()
+        == 1
 }
 
 /// Verifies pending entries against the current window state before clearing
-/// them: a pending workspace rename is kept only when its `new` name exists in
-/// that profile **and** still holds one of the recorded `pending_workspace_tabs`.
-/// Doubtful entries (missing proof or taken by a different workspace) are
+/// them: a pending workspace rename is kept only when **exactly one** workspace
+/// in that profile has its `new` name **and** holds **every** recorded
+/// `pending_workspace_tabs` id. Doubtful, split, or ambiguous entries are
 /// dropped so `names-changed.json` never claims a rename that did not stay.
 /// Non-workspace pending entries are left untouched for step 2b.
 fn reconcile_pending_entries(changes: &mut Vec<NameChange>, rusterm: &Rusterm) {
