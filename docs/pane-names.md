@@ -42,7 +42,7 @@ What a name from the Claude Code of the tab does:
 - An automatic title that is skipped is not remembered as a `/rename`, so a later `/rename` still counts, including one to the same words once Claude Code writes it as given.
 - A name that came from Claude Code belongs to its conversation: when the pane gets another one, that name goes and the new conversation's name counts.
 - **Inner `claude`.** When another agent sits between a `claude` process and the tab's shell — another Claude Code (interactive, `-p`, or a background job), `agy`, or Codex (including under `node`) — that `claude` is inner and changes no name, neither with a title, `--name`, or `/rename`, nor when it starts or ends. This applies to tabs with and without a name from Rusterm. A `claude` started directly in a shell, by a script or `Makefile`, after an earlier `claude` or `agy` ended or was stopped with Ctrl+Z, via `claude attach`, or directly behind a wrapper such as `node` that is the agent itself is not inner. If the way up to the shell cannot be read (for example because a process just ended), the name stays as it is for that look and nothing is remembered, so the next look decides.
-- Inner detection only governs names; which conversation a tab holds is unchanged (#558).
+- Inner detection governs both the name and the conversation of a tab: an inner `claude` is skipped where the conversation is found ([window-and-rustermd.md](window-and-rustermd.md#which-claude-code-is-the-tabs-558)).
 
 A pane that Rusterm named keeps the name when its agent ends, and after a new start of the window or of `rustermd`, a reopened tab and a resumed conversation. A name that came only from Claude Code goes with its conversation, as before.
 
@@ -50,7 +50,7 @@ Limits:
 
 - A `/rename` to the name that Claude Code already has changes nothing that Rusterm can see. A pane that was renamed with `tab rename` in between keeps that name.
 - The order is the order in which Rusterm sees the changes. A `/rename` that was not yet read when `tab rename` ran counts as the later one.
-- While an inner `claude` runs, Rusterm sees only that process. A `/rename` in the tab's own Claude Code counts once the inner one has ended.
+- While an inner `claude` runs under an outer Claude Code, Rusterm skips the inner one and still finds the outer Claude Code, so a `/rename` in the tab's own Claude Code counts at once ([window-and-rustermd.md](window-and-rustermd.md#which-claude-code-is-the-tabs-558)).
 - A name that was lost before this change does not come back.
 
 ## What a name may be

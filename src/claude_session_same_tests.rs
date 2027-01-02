@@ -65,6 +65,7 @@ fn found_before(
     if !nothing && edges.is_empty() {
         return None;
     }
+    let children = Children::of(edges);
     let look = |&shell: &u32| {
         if shell == 0 || folder.unreadable {
             Detection::Unknown
@@ -72,7 +73,14 @@ fn found_before(
             Detection::Gone
         } else {
             let tree = under_before(shell, edges);
-            detect(&folder, &tree, args, &mut Transcripts::default())
+            detect_if(
+                &folder,
+                &tree,
+                args,
+                &mut Transcripts::default(),
+                &|_, _| true,
+                Some((shell, &children, &process_name, OnUnknown::Keep)),
+            )
         }
     };
     Some(shells.iter().map(look).collect())
@@ -213,22 +221,7 @@ fn a_look_finds_what_it_found_before_over_many_changes() {
         transcripts.start_pass();
         let children = Children::of(table);
         let now = detect_trees(&shells, &folder, &children, args_of, &mut transcripts);
-        // `found_before` calls `detect`, which has no process table or ancestry
-        // check, so compare conversation choice without the `inner` name flag.
-        let without_inner = |found: &Option<Vec<Detection>>| {
-            found.as_ref().map(|list| {
-                list.iter()
-                    .map(|det| match det {
-                        Detection::Found(info) => Detection::Found(ClaudeSessionInfo {
-                            inner: false,
-                            ..info.clone()
-                        }),
-                        other => other.clone(),
-                    })
-                    .collect::<Vec<_>>()
-            })
-        };
-        assert_eq!(without_inner(&now), before, "look {look}");
+        assert_eq!(now, before, "look {look}");
         for found in now.iter().flatten() {
             seen[match found {
                 Detection::Found(info) if info.resumed.is_some() => 0,
