@@ -1398,7 +1398,16 @@ struct WatchTarget {
     transport: Arc<dyn crate::transport::SessionTransport>,
 }
 
+#[derive(Default)]
+struct WatchState {
+    targets: Vec<WatchTarget>,
+    running: bool,
+}
+
 type WatchResults = Arc<Mutex<Vec<(String, u64, Option<crate::turn_over::Confirmed>)>>>;
+
+#[cfg(test)]
+type WatchExitGate = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 #[derive(Default)]
 pub(crate) struct MsgQueue {
@@ -1413,11 +1422,10 @@ pub(crate) struct MsgQueue {
     turn_over_gen: u64,
     watch_gens: HashMap<String, u64>,
     active_watch_keys: Vec<(String, SessionId, Program)>,
-    watch_targets: Arc<Mutex<Vec<WatchTarget>>>,
+    watch_state: Arc<Mutex<WatchState>>,
     watch_results: WatchResults,
-    watcher_running: Arc<AtomicBool>,
     #[cfg(test)]
-    watch_exit_gate: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    watch_exit_gate: WatchExitGate,
     #[cfg(test)]
     pub(crate) turn_over_dir_override: Option<PathBuf>,
     #[cfg(test)]
@@ -2303,51 +2311,65 @@ impl Rusterm {
             .watch_gens
             .retain(|id, _| targets.iter().any(|t| &t.tab_id == id));
         self.msg_queue.active_watch_keys = keys;
-        let empty = targets.is_empty();
-        if let Ok(mut slot) = self.msg_queue.watch_targets.lock() {
-            *slot = targets;
-        }
-        if empty {
+        let should_spawn = {
+            let Ok(mut state) = self.msg_queue.watch_state.lock() else {
+                return;
+            };
+            state.targets = targets;
+            if state.targets.is_empty() || state.running {
+                false
+            } else {
+                state.running = true;
+                true
+            }
+        };
+        if !should_spawn {
             return;
         }
-        if self
-            .msg_queue
-            .watcher_running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        let watch_targets = Arc::clone(&self.msg_queue.watch_targets);
+        let watch_state = Arc::clone(&self.msg_queue.watch_state);
         let watch_results = Arc::clone(&self.msg_queue.watch_results);
-        let running = Arc::clone(&self.msg_queue.watcher_running);
         #[cfg(test)]
         let exit_gate = Arc::clone(&self.msg_queue.watch_exit_gate);
         let tx = self.starts.tx.clone();
         let spawned = std::thread::Builder::new()
             .name("msg-queue-turn-watch".into())
             .spawn(move || {
-                struct Reset(Arc<AtomicBool>);
-                impl Drop for Reset {
+                struct ResetOnPanic(Arc<Mutex<WatchState>>, bool);
+                impl Drop for ResetOnPanic {
                     fn drop(&mut self) {
-                        self.0.store(false, Ordering::Release);
+                        if !self.1 {
+                            if let Ok(mut state) = self.0.lock() {
+                                state.running = false;
+                            }
+                        }
                     }
                 }
-                let _reset = Reset(running);
+                let mut reset = ResetOnPanic(Arc::clone(&watch_state), false);
                 let mut last: HashMap<String, (u64, Option<crate::turn_over::Confirmed>)> =
                     HashMap::new();
                 loop {
-                    let snapshot_targets: Vec<WatchTarget> = watch_targets
+                    #[cfg(test)]
+                    let is_empty = watch_state
                         .lock()
-                        .map(|list| list.clone())
-                        .unwrap_or_default();
-                    if snapshot_targets.is_empty() {
-                        #[cfg(test)]
+                        .map(|state| state.targets.is_empty())
+                        .unwrap_or(true);
+                    #[cfg(test)]
+                    if is_empty {
                         if let Some(gate) = exit_gate.lock().ok().and_then(|mut g| g.take()) {
                             gate();
                         }
-                        return;
                     }
+                    let snapshot_targets: Vec<WatchTarget> = {
+                        let Ok(mut state) = watch_state.lock() else {
+                            return;
+                        };
+                        if state.targets.is_empty() {
+                            state.running = false;
+                            reset.1 = true;
+                            return;
+                        }
+                        state.targets.clone()
+                    };
                     last.retain(|id, _| snapshot_targets.iter().any(|t| &t.tab_id == id));
                     let mut changed = false;
                     for target in snapshot_targets {
@@ -2392,9 +2414,9 @@ impl Rusterm {
                 }
             });
         if spawned.is_err() {
-            self.msg_queue
-                .watcher_running
-                .store(false, Ordering::Release);
+            if let Ok(mut state) = self.msg_queue.watch_state.lock() {
+                state.running = false;
+            }
         }
     }
 

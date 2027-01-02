@@ -303,11 +303,17 @@ pub(super) fn attempt(
     if matches!((agent.hindrance)(&now.screen), Some(Why::MenuBehind)) {
         return Ok(Err(Why::Menu));
     }
-    if !message.call.begin() {
-        return Ok(Err(Why::Gone));
-    }
     if !same_front_agent(agent, tab, &now, strict) {
         return Ok(Err(Why::Ended));
+    }
+    // Re-check background-handover guard after rests() directly before the first byte.
+    if let Some(check) = &message.guard.before_send {
+        if let Some(why) = check(&now) {
+            return Ok(Err(why));
+        }
+    }
+    if !message.call.begin() {
+        return Ok(Err(Why::Gone));
     }
     course.typed = true;
     let text = &(agent.pasted)(text);

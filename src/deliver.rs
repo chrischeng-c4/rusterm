@@ -921,6 +921,12 @@ fn attempt(
         }
     }
 
+    // Check before any blank or paste byte is written (and before call.begin()).
+    if let Some(check) = &message.guard.before_send {
+        if let Some(why) = check(&now) {
+            return Ok(Err(why));
+        }
+    }
     if !course.stashed && !message.call.begin() {
         return Ok(Err(Why::Gone));
     }
@@ -929,7 +935,15 @@ fn attempt(
     let sign = has_controls(&text);
     if let Some(blanks) = blanks.filter(|n| *n > 0 || sign) {
         match takes_input(tab, writes, blanks, sign, course)? {
-            Ok(now) => writes = now.typed,
+            Ok(after_blank) => {
+                writes = after_blank.typed;
+                now = after_blank;
+                if let Some(check) = &message.guard.before_send {
+                    if let Some(why) = check(&now) {
+                        return Ok(Err(why));
+                    }
+                }
+            }
             Err(why) => return Ok(Err(why)),
         }
     }
@@ -3998,7 +4012,10 @@ mod tests {
             calls.load(std::sync::atomic::Ordering::Acquire) >= 1,
             "before_send must run after settled() and before the first byte"
         );
-        assert!(tab.writes.is_empty(), "must write nothing when guard refuses");
+        assert!(
+            tab.writes.is_empty(),
+            "must write nothing when guard refuses"
+        );
         assert!(tab.claude.sent.is_empty());
     }
 }

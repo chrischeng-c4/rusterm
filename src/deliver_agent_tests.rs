@@ -221,7 +221,10 @@ fn agent_background_guard_rechecks_after_rests_before_first_byte() {
         calls.load(std::sync::atomic::Ordering::Acquire) >= 1,
         "before_send must run after rests() and before the first byte"
     );
-    assert!(tab.writes.is_empty(), "must write nothing when guard refuses");
+    assert!(
+        tab.writes.is_empty(),
+        "must write nothing when guard refuses"
+    );
     assert!(tab.codex.sent.is_empty());
 }
 

@@ -481,10 +481,25 @@ impl Shared {
                             None => try_now(&mut tab, &message),
                         },
                         Err(error) => {
-                            tab.lost = Err(error);
-                            Answer::Not {
-                                why: deliver::Why::NoAnswer,
-                                stashed: false,
+                            let gone = self.given_up(tab.course)
+                                || crate::window_transport::daemon_gone(&error);
+                            if gone {
+                                tab.lost = Err(error);
+                                Answer::Not {
+                                    why: if self.given_up(tab.course) {
+                                        deliver::Why::Ended
+                                    } else {
+                                        deliver::Why::NoAnswer
+                                    },
+                                    stashed: false,
+                                }
+                            } else {
+                                // Nothing was written: keep the tab and queued
+                                // user keys intact, and retry the message.
+                                Answer::Not {
+                                    why: deliver::Why::Slow,
+                                    stashed: false,
+                                }
                             }
                         }
                     }

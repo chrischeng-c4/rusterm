@@ -4713,7 +4713,7 @@ fn withdrawing_last_message_marks_watcher_out_of_sync_and_stops_it() {
     assert!(
         !state
             .0
-            .with(|r| r.msg_queue.watch_targets.lock().unwrap().is_empty()),
+            .with(|r| r.msg_queue.watch_state.lock().unwrap().targets.is_empty()),
         "watcher must be tracking tab-wd-watch"
     );
     state.1.update(|r| {
@@ -4729,7 +4729,7 @@ fn withdrawing_last_message_marks_watcher_out_of_sync_and_stops_it() {
     assert!(
         state
             .0
-            .with(|r| r.msg_queue.watch_targets.lock().unwrap().is_empty()),
+            .with(|r| r.msg_queue.watch_state.lock().unwrap().targets.is_empty()),
         "watcher targets must be cleared after withdraw"
     );
 }
@@ -4788,7 +4788,7 @@ fn restored_ready_queue_on_running_tab_starts_watcher() {
     assert!(
         !state
             .0
-            .with(|r| r.msg_queue.watch_targets.lock().unwrap().is_empty()),
+            .with(|r| r.msg_queue.watch_state.lock().unwrap().targets.is_empty()),
         "watcher must be tracking restored Ready tab"
     );
     // Clean up watcher thread and temp dir.
@@ -5185,10 +5185,8 @@ fn watcher_exit_race_does_not_strand_new_message() {
     std::thread::sleep(Duration::from_millis(50));
 
     let (has_targets, is_running) = state.0.with(|r| {
-        (
-            !r.msg_queue.watch_targets.lock().unwrap().is_empty(),
-            r.msg_queue.watcher_running.load(Ordering::Acquire),
-        )
+        let ws = r.msg_queue.watch_state.lock().unwrap();
+        (!ws.targets.is_empty(), ws.running)
     });
     assert!(has_targets);
     assert!(

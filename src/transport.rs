@@ -441,6 +441,47 @@ impl InProcessTransport {
         done(typed && written.is_ok());
         written
     }
+
+    fn deliver_now(&self, message: Message) -> Answer {
+        let write = |bytes: &[u8]| self.write_now(bytes);
+        let keys_are_drawn = || {
+            self.last_keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .are_drawn();
+        };
+        let last_keys = self
+            .last_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut tab = Direct {
+            to: self,
+            half_written: self.half_written.load(Ordering::Acquire),
+            last_keys,
+            keys_are_drawn: Some(&keys_are_drawn),
+            write: &write,
+        };
+        if let Some(check) = &message.guard.before_send {
+            let now = Now {
+                screen: self.terminal.snapshot(),
+                exit: self.terminal.exit_status(),
+                status: self.terminal.program_status(),
+                typed: self.user_input_seq(),
+            };
+            if let Some(why) = check(&now) {
+                return Answer::Not {
+                    why,
+                    stashed: false,
+                };
+            }
+        }
+        let answer = try_now(&mut tab, &message);
+        if matches!(answer, Answer::Sent(_)) || crate::msg_queue::is_unclear_delivery(answer) {
+            self.turn_marks.note_enter(crate::turn_over::now_ns());
+        }
+        answer
+    }
 }
 
 impl SessionTransport for InProcessTransport {
@@ -618,44 +659,22 @@ impl SessionTransport for InProcessTransport {
     }
 
     fn deliver(&self, message: Message) -> Answer {
-        let write = |bytes: &[u8]| self.write_now(bytes);
-        let keys_are_drawn = || {
-            self.last_keys
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .are_drawn();
-        };
-        let last_keys = self
-            .last_keys
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let mut tab = Direct {
-            to: self,
-            half_written: self.half_written.load(Ordering::Acquire),
-            last_keys,
-            keys_are_drawn: Some(&keys_are_drawn),
-            write: &write,
-        };
-        if let Some(check) = &message.guard.before_send {
-            let now = Now {
-                screen: self.terminal.snapshot(),
-                exit: self.terminal.exit_status(),
-                status: self.terminal.program_status(),
-                typed: self.user_input_seq(),
-            };
-            if let Some(why) = check(&now) {
-                return Answer::Not {
-                    why,
-                    stashed: false,
-                };
-            }
+        if message.guard.before_send.is_some() {
+            // Serialize guarded background handover through hold_input (#570) so
+            // no admitted write or concurrent user input can land between the
+            // final sign check and the first written byte.
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let this = self.clone();
+            self.hold_input(Box::new(move |_| {
+                let answer = this.deliver_now(message);
+                let _ = tx.send(answer);
+            }));
+            return rx.recv().unwrap_or(Answer::Not {
+                why: crate::deliver::Why::Ended,
+                stashed: false,
+            });
         }
-        let answer = try_now(&mut tab, &message);
-        if matches!(answer, Answer::Sent(_)) || crate::msg_queue::is_unclear_delivery(answer) {
-            self.turn_marks.note_enter(crate::turn_over::now_ns());
-        }
-        answer
+        self.deliver_now(message)
     }
 
     fn hold_input(&self, until: Hold) {
