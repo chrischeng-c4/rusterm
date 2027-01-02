@@ -799,12 +799,12 @@ fn gate_with_gh(facts: &[(&str, &str)], status_reply: &str, gh_exit: i32) -> (Ou
     let dir = Scratch::new("gate-gh");
     let gh_log = dir.0.join("gh.log");
     let gh = dir.0.join("gh");
-    let body = format!(
-        "#!/bin/bash\n\
-         echo \"$*\" >> \"$FAKE_GH_LOG\"\n\
-         if [[ \"$FAKE_GH_EXIT\" != 0 ]]; then exit \"$FAKE_GH_EXIT\"; fi\n\
-         printf '%s\\n' \"$FAKE_GH_REPLY\"\n"
-    );
+    let body = "\
+#!/bin/bash
+echo \"$*\" >> \"$FAKE_GH_LOG\"
+if [[ \"$FAKE_GH_EXIT\" != 0 ]]; then exit \"$FAKE_GH_EXIT\"; fi
+printf '%s\\n' \"$FAKE_GH_REPLY\"
+";
     fs::write(&gh, body).unwrap();
     #[cfg(unix)]
     {
@@ -1177,7 +1177,11 @@ fn ci_only_reads_and_no_value_goes_into_a_shell_line() {
     assert!(!all.contains("secrets."));
     let mut uses = 0;
     for line in all.lines() {
-        if let Some((_, action)) = line.split_once("uses: ") {
+        let trimmed = line.trim_start();
+        if let Some(action) = trimmed
+            .strip_prefix("- uses: ")
+            .or_else(|| trimmed.strip_prefix("uses: "))
+        {
             uses += 1;
             let commit = action.split_once('@').expect("a version").1;
             let commit = commit.split_whitespace().next().unwrap();

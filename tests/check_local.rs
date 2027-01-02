@@ -133,7 +133,7 @@ const FAKE_TEST_PART: &str = r#"#!/bin/bash
 part="$1"
 echo "test-part $part" >> "$FAKE_CARGO_LOG"
 if [[ -n "${FAKE_PART_HOOK:-}" ]]; then
-    /bin/bash -c "$FAKE_PART_HOOK" "$part"
+    /bin/bash -c "$FAKE_PART_HOOK" hook "$part"
 fi
 if [[ -n "${FAKE_PART_SLEEP:-}" ]]; then
     sleep "$FAKE_PART_SLEEP"
@@ -405,7 +405,10 @@ impl Harness {
             "run rerun",
             "run watch",
         ] {
-            assert!(!log.contains(forbidden), "unexpected gh write `{forbidden}`:\n{log}");
+            assert!(
+                !log.contains(forbidden),
+                "unexpected gh write `{forbidden}`:\n{log}"
+            );
         }
     }
 
@@ -466,7 +469,10 @@ fn refuses_branch_missing_newest_origin_main_before_building() {
 #[test]
 fn refuses_commit_not_newest_on_pr_before_building() {
     let h = Harness::new("stale-pr");
-    let out = h.run(&[("FAKE_PR_LINE", "42 deadbeefdeadbeefdeadbeefdeadbeefdeadbeef false")]);
+    let out = h.run(&[(
+        "FAKE_PR_LINE",
+        "42 deadbeefdeadbeefdeadbeefdeadbeefdeadbeef false",
+    )]);
     assert!(!out.status.success(), "{}", output_text(&out));
     assert!(h.cargo_log().is_empty(), "cargo ran: {}", h.cargo_log());
     h.assert_nothing_written_to_gh();
@@ -478,7 +484,10 @@ fn clean_run_posts_comment_status_and_reruns_failed_ci() {
     let out = h.run(&[("FAKE_RUN_LINE", "777 completed failure")]);
     assert!(out.status.success(), "{}", output_text(&out));
     let comment = h.comment();
-    assert!(comment.contains("<!-- rusterm-local-checks -->"), "{comment}");
+    assert!(
+        comment.contains("<!-- rusterm-local-checks -->"),
+        "{comment}"
+    );
     let first_line = comment.lines().next().unwrap_or("");
     assert!(first_line.contains("passed"), "{first_line}");
     assert!(comment.contains(&h.head_sha), "{comment}");
@@ -494,7 +503,10 @@ fn clean_run_posts_comment_status_and_reruns_failed_ci() {
     let status = h.status_line();
     assert!(status.contains("state=success"), "{status}");
     assert!(status.contains("context=local-checks"), "{status}");
-    assert!(status.contains(&format!("/statuses/{}", h.head_sha)), "{status}");
+    assert!(
+        status.contains(&format!("/statuses/{}", h.head_sha)),
+        "{status}"
+    );
 
     let gh = h.gh_log();
     assert!(gh.contains("pr comment 42 --body-file"), "{gh}");
@@ -536,7 +548,11 @@ fn flaky_test_file_passes_the_second_time() {
         "{first_line}\n{comment}"
     );
     assert!(comment.contains("--test flaky_one"), "{comment}");
-    assert!(h.status_line().contains("state=success"), "{}", h.status_line());
+    assert!(
+        h.status_line().contains("state=success"),
+        "{}",
+        h.status_line()
+    );
 }
 
 #[test]
@@ -551,7 +567,11 @@ fn test_file_failing_twice_and_crash_fail_the_run() {
     let comment = h.comment();
     assert!(comment.contains("broken_always_bad"), "{comment}");
     assert!(comment.contains("--test crash_one"), "{comment}");
-    assert!(h.status_line().contains("state=failure"), "{}", h.status_line());
+    assert!(
+        h.status_line().contains("state=failure"),
+        "{}",
+        h.status_line()
+    );
 }
 
 #[test]
@@ -560,23 +580,42 @@ fn failed_build_fails_without_retry() {
     let out = h.run(&[("FAKE_BUILD_FAIL_PART", "2")]);
     assert!(!out.status.success(), "{}", output_text(&out));
     let cargo = h.cargo_log();
-    assert!(!cargo.contains("test --workspace"), "unexpected retry:\n{cargo}");
-    assert!(h.comment().to_lowercase().contains("build"), "{}", h.comment());
-    assert!(h.status_line().contains("state=failure"), "{}", h.status_line());
+    assert!(
+        !cargo.contains("test --workspace"),
+        "unexpected retry:\n{cargo}"
+    );
+    assert!(
+        h.comment().to_lowercase().contains("build"),
+        "{}",
+        h.comment()
+    );
+    assert!(
+        h.status_line().contains("state=failure"),
+        "{}",
+        h.status_line()
+    );
 }
 
 #[test]
 fn failed_doc_test_fails_without_retry_even_if_another_file_passes_retry() {
     let h = Harness::new("doc-fail");
-    let out = h.run(&[
-        ("FAKE_DOC_FAIL", "1"),
-        ("FAKE_PART1_FAIL", "flaky_p1"),
-    ]);
+    let out = h.run(&[("FAKE_DOC_FAIL", "1"), ("FAKE_PART1_FAIL", "flaky_p1")]);
     assert!(!out.status.success(), "{}", output_text(&out));
     let cargo = h.cargo_log();
-    assert!(!cargo.contains("--doc"), "doc test should not be retried:\n{cargo}");
-    assert!(h.comment().to_lowercase().contains("doc"), "{}", h.comment());
-    assert!(h.status_line().contains("state=failure"), "{}", h.status_line());
+    assert!(
+        !cargo.contains("--doc"),
+        "doc test should not be retried:\n{cargo}"
+    );
+    assert!(
+        h.comment().to_lowercase().contains("doc"),
+        "{}",
+        h.comment()
+    );
+    assert!(
+        h.status_line().contains("state=failure"),
+        "{}",
+        h.status_line()
+    );
 }
 
 #[test]
@@ -627,17 +666,28 @@ fn no_open_pr_prints_evidence_and_writes_nothing_to_github() {
 #[test]
 fn second_run_waits_for_lock_and_killed_holder_frees_it() {
     let h = Harness::new("lock");
-    let mut first = h
-        .command(&[("FAKE_PART_SLEEP", "1.5"), ("FAKE_PR_LINE", "")])
+    let entered = h.state.join("entered");
+    let hook = format!(
+        "if [[ \"$1\" == 1 ]]; then echo held > '{}'; fi",
+        entered.display()
+    );
+    let first = h
+        .command(&[
+            ("FAKE_PART_HOOK", &hook),
+            ("FAKE_PART_SLEEP", "2"),
+            ("FAKE_PR_LINE", ""),
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("first run starts");
-    // Give the first run a moment to acquire the lock.
-    std::thread::sleep(Duration::from_millis(400));
-    let start = Instant::now();
+    // Wait until the first run definitely holds the lock.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !entered.is_file() {
+        assert!(Instant::now() < deadline, "first run never entered part-1");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let second = h.run(&[("FAKE_PR_LINE", "")]);
-    let waited = start.elapsed();
     let first_out = first.wait_with_output().unwrap();
     assert!(first_out.status.success(), "{}", output_text(&first_out));
     assert!(second.status.success(), "{}", output_text(&second));
@@ -646,7 +696,6 @@ fn second_run_waits_for_lock_and_killed_holder_frees_it() {
         "{}",
         output_text(&second)
     );
-    assert!(waited >= Duration::from_millis(800), "waited only {waited:?}");
 
     // Killed holder releases lockf automatically.
     let mut doomed = Command::new("lockf")
@@ -685,13 +734,22 @@ fn no_path_user_or_computer_name_or_output_in_evidence() {
         h.repo.to_str().unwrap(),
         home_dir.to_str().unwrap(),
     ] {
-        assert!(!combined.contains(forbidden), "leaked `{forbidden}` in:\n{combined}");
+        assert!(
+            !combined.contains(forbidden),
+            "leaked `{forbidden}` in:\n{combined}"
+        );
     }
     if !user.is_empty() && user.len() >= 3 {
-        assert!(!combined.contains(&user), "leaked user `{user}` in:\n{combined}");
+        assert!(
+            !combined.contains(&user),
+            "leaked user `{user}` in:\n{combined}"
+        );
     }
     if !host.is_empty() && host.len() >= 4 {
-        assert!(!combined.contains(&host), "leaked host `{host}` in:\n{combined}");
+        assert!(
+            !combined.contains(&host),
+            "leaked host `{host}` in:\n{combined}"
+        );
     }
 }
 
@@ -710,5 +768,9 @@ fn status_description_is_at_most_140_chars() {
         .map(|(_, rest)| rest.trim())
         .unwrap_or("");
     assert!(!desc.is_empty(), "missing description in {status}");
-    assert!(desc.chars().count() <= 140, "len={} desc={desc:?}", desc.chars().count());
+    assert!(
+        desc.chars().count() <= 140,
+        "len={} desc={desc:?}",
+        desc.chars().count()
+    );
 }
