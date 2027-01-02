@@ -119,15 +119,9 @@ Workspace selectors (`workspace`) accept either a workspace `name` (exact match 
 
 Every `session_id` parameter below (and `--session` / `<id>` in the CLI, and `session_id` in the MCP tools) takes the numeric ID or the tab's UUID. An unknown UUID fails with `no tab with id <uuid>`. A restored tab that has no shell yet has `"session_id": null`. A Claude tab in this state has the status `"not_started"` and is named by its UUID or its name: `tab.focus` starts it, `tab.close`, `tab.pin`, `tab.move` and `tab.auto_nudge` do not, and `tab.read` fails with `tab '<name>' has not started`. `tab.send` and `msg.send` start it in the background and answer at once; the text follows when Claude is ready ([restart-window.md](restart-window.md)). `tab.send` then answers `{ "sent": false, "starting": true, "tab_id", "name" }`. A plain shell tab in this state is named only by its UUID, and any method but `tab.status` and `tab.wait` starts its shell first. Tab info objects (`tab.list`, `tab.status`) include `"tab_id"`.
 
-`tab.status`, `tab.read`, `tab.send`, `tab.wait`, `tab.focus`, `tab.close`, `tab.pin`, `tab.move`, `tab.auto_nudge`, and `msg.send` accept **either** a numeric `session_id` (backward-compatible) **or** a flexible `target` selector string (with optional `caller_workspace`):
+`tab.status`, `tab.read`, `tab.send`, `tab.wait`, `tab.focus`, `tab.close`, `tab.pin`, `tab.move`, `tab.auto_nudge`, and `msg.send` accept **either** a numeric `session_id` (backward-compatible) **or** a `target` selector string (with optional `caller_workspace`). See [pane-names.md](pane-names.md#finding-a-pane-by-its-name) for the canonical 5-step lookup order, case-insensitivity, cross-workspace hint, and external-caller behavior. `msg.send` also accepts `@all` to broadcast to all tabs in the caller's workspace excluding the sender.
 
-- `<session_id>`: Numeric session ID (e.g. `19`).
-- `<tab_id>`: The tab's UUID (`RUSTERM_TAB_ID`), in any letter case.
-- `<tab-name>`: Tab name in `caller_workspace` (e.g. `ui-platform`).
-- `<workspace>:<tab-name>`: Tab name in a specific workspace (e.g. `test-platform:qa-34`).
-- `@all`: Broadcast to all tabs in `caller_workspace` excluding the sender (`msg.send` only).
-
-If a selector matches more than one tab, Rusterm returns an `ambiguous_target` error listing all matching `session_id`, `workspace`, `name`, and `folder` entries rather than guessing.
+If a selector matches more than one tab in the same step, Rusterm returns an `ambiguous_target` error listing all matching tabs rather than guessing.
 
 ### Global, Profile and Workspace Methods
 

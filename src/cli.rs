@@ -3897,7 +3897,8 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             crate::names::cli!(),
             " ask [--timeout SECONDS] [--to <tab>] < question.json\n\n",
             "Shows 1 to 4 questions of choices below the terminal of this tab, waits for the\n",
-            "answer and writes it as JSON. It is never a permission.\n\n",
+            "answer and writes it as JSON. It is never a permission. --to accepts a tab\n",
+            "number, UUID, whole name, or short name in this workspace (live console only).\n\n",
             "{\"questions\": [{\"name\": \"Login\", \"question\": \"Which sign-in?\",\n",
             "  \"multiple\": false, \"options\": [\n",
             "    {\"label\": \"Google\", \"description\": \"No passwords.\", \"recommended\": true},\n",
@@ -4065,8 +4066,9 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             concat!("  ", crate::names::cli!(), " tab status <id> [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab read <id> [--lines <n>] [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab send <id> <text> [--no-enter] [--paste] [--json]\n\n"),
-            "<id> is the number, the tab id or the name of a tab. A tab that has not\n",
-            "started has no number (#-). 'tab focus' starts it.\n",
+            "<id> is the number, the tab id, the whole name, a short name in this workspace\n",
+            "(or a unique short name from outside), or a folder name (<workspace>:<folder>).\n",
+            "A tab that has not started has no number (#-). 'tab focus' starts it.\n",
                 )
                 .replace("{roles}", crate::roles::names_pipe())
             });

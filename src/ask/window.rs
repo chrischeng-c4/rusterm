@@ -1097,32 +1097,43 @@ fn resolve_ask_target(
         ));
     }
 
-    // 3. Name matching checks ambiguity across ALL non-exited tabs in this
-    // workspace (including `not_started` tabs) BEFORE accepting the designated
-    // console. Exact numeric ID and UUID remain usable.
-    let matches_name = |t: &Session| {
-        let trimmed_name = t
-            .session_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let display = t.display_name();
-        let full_display = format!("{}:{display}", ws.name);
-        let matches_explicit =
-            trimmed_name.is_some_and(|n| n == target || format!("{}:{n}", ws.name) == target);
-        matches_explicit || display == target || full_display == target
-    };
-    let matched: Vec<&Session> = ws
-        .sessions
+    // 3. Shared lookup order across all non-exited tabs in this profile
+    // (including `not_started` tabs) BEFORE accepting the designated console.
+    // Exact numeric ID and UUID remain usable via checks 1 and 2 above.
+    let candidates: Vec<crate::find_tab::Candidate<'_>> = app.profiles[profile]
+        .workspaces
         .iter()
-        .filter(|t| t.exit.is_none() && matches_name(t))
+        .enumerate()
+        .flat_map(|(w_idx, w)| {
+            w.sessions
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.exit.is_none())
+                .map(move |(t_idx, t)| crate::find_tab::Candidate {
+                    ws_idx: w_idx,
+                    tab_idx: t_idx,
+                    session_id: t.live,
+                    tab_id: &t.tab_id,
+                    workspace: &w.name,
+                    session_name: t
+                        .session_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    folder: t.name(),
+                })
+        })
         .collect();
-    if matched.len() > 1 {
-        return Err(format!(
-            "ambiguous_target: '{target}' matched multiple tabs"
-        ));
-    }
-    if matched.len() == 1 && matched[0].live == Some(console_id) {
+    let matched = crate::find_tab::find(
+        &candidates,
+        target,
+        Some(crate::find_tab::CallerWorkspace::Index {
+            index: ws_idx,
+            name: &ws.name,
+        }),
+    )
+    .map_err(|e| e.to_string())?;
+    if matched.ws_idx == ws_idx && matched.session_id == Some(console_id) {
         return Ok(console_id);
     }
     Err(format!(
