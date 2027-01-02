@@ -719,27 +719,28 @@ fn move_visible_by_handles_every_section_ends_and_round_trips() {
 #[test]
 fn move_visible_skips_hidden_sections_and_keeps_their_relative_order() {
     use InspectorSection::{Messages, Overview, Processes, Questions};
-    // Shell tab: only Overview and Messages are visible; Processes and Questions are hidden between them.
+    // Shell tab: only Overview and Messages are visible; Processes (index 1)
+    // and Questions (index 2) stay at their saved indices.
     let mut sections = InspectorSections::default();
     assert!(sections.move_visible_by(Overview, &[Overview, Messages], 1));
     assert_eq!(
         sections.order(),
-        vec![Processes, Questions, Messages, Overview]
+        vec![Messages, Processes, Questions, Overview]
     );
     let round = InspectorSections::from_saved(&sections.to_saved());
-    assert_eq!(round.order(), vec![Processes, Questions, Messages, Overview]);
+    assert_eq!(round.order(), vec![Messages, Processes, Questions, Overview]);
 
-    // Moving Overview back up past Messages leaves Processes and Questions together.
+    // Moving Overview back up past Messages restores the default order.
     assert!(sections.move_visible_by(Overview, &[Messages, Overview], -1));
     assert_eq!(
         sections.order(),
-        vec![Processes, Questions, Overview, Messages]
+        vec![Overview, Processes, Questions, Messages]
     );
 
     // Drag Messages (pos 1 in [Overview, Messages]) to slot 0.
     let mut s2 = InspectorSections::default();
     assert!(s2.move_section_to_slot(Messages, &[Overview, Messages], 0));
-    assert_eq!(s2.order(), vec![Messages, Overview, Processes, Questions]);
+    assert_eq!(s2.order(), vec![Messages, Processes, Questions, Overview]);
     // Dropping at own slot (pos or pos + 1) is a no-op.
     assert!(!s2.move_section_to_slot(Messages, &[Messages, Overview], 0));
     assert!(!s2.move_section_to_slot(Messages, &[Messages, Overview], 1));
@@ -799,24 +800,28 @@ fn move_preserves_unknown_sections_at_start_middle_and_end() {
 fn move_with_pinned_question_keeps_questions_saved_place() {
     use InspectorSection::{Messages, Overview, Processes, Questions};
     let mut sections = InspectorSections::default();
-    // Questions is pinned at top visually, so movable is [Overview, Processes, Messages].
+    // Questions is pinned at top visually (saved at index 2), so movable is
+    // [Overview, Processes, Messages].
     let movable = [Overview, Processes, Messages];
     assert!(sections.move_visible_by(Messages, &movable, -1));
     assert_eq!(
         sections.order(),
-        vec![Overview, Messages, Processes, Questions]
+        vec![Overview, Messages, Questions, Processes]
     );
-    // Move Overview down past Processes while Questions is still excluded.
+    // Move Overview down past Messages while Questions is still excluded.
     let movable2 = [Overview, Messages, Processes];
     assert!(sections.move_visible_by(Overview, &movable2, 1));
-    // Saved Questions stays at index 3!
-    assert_eq!(sections.order()[3], Questions);
-    assert_eq!(sections.order()[..3], [Messages, Overview, Processes]);
-    // Dropping via slot keeps Questions untouched.
+    // Saved Questions stays at index 2!
+    assert_eq!(sections.order()[2], Questions);
+    assert_eq!(
+        sections.order(),
+        vec![Messages, Overview, Questions, Processes]
+    );
+    // Dropping via slot keeps Questions untouched at index 2.
     assert!(sections.move_section_to_slot(Processes, &[Messages, Overview, Processes], 0));
     assert_eq!(
         sections.order(),
-        vec![Processes, Messages, Overview, Questions]
+        vec![Processes, Messages, Questions, Overview]
     );
 }
 

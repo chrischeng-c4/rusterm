@@ -6,9 +6,11 @@
 mod home;
 
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use home::Alone;
@@ -312,6 +314,47 @@ fn ensure_inspector_open(h: &mut Harness) {
     wait_for(h, "inspector pane", |h| has(h, "inspector-pane"));
 }
 
+struct FileWriteCounter {
+    stop: Arc<AtomicBool>,
+    writes: Arc<AtomicU64>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FileWriteCounter {
+    fn start(file: &Path) -> Self {
+        let initial_ino = std::fs::metadata(file).ok().map(|m| m.ino());
+        let path = file.to_owned();
+        let stop = Arc::new(AtomicBool::new(false));
+        let writes = Arc::new(AtomicU64::new(0));
+        let stop_t = Arc::clone(&stop);
+        let writes_t = Arc::clone(&writes);
+        let handle = std::thread::spawn(move || {
+            let mut last = initial_ino;
+            while !stop_t.load(Ordering::Relaxed) {
+                let now = std::fs::metadata(&path).ok().map(|m| m.ino());
+                if now.is_some() && now != last {
+                    writes_t.fetch_add(1, Ordering::Relaxed);
+                    last = now;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        Self {
+            stop,
+            writes,
+            handle: Some(handle),
+        }
+    }
+
+    fn finish(mut self) -> u64 {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        self.writes.load(Ordering::Relaxed)
+    }
+}
+
 #[test]
 fn drag_down_and_up_reorders_without_changing_until_release_and_saves_once() {
     let scratch = Scratch::new("drag");
@@ -339,6 +382,7 @@ fn drag_down_and_up_reorders_without_changing_until_release_and_saves_once() {
     };
 
     // Start dragging Messages up between Overview and Processes, without releasing yet.
+    let counter1 = FileWriteCounter::start(&file);
     let (sx, sy) = center(bounds(&h, "inspector-grip-messages"));
     let proc_bounds = bounds(&h, "inspector-card-processes");
     let target_y = proc_bounds.y + 4.;
@@ -367,8 +411,12 @@ fn drag_down_and_up_reorders_without_changing_until_release_and_saves_once() {
     );
     assert!(!has(&h, "inspector-drop-line"));
     wait_saved_order(&file, &["overview", "messages", "processes", "questions"]);
+    std::thread::sleep(Duration::from_millis(500));
+    h.draw();
+    assert_eq!(counter1.finish(), 1, "first drag must save exactly once");
 
     // Drag Overview down to the end.
+    let counter2 = FileWriteCounter::start(&file);
     let msg_b = bounds(&h, "inspector-card-questions");
     drag_grip(
         &mut h,
@@ -380,6 +428,9 @@ fn drag_down_and_up_reorders_without_changing_until_release_and_saves_once() {
         vec!["messages", "processes", "questions", "overview"]
     );
     wait_saved_order(&file, &["messages", "processes", "questions", "overview"]);
+    std::thread::sleep(Duration::from_millis(500));
+    h.draw();
+    assert_eq!(counter2.finish(), 1, "second drag must save exactly once");
 }
 
 #[test]
@@ -427,19 +478,28 @@ fn release_at_old_place_writes_nothing() {
     }
     std::thread::sleep(Duration::from_millis(400));
     h.draw();
+    let before_ino = std::fs::metadata(&file).unwrap().ino();
     let before_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
     let before_bytes = std::fs::read(&file).unwrap();
 
-    // Drag Messages slightly and release in its own slot.
+    // Move Messages out of its slot past the drag threshold (so it is a real
+    // drag, not a tap), then bring it back into its own slot and release.
+    let (sx, sy) = center(bounds(&h, "inspector-grip-messages"));
+    let proc_b = bounds(&h, "inspector-card-processes");
     let msg_b = bounds(&h, "inspector-card-messages");
-    drag_grip(
-        &mut h,
-        "inspector-grip-messages",
-        msg_b.y + msg_b.height / 2.,
+    pointer_event(&mut h, sx, sy, DragStep::Down);
+    pointer_event(&mut h, sx, proc_b.y + 4., DragStep::Move);
+    assert!(
+        has(&h, "inspector-drop-line"),
+        "must move far enough to start a real drag"
     );
+    pointer_event(&mut h, sx, msg_b.y + msg_b.height / 2., DragStep::Move);
+    assert!(!has(&h, "inspector-drop-line"));
+    pointer_event(&mut h, sx, msg_b.y + msg_b.height / 2., DragStep::Up);
     std::thread::sleep(Duration::from_millis(500));
     h.draw();
     assert_eq!(std::fs::read(&file).unwrap(), before_bytes);
+    assert_eq!(std::fs::metadata(&file).unwrap().ino(), before_ino);
     assert_eq!(
         std::fs::metadata(&file).unwrap().modified().unwrap(),
         before_mtime
@@ -619,6 +679,139 @@ fn narrow_overlay_reorders_sections_with_option_arrows() {
         vec!["overview", "processes", "messages", "questions"]
     );
     assert_eq!(focused_id(&h), Some("inspector-section-messages"));
+}
+
+#[test]
+fn escape_cancels_drag_with_focus_in_terminal_or_question() {
+    let scratch = Scratch::new("esc-focus");
+    let sock = socket_path("esc-focus");
+    let esc_marker = scratch.path().join("esc-got");
+    let ready_marker = scratch.path().join("ready");
+    let script = format!(
+        "{AGENT_REPORT}; stty raw -echo; touch '{}'; \
+         /usr/bin/perl -e 'while (sysread(STDIN, my $b, 1)) {{ \
+             if (ord($b) == 27) {{ open my $f, \">>\", $ARGV[0]; print $f \"ESC\\n\"; close $f; }} \
+         }}' '{}'",
+        ready_marker.display(),
+        esc_marker.display()
+    );
+    let mut h = open_window(WIDE, &script, None, Some(sock.clone()));
+    ensure_inspector_open(&mut h);
+    wait_for(&mut h, "processes section and raw reader", |h| {
+        has(h, "inspector-section-processes") && ready_marker.exists()
+    });
+    press(&mut h, "inspector-section-overview");
+    let (session_id, profile_id) = first_caller(&mut h, &sock);
+    let term_input = format!("terminal-input-{session_id}");
+
+    // 1. Focus in terminal: Esc cancels drag and must NOT reach the program.
+    focus_node(&mut h, &term_input);
+    assert_eq!(focused_id(&h), Some(term_input.as_str()));
+    let (sx, sy) = center(bounds(&h, "inspector-grip-messages"));
+    let proc_b = bounds(&h, "inspector-card-processes");
+    pointer_event(&mut h, sx, sy, DragStep::Down);
+    pointer_event(&mut h, sx, proc_b.y + 4., DragStep::Move);
+    assert!(has(&h, "inspector-drop-line"));
+    key(&mut h, Key::Escape, Modifiers::default());
+    assert!(!has(&h, "inspector-drop-line"));
+    pointer_event(&mut h, sx, proc_b.y + 4., DragStep::Up);
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "questions", "messages"]
+    );
+    std::thread::sleep(Duration::from_millis(250));
+    h.draw();
+    assert!(
+        !esc_marker.exists(),
+        "Escape during drag must not reach the terminal program"
+    );
+
+    // Control check: Esc without an active drag DOES reach the terminal program.
+    key(&mut h, Key::Escape, Modifiers::default());
+    wait_for(&mut h, "terminal receiving Esc", |_| esc_marker.exists());
+
+    // 2. Focus on a question option and own-answer input: Esc cancels drag and
+    // leaves focus inside the question panel.
+    let mut ask = spawn_ask(&sock, session_id, &profile_id, scratch.path(), "Proceed?");
+    wait_for(&mut h, "question option", |h| {
+        has(h, "ask-option-0") && has(h, "ask-own")
+    });
+    for focus_target in ["ask-option-0", "ask-own"] {
+        focus_node(&mut h, focus_target);
+        assert_eq!(focused_id(&h), Some(focus_target));
+        let (sx, sy) = center(bounds(&h, "inspector-grip-messages"));
+        let ov_b = bounds(&h, "inspector-card-overview");
+        pointer_event(&mut h, sx, sy, DragStep::Down);
+        pointer_event(&mut h, sx, ov_b.y + 4., DragStep::Move);
+        assert!(has(&h, "inspector-drop-line"));
+        key(&mut h, Key::Escape, Modifiers::default());
+        assert!(!has(&h, "inspector-drop-line"));
+        assert_eq!(
+            focused_id(&h),
+            Some(focus_target),
+            "Escape cancelling drag must keep focus in {focus_target}"
+        );
+        pointer_event(&mut h, sx, ov_b.y + 4., DragStep::Up);
+        assert_eq!(
+            card_order(&h),
+            vec!["questions", "overview", "processes", "messages"]
+        );
+    }
+    let _ = ask.kill();
+    let _ = ask.wait();
+}
+
+#[test]
+fn tab_switch_by_key_before_first_move_ends_gesture() {
+    let mut h = open_window(WIDE, &format!("{AGENT_REPORT}; exec cat"), None, None);
+    ensure_inspector_open(&mut h);
+    wait_for(&mut h, "processes section on tab 0", |h| {
+        has(h, "inspector-section-processes")
+    });
+    press(&mut h, "inspector-section-overview");
+
+    // Open a second identical agent tab with Cmd+T so both tabs share the exact
+    // same 4-card layout (Overview folded).
+    key(&mut h, Key::Character("t".into()), meta());
+    wait_for(&mut h, "second agent tab", |h| {
+        has(h, "session-1") && has(h, "inspector-section-processes")
+    });
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "questions", "messages"]
+    );
+    // Switch back to tab 0.
+    key(&mut h, Key::ArrowLeft, meta());
+    wait_for(&mut h, "back on tab 0", |h| {
+        has(h, "inspector-section-processes")
+    });
+
+    // Press down on tab 0's grip, switch to tab 1 with Cmd+Right BEFORE any move,
+    // then move and release.
+    let (sx, sy) = center(bounds(&h, "inspector-grip-messages"));
+    let ov_b = bounds(&h, "inspector-card-overview");
+    pointer_event(&mut h, sx, sy, DragStep::Down);
+    key(&mut h, Key::ArrowRight, meta());
+    wait_for(&mut h, "tab 1 shown", |h| {
+        has(h, "inspector-section-processes")
+    });
+
+    pointer_event(&mut h, sx, ov_b.y + 4., DragStep::Move);
+    assert!(
+        !has(&h, "inspector-drop-line"),
+        "old gesture must not start on the new tab"
+    );
+    pointer_event(&mut h, sx, ov_b.y + 4., DragStep::Up);
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "questions", "messages"]
+    );
+
+    key(&mut h, Key::ArrowLeft, meta());
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "questions", "messages"]
+    );
 }
 
 #[test]
