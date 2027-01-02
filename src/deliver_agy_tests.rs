@@ -2155,59 +2155,110 @@ fn agy_keys_in_time_and_late_letter_between_look_and_paste() {
 
 #[test]
 fn unreadable_front_process_retries_as_slow_not_ended_for_agy() {
-    let mut tab = AgyTab::new(FakeAgy::default());
-    tab.front = Some(agent::Front::Unknown);
-    let message = Message {
-        whom: For::Agent(Program::Agy),
-        ..tab.message("hello")
+    let dummy_confirmed = crate::turn_over::Confirmed {
+        over: crate::turn_over::OverSign {
+            t: 1,
+            pid: 100,
+            agent: "agy".to_owned(),
+            kinds: vec!["task".to_owned()],
+        },
+        second: crate::turn_over::SecondSign::AgyFooter(vec![("task".to_owned(), 1)]),
     };
-    let answer = try_now(&mut tab, &message);
-    assert_eq!(
-        answer,
-        not(Why::Slow),
-        "unreadable foreground process must retry as Why::Slow, not fail as Why::Ended; got {answer:?}"
-    );
-    assert!(tab.writes.is_empty());
-    assert!(!crate::msg_queue::is_unclear_delivery(answer));
+    for is_bg in [false, true] {
+        let mut tab = AgyTab::new(FakeAgy::default());
+        tab.front = Some(agent::Front::Unknown);
+        let handover = if is_bg {
+            Handover::new_background(
+                1,
+                Program::Agy,
+                dummy_confirmed.clone(),
+                None,
+                None,
+                None,
+                crate::turn_over::TurnMarks::new(),
+            )
+        } else {
+            Handover::new_normal(crate::turn_over::TurnMarks::new())
+        };
+        let message = Message {
+            whom: For::Agent(Program::Agy),
+            guard: TurnGuard::from_handover(handover),
+            ..tab.message("hello")
+        };
+        let answer = try_now(&mut tab, &message);
+        assert_eq!(
+            answer,
+            not(Why::Slow),
+            "is_bg={is_bg}: unreadable foreground process must retry as Why::Slow, not fail as Why::Ended; got {answer:?}"
+        );
+        assert!(tab.writes.is_empty());
+        assert!(!crate::msg_queue::is_unclear_delivery(answer));
+    }
 }
 
 #[test]
 fn replaced_agy_process_with_new_pid_or_start_time_gets_zero_bytes() {
-    for (label, replacement) in [
-        (
-            "new pid",
-            ProcessId {
-                pid: 200,
-                start_ns: 1_000,
-            },
-        ),
-        (
-            "reused pid with new start time",
-            ProcessId {
-                pid: 100,
-                start_ns: 2_000,
-            },
-        ),
-    ] {
-        let mut tab = AgyTab::new(FakeAgy::default());
-        tab.front = Some(agent::Front::Agent(Program::Agy));
-        tab.front_proc = Some(Some(replacement));
-        let handover = Handover::new_normal(crate::turn_over::TurnMarks::new());
-        handover.fix_recipient(ProcessId {
+    let dummy_confirmed = crate::turn_over::Confirmed {
+        over: crate::turn_over::OverSign {
+            t: 1,
             pid: 100,
-            start_ns: 1_000,
-        });
-        let message = Message {
-            whom: For::Agent(Program::Agy),
-            guard: TurnGuard::from_handover(handover),
-            ..tab.message("for agy A only")
-        };
-        assert_eq!(
-            try_now(&mut tab, &message),
-            not(Why::Ended),
-            "{label}: agy B must never receive agy A's message"
-        );
-        assert!(tab.writes.is_empty(), "{label}: zero bytes written");
+            agent: "agy".to_owned(),
+            kinds: vec!["task".to_owned()],
+        },
+        second: crate::turn_over::SecondSign::AgyFooter(vec![("task".to_owned(), 1)]),
+    };
+    for is_bg in [false, true] {
+        for (label, replacement) in [
+            (
+                "new pid",
+                ProcessId {
+                    pid: 200,
+                    start_ns: 1_000,
+                },
+            ),
+            (
+                "reused pid with new start time",
+                ProcessId {
+                    pid: 100,
+                    start_ns: 2_000,
+                },
+            ),
+        ] {
+            let mut tab = AgyTab::new(FakeAgy::default());
+            tab.front = Some(agent::Front::Agent(Program::Agy));
+            tab.front_proc = Some(Some(replacement));
+            let handover = if is_bg {
+                Handover::new_background(
+                    1,
+                    Program::Agy,
+                    dummy_confirmed.clone(),
+                    None,
+                    None,
+                    None,
+                    crate::turn_over::TurnMarks::new(),
+                )
+            } else {
+                Handover::new_normal(crate::turn_over::TurnMarks::new())
+            };
+            handover.fix_recipient(ProcessId {
+                pid: 100,
+                start_ns: 1_000,
+            });
+            let message = Message {
+                whom: For::Agent(Program::Agy),
+                guard: TurnGuard::from_handover(handover),
+                ..tab.message("for agy A only")
+            };
+            assert_eq!(
+                try_now(&mut tab, &message),
+                not(Why::Ended),
+                "is_bg={is_bg} {label}: agy B must never receive agy A's message"
+            );
+            assert!(
+                tab.writes.is_empty(),
+                "is_bg={is_bg} {label}: zero bytes written"
+            );
+        }
     }
 }
 

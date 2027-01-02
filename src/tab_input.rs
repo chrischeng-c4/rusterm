@@ -774,11 +774,14 @@ impl Tab for InTurn<'_> {
             Err(error) => {
                 let gone = self.shared.given_up(self.course)
                     || crate::window_transport::daemon_gone(&error);
+                // Match main's invariant: a transient look() failure never sets
+                // `self.lost` and never drops queued user keys. Only a closed
+                // tab / gone daemon marks the queue lost.
+                if gone && self.lost.is_ok() {
+                    self.lost = Err(error.kind().into());
+                }
                 if self.allow_transient_look && !self.wrote && !gone {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, error));
-                }
-                if self.lost.is_ok() {
-                    self.lost = Err(error.kind().into());
                 }
                 Err(error)
             }
@@ -1433,8 +1436,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "exists on origin/main for ordinary messages; tracked for #560 part 2"]
-    fn ordinary_message_bad_snapshot_drops_user_keys_560() {
+    fn ordinary_message_bad_snapshot_keeps_user_keys_in_order() {
         let root = std::env::temp_dir().join(format!("rt-in-ord-bad-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -1522,12 +1524,32 @@ mod tests {
         assert_eq!(
             answer,
             Answer::Not {
-                why: deliver::Why::Slow,
+                why: deliver::Why::NoAnswer,
                 stashed: false,
             }
         );
-        assert!(lock(&told.0).is_empty());
-        assert_eq!(std::fs::read(&received).unwrap_or_default(), b"abcdef");
+        assert!(
+            lock(&told.0).is_empty(),
+            "user keys must never be dropped after one failed look: {:?}",
+            *lock(&told.0)
+        );
+        let deadline = end();
+        loop {
+            let bytes = std::fs::read(&received).unwrap_or_default();
+            if bytes.len() >= 6 {
+                assert_eq!(
+                    bytes, b"abcdef",
+                    "user keys must arrive in exact byte order"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected b\"abcdef\"; got {:?}",
+                String::from_utf8_lossy(&bytes)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         server.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
