@@ -185,9 +185,62 @@ fn toml_basic_string(text: &str) -> String {
     out
 }
 
-/// Builds the measured Codex A10 per-session MCP `-c` arguments exposing only
-/// message reporting (`rusterm_send_message`) and user questions
-/// (`rusterm_ask_user`), never tab-opening or typing tools (#515).
+/// Short list of `decision = "allow"` prefixes permitted in Codex `.rules`
+/// files when launching a read-only reviewer (#515, #578).
+///
+/// For Codex, `allow` means "run outside of the sandbox", and a prefix rule
+/// matches trailing flags too (for example `git diff --output=<file>`). Only
+/// read-only `gh` commands and `rusterm` message/question/reading commands are
+/// permitted here; Codex needs no rule for reading with `git`. Keep this as the
+/// single source of truth so `setup_permission.rs` can reuse it (#578).
+pub const CODEX_READ_ONLY_ALLOW_PREFIXES: &[&[&str]] = &[
+    &["gh", "pr", "view"],
+    &["gh", "pr", "diff"],
+    &["gh", "pr", "checks"],
+    &["gh", "pr", "list"],
+    &["gh", "pr", "status"],
+    &["gh", "issue", "view"],
+    &["gh", "issue", "list"],
+    &["gh", "issue", "status"],
+    &["gh", "run", "view"],
+    &["gh", "run", "list"],
+    &["gh", "release", "view"],
+    &["gh", "release", "list"],
+    &["gh", "search"],
+    &[crate::names::CLI, "msg", "send"],
+    &[crate::names::CLI, "msg", "queue"],
+    &[crate::names::CLI, "msg", "next"],
+    &[crate::names::CLI, "msg", "history"],
+    &[crate::names::CLI, "msg", "withdraw"],
+    &[crate::names::CLI, "ask"],
+    &[crate::names::CLI, "tab", "list"],
+    &[crate::names::CLI, "tab", "status"],
+    &[crate::names::CLI, "tab", "read"],
+    &[crate::names::CLI, "ws", "list"],
+    &[crate::names::CLI, "ws", "discover"],
+    &[crate::names::CLI, "profile", "current"],
+    &[crate::names::CLI, "profile", "roles"],
+    &[crate::names::CLI, "help"],
+];
+
+/// Tools exposed through Codex's per-session read-only MCP server: messages,
+/// questions, and reading tabs — never tools that start programs or type into
+/// tabs (#515, A10).
+pub const CODEX_READ_ONLY_MCP_TOOLS: &[&str] = &[
+    concat!(crate::names::cli!(), "_send_message"),
+    concat!(crate::names::cli!(), "_message_history"),
+    concat!(crate::names::cli!(), "_ask_user"),
+    concat!(crate::names::cli!(), "_list_tabs"),
+    concat!(crate::names::cli!(), "_tab_status"),
+    concat!(crate::names::cli!(), "_read_screen"),
+];
+
+/// Default system-level Codex rules directory on Unix.
+pub const CODEX_SYSTEM_RULES_DIR: &str = "/etc/codex/rules";
+
+/// Builds the measured Codex A10 per-session MCP `-c` arguments under a
+/// dedicated server name (`rusterm_reviewer`) so single-key `-c` overrides do
+/// not merge with a user's `[mcp_servers.rusterm]` in `config.toml` (#515).
 pub fn codex_read_only_mcp_args(
     exe: &std::path::Path,
     control_socket: &std::path::Path,
@@ -201,11 +254,14 @@ pub fn codex_read_only_mcp_args(
     if exe_str.contains('\0') || sock_str.contains('\0') {
         return Err("path contains NUL byte; refusing to start Codex read-only MCP".into());
     }
-    let srv = crate::names::CLI;
+    let srv = format!("{}_reviewer", crate::names::CLI);
     let sock_var = crate::names::var!("SOCKET");
-    let send_tool = format!("{srv}_send_message");
-    let ask_tool = format!("{srv}_ask_user");
-    Ok(vec![
+    let enabled = CODEX_READ_ONLY_MCP_TOOLS
+        .iter()
+        .map(|t| toml_basic_string(t))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut args = vec![
         "-c".to_owned(),
         format!("mcp_servers.{srv}.command={}", toml_basic_string(exe_str)),
         "-c".to_owned(),
@@ -216,29 +272,129 @@ pub fn codex_read_only_mcp_args(
             toml_basic_string(sock_str)
         ),
         "-c".to_owned(),
-        format!("mcp_servers.{srv}.enabled_tools=[\"{send_tool}\", \"{ask_tool}\"]"),
-        "-c".to_owned(),
-        format!("mcp_servers.{srv}.tools.{send_tool}.approval_mode=\"approve\""),
-        "-c".to_owned(),
-        format!("mcp_servers.{srv}.tools.{ask_tool}.approval_mode=\"approve\""),
-    ])
+        format!("mcp_servers.{srv}.enabled_tools=[{enabled}]"),
+    ];
+    for tool in CODEX_READ_ONLY_MCP_TOOLS {
+        args.push("-c".to_owned());
+        args.push(format!(
+            "mcp_servers.{srv}.tools.{tool}.approval_mode=\"approve\""
+        ));
+    }
+    Ok(args)
 }
 
-/// Checks `$CODEX_HOME/rules/*.rules` for `decision = "allow"` prefix rules
-/// that can run writing or arbitrary commands outside Codex's sandbox.
-/// Because Codex has no CLI flag to ignore rule files for one start
-/// (`docs/agents.md`, A10), any such rule (or unreadable rules directory/file)
-/// refuses Codex in read-only mode until the user removes it or opts in with
-/// `--writable`.
+/// Returns project directories from `start` up to the first ancestor holding
+/// `.git` (or only `start` if no `.git` marker is found).
+pub fn codex_project_dirs(start: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    let mut cur = Some(start);
+    let mut found_root = false;
+    while let Some(dir) = cur {
+        dirs.push(dir.to_path_buf());
+        if dir.join(".git").exists() {
+            found_root = true;
+            break;
+        }
+        cur = dir.parent();
+    }
+    if !found_root {
+        dirs.truncate(1);
+    }
+    dirs
+}
+
+/// Checks `$CODEX_HOME/rules/*.rules` and `/etc/codex/rules/*.rules` for any
+/// rule that allows commands outside Codex's sandbox and is not on
+/// [`CODEX_READ_ONLY_ALLOW_PREFIXES`].
 pub fn codex_rules_refusal(codex_home: &std::path::Path) -> Option<String> {
-    let rules_dir = codex_home.join("rules");
-    let entries = match std::fs::read_dir(&rules_dir) {
-        Ok(entries) => entries,
+    codex_rules_refusal_in(
+        Some(codex_home),
+        &[],
+        Some(std::path::Path::new(CODEX_SYSTEM_RULES_DIR)),
+    )
+}
+
+/// Checks user (`$CODEX_HOME/rules`), project (`<dir>/.codex/rules`), and
+/// system (`/etc/codex/rules`) rule directories strictly. Every `allow` rule
+/// (including rules that omit `decision`) must match
+/// [`CODEX_READ_ONLY_ALLOW_PREFIXES`]. Symlinks, unreadable files, and
+/// non-literal/computed statements are refused without printing rule text.
+pub fn codex_rules_refusal_in(
+    codex_home: Option<&std::path::Path>,
+    project_dirs: &[std::path::PathBuf],
+    system_rules_dir: Option<&std::path::Path>,
+) -> Option<String> {
+    let mut rules_dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(home) = codex_home {
+        rules_dirs.push(home.join("rules"));
+    }
+    for dir in project_dirs {
+        rules_dirs.push(dir.join(".codex").join("rules"));
+    }
+    if let Some(sys) = system_rules_dir {
+        rules_dirs.push(sys.to_path_buf());
+    }
+    for rules_dir in rules_dirs {
+        if let Some(reason) = check_codex_rules_dir(&rules_dir) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+fn codex_rules_remediation(is_managed: bool) -> String {
+    let cli = crate::names::CLI;
+    if is_managed {
+        format!(
+            "Run `{cli} setup permission` again, remove the rule, choose another agent (for example --agent claude), or pass --writable (MCP: writable: true) if the user explicitly agreed to write access."
+        )
+    } else {
+        "Remove the rule, choose another agent (for example --agent claude), or pass --writable (MCP: writable: true) if the user explicitly agreed to write access.".to_owned()
+    }
+}
+
+fn is_managed_codex_rules_file(path: &std::path::Path, text: Option<&str>) -> bool {
+    let managed_name = format!("{}.rules", crate::names::CLI);
+    if path.file_name().and_then(|s| s.to_str()) == Some(managed_name.as_str()) {
+        return true;
+    }
+    let header = format!("# Managed by {} setup permission", crate::names::CLI);
+    text.is_some_and(|body| body.lines().next().is_some_and(|l| l.starts_with(&header)))
+}
+
+fn check_codex_rules_dir(rules_dir: &std::path::Path) -> Option<String> {
+    let meta = match std::fs::symlink_metadata(rules_dir) {
+        Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
         Err(err) => {
             return Some(format!(
-                "--role reviewer with codex is refused: cannot inspect Codex rules folder {}: {err}. Choose another agent (for example --agent claude) or pass --writable (MCP: writable: true) if the user explicitly agreed to write access.",
-                rules_dir.display()
+                "--role reviewer with codex is refused: cannot inspect Codex rules folder {}: {err}. {}",
+                rules_dir.display(),
+                codex_rules_remediation(false)
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Some(format!(
+            "--role reviewer with codex is refused: Codex rules folder {} is a symlink and cannot be trusted as read-only. {}",
+            rules_dir.display(),
+            codex_rules_remediation(false)
+        ));
+    }
+    if !meta.is_dir() {
+        return Some(format!(
+            "--role reviewer with codex is refused: Codex rules path {} is not a directory. {}",
+            rules_dir.display(),
+            codex_rules_remediation(false)
+        ));
+    }
+    let entries = match std::fs::read_dir(rules_dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            return Some(format!(
+                "--role reviewer with codex is refused: cannot read Codex rules folder {}: {err}. {}",
+                rules_dir.display(),
+                codex_rules_remediation(false)
             ));
         }
     };
@@ -253,202 +409,341 @@ pub fn codex_rules_refusal(codex_home: &std::path::Path) -> Option<String> {
             }
             Err(err) => {
                 return Some(format!(
-                    "--role reviewer with codex is refused: cannot list Codex rules folder {}: {err}. Choose another agent (for example --agent claude) or pass --writable (MCP: writable: true) if the user explicitly agreed to write access.",
-                    rules_dir.display()
+                    "--role reviewer with codex is refused: cannot list Codex rules folder {}: {err}. {}",
+                    rules_dir.display(),
+                    codex_rules_remediation(false)
                 ));
             }
         }
     }
     paths.sort();
     for path in paths {
+        let managed_by_name = is_managed_codex_rules_file(&path, None);
+        let fmeta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) => {
+                return Some(format!(
+                    "--role reviewer with codex is refused: cannot inspect Codex rules file {}: {err}. {}",
+                    path.display(),
+                    codex_rules_remediation(managed_by_name)
+                ));
+            }
+        };
+        if fmeta.file_type().is_symlink() {
+            return Some(format!(
+                "--role reviewer with codex is refused: Codex rules file {} is a symlink and cannot be trusted as read-only. {}",
+                path.display(),
+                codex_rules_remediation(managed_by_name)
+            ));
+        }
+        if !fmeta.is_file() {
+            return Some(format!(
+                "--role reviewer with codex is refused: Codex rules path {} is not a regular file. {}",
+                path.display(),
+                codex_rules_remediation(managed_by_name)
+            ));
+        }
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(err) => {
                 return Some(format!(
-                    "--role reviewer with codex is refused: cannot read Codex rules file {}: {err}. Choose another agent (for example --agent claude) or pass --writable (MCP: writable: true) if the user explicitly agreed to write access.",
-                    path.display()
+                    "--role reviewer with codex is refused: cannot read Codex rules file {}: {err}. {}",
+                    path.display(),
+                    codex_rules_remediation(managed_by_name)
                 ));
             }
         };
-        if let Some(detail) = find_writable_codex_allow_rule(&text) {
+        let is_managed = is_managed_codex_rules_file(&path, Some(&text));
+        let blocked = count_disallowed_codex_rules(&text);
+        if blocked > 0 {
+            let noun = if blocked == 1 { "rule" } else { "rules" };
             return Some(format!(
-                "--role reviewer with codex is refused: Codex rules file {} contains an allow rule ({detail}) that runs outside the sandbox, and Codex has no flag to skip rule files (docs/agents.md). Remove the writable allow rule, choose another agent (for example --agent claude), or pass --writable (MCP: writable: true) if the user explicitly agreed to write access.",
-                path.display()
+                "--role reviewer with codex is refused: Codex rules file {} has {blocked} {noun} not allowed for a read-only reviewer (an allow rule in Codex runs outside the sandbox, and Codex has no flag to skip rule files; docs/agents.md). {}",
+                path.display(),
+                codex_rules_remediation(is_managed)
             ));
         }
     }
     None
 }
 
-fn find_writable_codex_allow_rule(text: &str) -> Option<String> {
-    // Strip `#` comments outside quotes so commented examples do not block.
-    let mut stripped = String::with_capacity(text.len());
-    for line in text.lines() {
-        let mut in_quote: Option<char> = None;
-        let mut escaped = false;
-        for ch in line.chars() {
-            match in_quote {
-                Some(q) => {
-                    stripped.push(ch);
-                    if escaped {
-                        escaped = false;
-                    } else if ch == '\\' {
-                        escaped = true;
-                    } else if ch == q {
-                        in_quote = None;
-                    }
-                }
-                None => {
-                    if ch == '#' {
-                        break;
-                    }
-                    if ch == '"' || ch == '\'' {
-                        in_quote = Some(ch);
-                    }
-                    stripped.push(ch);
-                }
-            }
-        }
-        stripped.push('\n');
-    }
-
-    let mut rest = stripped.as_str();
-    while let Some(idx) = rest.find("prefix_rule") {
-        let after = rest[idx + "prefix_rule".len()..].trim_start();
-        let Some(body_start) = after.strip_prefix('(') else {
-            rest = &rest[idx + "prefix_rule".len()..];
-            continue;
-        };
-        let mut depth = 1usize;
-        let mut in_quote: Option<char> = None;
-        let mut escaped = false;
-        let mut end = None;
-        for (off, ch) in body_start.char_indices() {
-            match in_quote {
-                Some(q) => {
-                    if escaped {
-                        escaped = false;
-                    } else if ch == '\\' {
-                        escaped = true;
-                    } else if ch == q {
-                        in_quote = None;
-                    }
-                }
-                None => match ch {
-                    '"' | '\'' => in_quote = Some(ch),
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = Some(off);
-                            break;
-                        }
-                    }
-                    _ => {}
-                },
-            }
-        }
-        let Some(end) = end else {
-            return Some("unterminated prefix_rule".to_owned());
-        };
-        let call = &body_start[..end];
-        let decision = extract_rule_string(call, "decision");
-        if matches!(decision.as_deref(), Some("prompt") | Some("forbidden")) {
-            rest = &body_start[end + 1..];
-            continue;
-        }
-        // Treat explicit `allow` or any unrecognized/missing decision as unsafe.
-        if decision.as_deref() != Some("allow") {
-            return Some("unrecognized decision in prefix_rule".to_owned());
-        }
-        let Some(tokens) = extract_rule_pattern(call) else {
-            return Some("unparseable pattern in allow rule".to_owned());
-        };
-        if !is_safe_read_only_codex_prefix(&tokens) {
-            return Some(format!("pattern = {tokens:?}"));
-        }
-        rest = &body_start[end + 1..];
-    }
-    None
-}
-
-fn extract_rule_string(call: &str, key: &str) -> Option<String> {
-    let idx = call.find(key)?;
-    let after = call[idx + key.len()..].trim_start();
-    let after = after.strip_prefix('=')?.trim_start();
-    let quote = after.chars().next().filter(|&c| c == '"' || c == '\'')?;
-    let chars = after[quote.len_utf8()..].chars();
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in chars {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == quote {
-            return Some(out);
-        } else {
-            out.push(ch);
-        }
-    }
-    None
-}
-
-fn extract_rule_pattern(call: &str) -> Option<Vec<String>> {
-    let idx = call.find("pattern")?;
-    let after = call[idx + "pattern".len()..].trim_start();
-    let after = after.strip_prefix('=')?.trim_start();
-    let inner = after.strip_prefix('[')?;
-    let mut tokens = Vec::new();
-    let mut chars = inner.chars().peekable();
+/// Strictly parses a Codex `.rules` file accepting only comments, blank lines,
+/// and whole literal `prefix_rule(...)` calls. Returns the count of rules
+/// that are not on [`CODEX_READ_ONLY_ALLOW_PREFIXES`] (including omitted
+/// `decision`, which defaults to `"allow"`) or unparseable/computed constructs.
+/// Never returns rule text.
+fn count_disallowed_codex_rules(text: &str) -> usize {
+    let input = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut p = RulesParser { s: input, pos: 0 };
+    let mut blocked = 0usize;
     loop {
-        while matches!(chars.peek(), Some(' ' | '\t' | '\n' | '\r' | ',')) {
-            chars.next();
+        p.skip_ws_and_comments();
+        if p.eof() {
+            break;
         }
-        match chars.peek() {
-            Some(']') => return (!tokens.is_empty()).then_some(tokens),
-            Some('"' | '\'') => {
-                let quote = chars.next().unwrap();
-                let mut tok = String::new();
-                let mut escaped = false;
-                let mut closed = false;
-                for ch in chars.by_ref() {
-                    if escaped {
-                        tok.push(ch);
-                        escaped = false;
-                    } else if ch == '\\' {
-                        escaped = true;
-                    } else if ch == quote {
-                        closed = true;
-                        break;
+        let Some(ident) = p.parse_ident() else {
+            return blocked + 1;
+        };
+        if ident != "prefix_rule" {
+            return blocked + 1;
+        }
+        p.skip_ws_and_comments();
+        if !p.consume_char('(') {
+            return blocked + 1;
+        }
+        match p.parse_prefix_rule_args() {
+            Ok(Some(rule)) => {
+                let allows = matches!(rule.decision.as_deref(), None | Some("allow"));
+                if allows {
+                    if !is_safe_read_only_codex_prefix(&rule.pattern) {
+                        blocked += 1;
+                    }
+                } else if !matches!(rule.decision.as_deref(), Some("prompt") | Some("forbidden")) {
+                    blocked += 1;
+                }
+            }
+            Ok(None) | Err(()) => return blocked + 1,
+        }
+        p.skip_ws_and_comments();
+        let _ = p.consume_char(';');
+    }
+    blocked
+}
+
+struct ParsedPrefixRule {
+    pattern: Vec<String>,
+    decision: Option<String>,
+}
+
+struct RulesParser<'a> {
+    s: &'a str,
+    pos: usize,
+}
+
+impl<'a> RulesParser<'a> {
+    fn rest(&self) -> &'a str {
+        &self.s[self.pos..]
+    }
+
+    fn eof(&self) -> bool {
+        self.pos >= self.s.len()
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn consume_char(&mut self, expected: char) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += expected.len_utf8();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        loop {
+            match self.peek() {
+                Some(ch) if ch.is_whitespace() => {
+                    self.pos += ch.len_utf8();
+                }
+                Some('#') => {
+                    if let Some(nl) = self.rest().find('\n') {
+                        self.pos += nl + 1;
                     } else {
-                        tok.push(ch);
+                        self.pos = self.s.len();
                     }
                 }
-                if !closed {
-                    return None;
-                }
-                tokens.push(tok);
+                _ => break,
             }
-            _ => return None,
+        }
+    }
+
+    fn parse_ident(&mut self) -> Option<&'a str> {
+        let start = self.pos;
+        let mut chars = self.rest().char_indices();
+        let (_, first) = chars.next()?;
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return None;
+        }
+        let mut end = first.len_utf8();
+        for (idx, ch) in chars {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                end = idx + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        self.pos = start + end;
+        Some(&self.s[start..self.pos])
+    }
+
+    fn parse_string_literal(&mut self) -> Result<String, ()> {
+        let quote = self.peek().filter(|&c| c == '"' || c == '\'').ok_or(())?;
+        // Reject triple-quoted strings to keep parsing simple and strict.
+        if self
+            .rest()
+            .starts_with(if quote == '"' { "\"\"\"" } else { "'''" })
+        {
+            return Err(());
+        }
+        self.pos += quote.len_utf8();
+        let mut out = String::new();
+        let mut escaped = false;
+        while let Some(ch) = self.peek() {
+            self.pos += ch.len_utf8();
+            if escaped {
+                let mapped = match ch {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    '\\' => '\\',
+                    '"' => '"',
+                    '\'' => '\'',
+                    _ => return Err(()),
+                };
+                out.push(mapped);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                return Ok(out);
+            } else if ch == '\n' || ch == '\r' {
+                return Err(());
+            } else {
+                out.push(ch);
+            }
+        }
+        Err(())
+    }
+
+    fn parse_string_list(&mut self) -> Result<Vec<String>, ()> {
+        if !self.consume_char('[') {
+            return Err(());
+        }
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            if self.consume_char(']') {
+                return Ok(items);
+            }
+            items.push(self.parse_string_literal()?);
+            self.skip_ws_and_comments();
+            if self.consume_char(',') {
+                continue;
+            }
+            if self.consume_char(']') {
+                return Ok(items);
+            }
+            return Err(());
+        }
+    }
+
+    fn skip_example_list(&mut self) -> Result<(), ()> {
+        if !self.consume_char('[') {
+            return Err(());
+        }
+        loop {
+            self.skip_ws_and_comments();
+            if self.consume_char(']') {
+                return Ok(());
+            }
+            if self.peek() == Some('[') {
+                let _ = self.parse_string_list()?;
+            } else {
+                let _ = self.parse_string_literal()?;
+            }
+            self.skip_ws_and_comments();
+            if self.consume_char(',') {
+                continue;
+            }
+            if self.consume_char(']') {
+                return Ok(());
+            }
+            return Err(());
+        }
+    }
+
+    fn parse_prefix_rule_args(&mut self) -> Result<Option<ParsedPrefixRule>, ()> {
+        let mut pattern: Option<Vec<String>> = None;
+        let mut decision: Option<String> = None;
+        let mut seen_justification = false;
+        let mut seen_match = false;
+        let mut seen_not_match = false;
+        loop {
+            self.skip_ws_and_comments();
+            if self.consume_char(')') {
+                let Some(pattern) = pattern.filter(|v| !v.is_empty()) else {
+                    return Ok(None);
+                };
+                return Ok(Some(ParsedPrefixRule { pattern, decision }));
+            }
+            let key = self.parse_ident().ok_or(())?;
+            self.skip_ws_and_comments();
+            if !self.consume_char('=') {
+                return Err(());
+            }
+            self.skip_ws_and_comments();
+            match key {
+                "pattern" => {
+                    if pattern.is_some() {
+                        return Err(());
+                    }
+                    pattern = Some(self.parse_string_list()?);
+                }
+                "decision" => {
+                    if decision.is_some() {
+                        return Err(());
+                    }
+                    decision = Some(self.parse_string_literal()?);
+                }
+                "justification" => {
+                    if seen_justification {
+                        return Err(());
+                    }
+                    let _ = self.parse_string_literal()?;
+                    seen_justification = true;
+                }
+                "match" => {
+                    if seen_match {
+                        return Err(());
+                    }
+                    self.skip_example_list()?;
+                    seen_match = true;
+                }
+                "not_match" => {
+                    if seen_not_match {
+                        return Err(());
+                    }
+                    self.skip_example_list()?;
+                    seen_not_match = true;
+                }
+                _ => return Err(()),
+            }
+            self.skip_ws_and_comments();
+            if self.consume_char(',') {
+                continue;
+            }
+            if self.consume_char(')') {
+                let Some(pattern) = pattern.filter(|v| !v.is_empty()) else {
+                    return Ok(None);
+                };
+                return Ok(Some(ParsedPrefixRule { pattern, decision }));
+            }
+            return Err(());
         }
     }
 }
 
 fn is_safe_read_only_codex_prefix(tokens: &[String]) -> bool {
-    let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
-    match refs.as_slice() {
-        ["git", "status" | "diff" | "log" | "show" | "rev-parse"]
-        | ["gh", "pr", "view" | "diff" | "checks" | "list"]
-        | ["gh", "issue", "view" | "list"] => true,
-        [cli, "ask"]
-        | [cli, "msg", "send" | "queue" | "next" | "history" | "withdraw"]
-        | [cli, "tab", "list" | "status" | "read"]
-        | [cli, "ws", "list" | "discover"]
-        | [cli, "profile", "current" | "roles"] => *cli == crate::names::CLI,
-        _ => false,
-    }
+    CODEX_READ_ONLY_ALLOW_PREFIXES.iter().any(|allowed| {
+        allowed.len() == tokens.len()
+            && allowed
+                .iter()
+                .zip(tokens.iter())
+                .all(|(a, b)| *a == b.as_str())
+    })
 }
 
 /// Builds the measured Claude Code read-only `--settings` JSON object (#515).

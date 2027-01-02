@@ -429,6 +429,7 @@ fn check_agent_options(
     writable: bool,
     prompt: Option<&str>,
     catalog_env: &crate::agent_catalog::Env,
+    project_root: Option<&Path>,
 ) -> Result<(Vec<String>, Option<bool>), String> {
     let agent = selection.agent;
     let read_only = match selection.role {
@@ -441,10 +442,16 @@ fn check_agent_options(
         }
     };
     if read_only == Some(true) && agent == Agent::Codex {
-        if let Some(codex_home) = codex_home_for_check(&catalog_env.extra_env) {
-            if let Some(reason) = crate::roles::codex_rules_refusal(&codex_home) {
-                return Err(reason);
-            }
+        let codex_home = codex_home_for_check(&catalog_env.extra_env);
+        let project_dirs = project_root
+            .map(crate::roles::codex_project_dirs)
+            .unwrap_or_default();
+        if let Some(reason) = crate::roles::codex_rules_refusal_in(
+            codex_home.as_deref(),
+            &project_dirs,
+            Some(Path::new(crate::roles::CODEX_SYSTEM_RULES_DIR)),
+        ) {
+            return Err(reason);
         }
     }
     let validation = crate::agent_catalog::validate(
@@ -514,12 +521,14 @@ fn check(
 ) -> Result<Checked, String> {
     let branch = request.branch.as_deref().unwrap_or(&request.name);
     let refused = || format!("{branch:?} is not a valid branch name.");
+    let project_root = std::env::current_dir().ok();
     let (warnings, read_only) = check_agent_options(
         &selection,
         None,
         request.writable,
         prompt.as_deref(),
         catalog_env,
+        project_root.as_deref(),
     )?;
     let valid = Command::new("git")
         .args(["check-ref-format", &format!("refs/heads/{branch}")])
@@ -1637,6 +1646,7 @@ pub(crate) fn start_in_folder(
             request.writable,
             prompt.as_deref(),
             &env.catalog,
+            local_cwd.as_deref(),
         )?;
         (selection, prompt, warnings, local_cwd, read_only)
     };
