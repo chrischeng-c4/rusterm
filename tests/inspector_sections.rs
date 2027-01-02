@@ -363,21 +363,28 @@ fn sections_replace_page_bar_and_fold_with_mouse_and_keyboard() {
         assert!(!has(&h, old), "old page bar id {old} must not exist");
     }
 
-    // Default state: Overview unfolded, Processes and Questions folded.
+    // Default state: Overview unfolded, Processes, Questions and Messages folded.
     assert_eq!(role_of(&h, "inspector-section-overview"), Role::Button);
     assert_eq!(role_of(&h, "inspector-section-processes"), Role::Button);
     assert_eq!(role_of(&h, "inspector-section-questions"), Role::Button);
+    assert_eq!(role_of(&h, "inspector-section-messages"), Role::Button);
     assert_eq!(expanded_of(&h, "inspector-section-overview"), Some(true));
     assert_eq!(expanded_of(&h, "inspector-section-processes"), Some(false));
     assert_eq!(expanded_of(&h, "inspector-section-questions"), Some(false));
+    assert_eq!(expanded_of(&h, "inspector-section-messages"), Some(false));
     assert!(!has(&h, "inspector-processes"));
     assert!(!has(&h, "inspector-questions"));
+    assert!(!has(&h, "inspector-messages"));
 
-    // Order top to bottom: Overview < Processes < Questions.
+    // Order top to bottom: Overview < Processes < Questions < Messages.
     let oy = y_of(&h, "inspector-section-overview");
     let py = y_of(&h, "inspector-section-processes");
     let qy = y_of(&h, "inspector-section-questions");
-    assert!(oy < py && py < qy, "expected {oy} < {py} < {qy}");
+    let my = y_of(&h, "inspector-section-messages");
+    assert!(
+        oy < py && py < qy && qy < my,
+        "expected {oy} < {py} < {qy} < {my}"
+    );
 
     // Fold and unfold with mouse press.
     press(&mut h, "inspector-section-processes");
@@ -544,6 +551,7 @@ fn section_folding_is_restored_on_daemon_reattach_path() {
     assert_eq!(expanded_of(&h2, "inspector-section-overview"), Some(false));
     assert_eq!(expanded_of(&h2, "inspector-section-processes"), Some(true));
     assert_eq!(expanded_of(&h2, "inspector-section-questions"), Some(false));
+    assert_eq!(expanded_of(&h2, "inspector-section-messages"), Some(false));
 
     assert!(!h2.runtime_mut().request_close().expect("close 2"));
     h2.draw();

@@ -268,7 +268,7 @@ pub(crate) struct Held {
 pub(crate) enum History {
     Has(u64),
     /// Only a text that was not sent is put there.
-    IfItFails(MsgRecord),
+    IfItFails(Box<MsgRecord>),
 }
 
 enum Now {
@@ -638,7 +638,7 @@ impl Rusterm {
                             Now::AgentDoesNotReport(p) => does_not_report(held.target.or(p)),
                             _ => refusal_why,
                         };
-                        self.text_is_done(&tab_id, held.history, Some(text_why));
+                        self.text_is_done(&tab_id, held.history, Some(text_why), false);
                     }
                 }
                 // The entry stays, so that later texts are refused.
@@ -659,6 +659,7 @@ impl Rusterm {
                             &tab_id,
                             held.history,
                             Some(not_ready_in_time(held.target.or(program))),
+                            false,
                         );
                     }
                 }
@@ -686,13 +687,13 @@ impl Rusterm {
         let held = awaits.texts.remove(0);
         let Some(program) = program else {
             let why = ended(held.target.or(expected).or(awaits.target));
-            self.text_is_done(tab_id, held.history, Some(why));
+            self.text_is_done(tab_id, held.history, Some(why), false);
             return;
         };
         if let Some(target) = held.target.filter(|&target| target != program) {
             // Keep `typing` empty so any later text is still checked against
             // its own pinned target.
-            self.text_is_done(tab_id, held.history, Some(changed_program(target)));
+            self.text_is_done(tab_id, held.history, Some(changed_program(target)), false);
             return;
         }
         let until = awaits.until;
@@ -755,7 +756,7 @@ impl Rusterm {
             Ok(_) => awaits.typing = Some(held.history),
             Err(error) => {
                 let why = format!("cannot start a thread: {error}");
-                self.text_is_done(tab_id, held.history, Some(&why));
+                self.text_is_done(tab_id, held.history, Some(&why), false);
             }
         }
     }
@@ -771,7 +772,9 @@ impl Rusterm {
         if let Some(history) = typing {
             let sent = answer["status"] == "delivered";
             let why = answer["reason"].as_str().unwrap_or("no reason is known");
-            self.text_is_done(tab_id, history, (!sent).then_some(why));
+            let outcome_unknown = !sent
+                && answer.get("outcome").and_then(serde_json::Value::as_str) == Some("unknown");
+            self.text_is_done(tab_id, history, (!sent).then_some(why), outcome_unknown);
         }
         if stop_rest {
             let rest = self
@@ -780,7 +783,7 @@ impl Rusterm {
                 .map(|a| std::mem::take(&mut a.texts))
                 .unwrap_or_default();
             for held in rest {
-                self.text_is_done(tab_id, held.history, Some(NOT_SHOWN_DROPPED));
+                self.text_is_done(tab_id, held.history, Some(NOT_SHOWN_DROPPED), false);
             }
         }
     }
@@ -807,20 +810,27 @@ impl Rusterm {
     }
 
     /// `why` it was not sent. The log does not get the text.
-    fn text_is_done(&self, tab_id: &str, history: History, why: Option<&str>) {
+    fn text_is_done(
+        &self,
+        tab_id: &str,
+        history: History,
+        why: Option<&str>,
+        outcome_unknown: bool,
+    ) {
         if let Some(why) = why {
             eprintln!("{CLI}: a text for the tab {tab_id} was not sent: {why}");
         }
         let place = self.place_of(tab_id);
         let number = place.and_then(|place| self.tab_at(place).live);
         match (history, why) {
-            (History::Has(id), why) => settle_message(id, number, why),
+            (History::Has(id), why) => settle_message(id, number, why, outcome_unknown),
             (History::IfItFails(record), Some(why)) => {
                 keep_message(MsgRecord {
                     to_session_id: number.or(record.to_session_id),
                     status: "failed".to_owned(),
                     reason: Some(why.to_owned()),
-                    ..record
+                    outcome_unknown,
+                    ..*record
                 });
             }
             (History::IfItFails(_), None) => {}
@@ -942,18 +952,22 @@ pub(crate) mod tests {
         let (_window, state, sessions, id) = after_an_earlier_claude("refused");
         // Only a text that was not sent gets into the history.
         let waited = Held {
-            history: History::IfItFails(MsgRecord {
+            history: History::IfItFails(Box::new(MsgRecord {
                 profile_id: String::new(),
                 id: 0,
                 from_session_id: None,
+                from_tab_id: None,
                 from_label: String::new(),
                 tab_id: id.clone(),
                 to_session_id: None,
+                to_name: None,
                 workspace: String::new(),
                 message: id.clone(),
                 status: String::new(),
                 reason: None,
-            }),
+                outcome_unknown: false,
+                sent_at_ms: 0,
+            })),
             ..held(0)
         };
         state.1.update(|h| {
@@ -1280,13 +1294,17 @@ while (1) {{
             profile_id: String::new(),
             id: assigned,
             from_session_id: None,
+            from_tab_id: None,
             from_label: "tester".into(),
             tab_id: tab_id.to_owned(),
             to_session_id: None,
+            to_name: None,
             workspace: "home".into(),
             message: text.to_owned(),
             status: "starting".into(),
             reason: None,
+            outcome_unknown: false,
+            sent_at_ms: 0,
         });
         assigned
     }
@@ -2680,6 +2698,91 @@ while (1) {{
             !log.exists(),
             "held Enter submitted the unconfirmed cut-box draft"
         );
+    }
+
+    #[test]
+    fn heard_of_text_keeps_unknown_outcome_for_both_history_paths() {
+        let _home = Home::new();
+        let tab_id = "held-unknown-outcome-tab";
+        let mut s = crate::resume_guard::tests::tab(None, None);
+        s.tab_id = tab_id.to_owned();
+        let mut rusterm = crate::resume_guard::tests::rusterm(vec![s]);
+
+        // Path A: History::Has(id) with outcome: "unknown".
+        let id_unknown = record_msg(0, tab_id, "maybe-arrived");
+        rusterm.await_claude(tab_id);
+        rusterm.awaited.get_mut(tab_id).unwrap().typing = Some(History::Has(id_unknown));
+        let unknown_answer = serde_json::json!({
+            "status": "failed",
+            "reason": "connection broke mid-paste",
+            "outcome": "unknown",
+        });
+        rusterm.heard_of_text(tab_id, &unknown_answer, false);
+        {
+            let hub = crate::msg_hub().lock().unwrap();
+            let rec = hub
+                .history
+                .iter()
+                .find(|r| r.id == id_unknown)
+                .expect("record has");
+            assert_eq!(rec.status, "failed");
+            assert!(
+                rec.outcome_unknown,
+                "History::Has must preserve outcome: unknown"
+            );
+        }
+
+        // Path B: History::IfItFails(record) with outcome: "unknown".
+        let marker = "held-if-it-fails-unknown-marker";
+        let rec = MsgRecord {
+            profile_id: String::new(),
+            id: 0,
+            from_session_id: None,
+            from_tab_id: None,
+            from_label: "cli".into(),
+            tab_id: tab_id.to_owned(),
+            to_session_id: None,
+            to_name: None,
+            workspace: "home".into(),
+            message: marker.to_owned(),
+            status: String::new(),
+            reason: None,
+            outcome_unknown: false,
+            sent_at_ms: 0,
+        };
+        rusterm.await_claude(tab_id);
+        rusterm.awaited.get_mut(tab_id).unwrap().typing = Some(History::IfItFails(Box::new(rec)));
+        rusterm.heard_of_text(tab_id, &unknown_answer, false);
+        {
+            let hub = crate::msg_hub().lock().unwrap();
+            let rec = hub
+                .history
+                .iter()
+                .find(|r| r.message == marker)
+                .expect("record if_it_fails");
+            assert_eq!(rec.status, "failed");
+            assert!(
+                rec.outcome_unknown,
+                "History::IfItFails must preserve outcome: unknown"
+            );
+        }
+
+        // Known failure (no outcome: "unknown") stays false.
+        let id_known = record_msg(0, tab_id, "definitely-not-sent");
+        rusterm.await_claude(tab_id);
+        rusterm.awaited.get_mut(tab_id).unwrap().typing = Some(History::Has(id_known));
+        rusterm.heard_of_text(
+            tab_id,
+            &serde_json::json!({ "status": "failed", "reason": "tab closed" }),
+            false,
+        );
+        let hub = crate::msg_hub().lock().unwrap();
+        let rec = hub
+            .history
+            .iter()
+            .find(|r| r.id == id_known)
+            .expect("record known");
+        assert!(!rec.outcome_unknown);
     }
 
     fn pump_until_tab(

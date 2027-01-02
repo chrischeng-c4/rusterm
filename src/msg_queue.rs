@@ -1579,13 +1579,6 @@ impl MsgQueue {
         self.tabs.get(tab_id).map_or(0, |q| q.messages.len())
     }
 
-    pub(crate) fn oldest_queued_at_ms(&self, tab_id: &str) -> Option<u64> {
-        self.tabs
-            .get(tab_id)
-            .and_then(|q| q.messages.front())
-            .map(|m| m.queued_at_ms)
-    }
-
     pub(crate) fn tab_ids(&self) -> Vec<String> {
         self.tabs.keys().cloned().collect()
     }
@@ -2638,7 +2631,13 @@ impl Rusterm {
                 } => {
                     self.msg_queue.turn_over_cache.remove(tab_id);
                     self.msg_queue.watch_gens.remove(tab_id);
-                    settle_message_status(msg.id, to_session_id, "failed", Some(&reason));
+                    crate::settle_message_outcome(
+                        msg.id,
+                        to_session_id,
+                        "failed",
+                        Some(&reason),
+                        true,
+                    );
                     if let Some(reply) = msg.direct_reply {
                         let mut reply_json = reply_json;
                         reply_json["outcome"] = serde_json::json!(Outcome::Unknown);

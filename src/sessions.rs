@@ -1766,6 +1766,13 @@ impl Sessions {
         }
     }
 
+    /// Scrolls node `id` into view across every enclosing scroll container.
+    pub fn reveal_node_in_all(&self, id: &str) {
+        if let Some(queue) = &*self.queue.borrow() {
+            queue.reveal_in_all_scroll_ancestors(id);
+        }
+    }
+
     /// Scrolls `container` so `child` is brought into view.
     pub fn scroll_to_child_top(&self, container: &str, child: &str) {
         if let Some(queue) = &*self.queue.borrow() {

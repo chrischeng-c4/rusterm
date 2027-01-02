@@ -42,15 +42,12 @@ const PADDING: f32 = 16.;
 pub(crate) const CONTENT: f32 = WIDTH - 2. * 8. - 2. * 10.;
 /// The width inside the Inspector header / status line.
 const STATUS_CONTENT: f32 = WIDTH - 2. * PADDING;
-/// Minimum comfortable height for a pinned `Questions` section card when
-/// keeping the outer column non-scrolling.
-const MIN_PINNED_Q_HEIGHT: f32 = 250.;
-/// Height of top bar + tab bar + bottom shortcut bar + gap.
-const WINDOW_CHROME_HEIGHT: f32 = 48. + 40. + 32. + 4.;
 /// Outer horizontal/bottom padding of the sections column (`inspector-539.html`).
 const SECTIONS_PAD: f32 = 8.;
 /// Vertical gap between section cards (`inspector-539.html`).
 const SECTIONS_GAP: f32 = 6.;
+/// Vertical gap between items inside `#inspector-questions`.
+const QUESTIONS_GAP: f32 = 10.;
 /// Between the icon, the title and the close button.
 const HEADER_GAP: f32 = 10.;
 /// The space between the terminal and the panel.
@@ -895,6 +892,237 @@ fn auto_ask(app: &Rusterm, state: Shared, ui: &Ui) -> V {
     group("", Style::row(), [pill, spacer()])
 }
 
+/// Measured layout heights for the pinned `Questions` card, populated from
+/// `Setup::node_geometry_changed` so fixed parts are never guessed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct AskLayoutMetrics {
+    /// Viewport height of `#inspector-scroll`.
+    pub scroll_height: Option<f32>,
+    /// Window height at the moment `scroll_height` was measured, used to adjust
+    /// `scroll_height` immediately on the first frame after a resize.
+    pub scroll_window_h: Option<f32>,
+    /// Height of `#ask-panel-top` (header, optional forward row/bar, step pills, stop bar).
+    pub top_height: Option<f32>,
+    /// Height of `#ask-panel-bottom` (buttons and shortcuts; absent during stop confirm).
+    pub bottom_height: Option<f32>,
+    /// Height of `#ask-extras` (optional notice/return/forwarded/outcome cards above the panel).
+    pub extras_height: Option<f32>,
+    /// Height of `#ask-question-head` (prompt, hint, optional notice).
+    pub q_head_height: Option<f32>,
+    /// Height of `#ask-option-0` on a question step.
+    pub option_first_height: Option<f32>,
+    /// Height of `#ask-row-0` on the review step.
+    pub review_first_height: Option<f32>,
+}
+
+/// Minimum scrolling body height when clamping a long question/option inside a
+/// window that fits the card's fixed parts: one question line, the gap, and one
+/// minimum-height option row.
+const MIN_FLOOR_BODY_H: f32 =
+    20. + crate::ask::panel::BODY_PARTS_GAP + crate::ask::panel::OPTION_MIN_HEIGHT;
+
+/// Sizing mode computed for a pinned `Questions` section card from measured layout heights.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PinnedCardLayout {
+    /// Measurements are not yet available: lay out naturally so nothing clips or scrolls.
+    Natural,
+    /// Window fits the card minimum and every folded header below: grow to fill remaining space.
+    Grow { min_card_h: f32, min_body_h: f32 },
+    /// Window is tight or another section is open: reserve at least `min_card_h` and scroll outer column as needed.
+    Fixed { card_h: f32, min_body_h: f32 },
+}
+
+/// Pure rule for sizing a pinned `Questions` card:
+/// 1. When the window fits the fixed parts, full prompt/first-item minimum, and every
+///    folded heading below, the card grows to fill the space above those headings.
+/// 2. When it fits fixed parts + full minimum but fewer folded headings, reserve only
+///    the folded headings that fit and let the outer column scroll for the rest.
+/// 3. When long question/option text exceeds the window but the fixed parts plus a
+///    minimal scrolling body still fit inside `avail_inner`, keep the card inside the
+///    window so all buttons stay visible while `ask-scroll` scrolls the long text.
+/// 4. When even fixed parts plus that minimal body cannot fit (e.g. a very short
+///    window with a 4-line title and step pills), reserve the full card minimum and
+///    let the outer column scroll so every part can be reached.
+pub(crate) fn compute_pinned_card_layout(
+    scroll_height: f32,
+    fixed_h: f32,
+    raw_min_body_h: f32,
+    below_count: usize,
+    other_open: bool,
+) -> PinnedCardLayout {
+    let avail_inner = (scroll_height - SECTIONS_PAD).max(0.);
+    let folded_h = below_count as f32 * process_page::FOLDED_SLOT_HEIGHT;
+    let full_min_card_h = fixed_h + raw_min_body_h;
+    let floor_body_h = raw_min_body_h.min(MIN_FLOOR_BODY_H);
+    let room_for_body = avail_inner - fixed_h;
+    if !other_open && avail_inner >= full_min_card_h + folded_h {
+        PinnedCardLayout::Grow {
+            min_card_h: full_min_card_h,
+            min_body_h: raw_min_body_h,
+        }
+    } else if !other_open && avail_inner >= full_min_card_h {
+        let remaining = avail_inner - full_min_card_h;
+        let fit_folded =
+            ((remaining / process_page::FOLDED_SLOT_HEIGHT).floor() as usize).min(below_count);
+        let card_h = (avail_inner - fit_folded as f32 * process_page::FOLDED_SLOT_HEIGHT)
+            .max(full_min_card_h);
+        PinnedCardLayout::Fixed {
+            card_h,
+            min_body_h: raw_min_body_h,
+        }
+    } else if other_open && avail_inner >= full_min_card_h {
+        PinnedCardLayout::Fixed {
+            card_h: full_min_card_h,
+            min_body_h: raw_min_body_h,
+        }
+    } else if room_for_body >= floor_body_h {
+        PinnedCardLayout::Fixed {
+            card_h: avail_inner,
+            min_body_h: room_for_body,
+        }
+    } else {
+        PinnedCardLayout::Fixed {
+            card_h: full_min_card_h,
+            min_body_h: raw_min_body_h,
+        }
+    }
+}
+
+fn update_metric(slot: &mut Option<f32>, height: f32) -> bool {
+    let value = height.max(0.);
+    if slot.is_some_and(|prev| (prev - value).abs() <= 0.25) {
+        return false;
+    }
+    *slot = Some(value);
+    true
+}
+
+/// Updates `ask_layout` from a `Setup::node_geometry_changed` callback.
+/// Returns `Some(needs_rebuild)` for inspector/ask nodes, or `None` for other IDs.
+pub(crate) fn geometry_changed(
+    (state, set_state): Shared,
+    id: &str,
+    geo: surface_app::NodeGeometry,
+) -> Option<bool> {
+    let h = geo.bounds.height;
+    let should_update = state.with(|rusterm| {
+        let m = &rusterm.ask_layout;
+        let current = match id {
+            "inspector-scroll" => m.scroll_height,
+            "ask-panel-top" => m.top_height,
+            "ask-panel-bottom" => m.bottom_height,
+            "ask-extras" => m.extras_height,
+            "ask-question-head" => m.q_head_height,
+            "ask-option-0" => m.option_first_height,
+            "ask-row-0" => m.review_first_height,
+            _ => return None,
+        };
+        let win_changed = id == "inspector-scroll"
+            && m.scroll_window_h
+                .is_none_or(|prev| (prev - rusterm.window.1).abs() > 0.25);
+        Some(win_changed || current.is_none_or(|prev| (prev - h.max(0.)).abs() > 0.25))
+    })?;
+
+    if !should_update {
+        return Some(false);
+    }
+
+    let mut changed = false;
+    set_state.update(|rusterm| {
+        let win_h = rusterm.window.1;
+        let m = &mut rusterm.ask_layout;
+        changed = match id {
+            "inspector-scroll" => {
+                let h_changed = update_metric(&mut m.scroll_height, h);
+                let w_changed = update_metric(&mut m.scroll_window_h, win_h);
+                h_changed || w_changed
+            }
+            "ask-panel-top" => update_metric(&mut m.top_height, h),
+            "ask-panel-bottom" => update_metric(&mut m.bottom_height, h),
+            "ask-extras" => update_metric(&mut m.extras_height, h),
+            "ask-question-head" => update_metric(&mut m.q_head_height, h),
+            "ask-option-0" => update_metric(&mut m.option_first_height, h),
+            "ask-row-0" => update_metric(&mut m.review_first_height, h),
+            _ => false,
+        };
+    });
+    Some(changed)
+}
+
+fn pinned_ask_layout(
+    app: &Rusterm,
+    session: &Session,
+    below_count: usize,
+    other_open: bool,
+) -> PinnedCardLayout {
+    let Some(id) = session.live else {
+        return PinnedCardLayout::Natural;
+    };
+    let Some(one) = app.asks.of(id).filter(|w| !w.draft.folded) else {
+        return PinnedCardLayout::Natural;
+    };
+    let m = &app.ask_layout;
+    let Some(measured_scroll_h) = m.scroll_height else {
+        return PinnedCardLayout::Natural;
+    };
+    let scroll_h = match m.scroll_window_h {
+        Some(prev_win_h) => (measured_scroll_h + (app.window.1 - prev_win_h)).max(0.),
+        None => measured_scroll_h,
+    };
+    let Some(top_h) = m.top_height else {
+        return PinnedCardLayout::Natural;
+    };
+    let has_bottom = !one.draft.confirming_stop;
+    let bottom_h = if has_bottom {
+        let Some(h) = m.bottom_height else {
+            return PinnedCardLayout::Natural;
+        };
+        h.ceil()
+    } else {
+        0.
+    };
+    let has_extras = app.asks.notices.contains_key(&id)
+        || app.asks.returned.contains_key(&id)
+        || app.asks.forwarded_from(id).is_some()
+        || app.asks.outcome.contains_key(&id);
+    let extras_reserve = if has_extras {
+        let Some(h) = m.extras_height else {
+            return PinnedCardLayout::Natural;
+        };
+        h.ceil() + QUESTIONS_GAP
+    } else {
+        0.
+    };
+    let Some(q_head_h) = m.q_head_height else {
+        return PinnedCardLayout::Natural;
+    };
+    let count = one.questions.len();
+    let in_review = one.draft.at == count;
+    let in_ask_back = one.draft.ask_back_open && one.draft.at < count;
+    let min_body_h = if in_ask_back {
+        q_head_h.ceil()
+    } else if in_review {
+        let Some(row0_h) = m.review_first_height else {
+            return PinnedCardLayout::Natural;
+        };
+        q_head_h.ceil() + crate::ask::panel::BODY_PARTS_GAP + row0_h.ceil()
+    } else {
+        let Some(opt0_h) = m.option_first_height else {
+            return PinnedCardLayout::Natural;
+        };
+        q_head_h.ceil() + crate::ask::panel::BODY_PARTS_GAP + opt0_h.ceil()
+    };
+    let card_chrome = 2. * process_page::CARD_PINNED_BORDER
+        + process_page::HEADER_HEIGHT
+        + process_page::CARD_BODY_TOP
+        + process_page::CARD_BODY_BOTTOM;
+    let panel_gaps = crate::ask::panel::PANEL_GAP * if has_bottom { 2. } else { 1. };
+    let panel_chrome =
+        2. * crate::ask::panel::PANEL_BORDER + 2. * crate::ask::panel::PANEL_PAD + panel_gaps;
+    let fixed_h = card_chrome + extras_reserve + panel_chrome + top_h.ceil() + bottom_h;
+    compute_pinned_card_layout(scroll_h, fixed_h, min_body_h, below_count, other_open)
+}
+
 /// The Questions section body inside the Inspector (`docs/inspector-questions.md`).
 /// Mounts the live answering panel, read-only origin waiting card, and safe
 /// cancellation notice when present, or the quiet empty card otherwise.
@@ -903,31 +1131,33 @@ pub(crate) fn questions_page(
     session: &Session,
     state: Shared,
     ui: &Ui,
-    grow: bool,
+    body_min: Option<f32>,
 ) -> V {
-    let children = if let Some(ask_parts) = crate::ask::panel::view(app, session, state, ui) {
-        ask_parts
-    } else {
-        let card = part(
-            "inspector-questions-card",
-            "No waiting question",
-            Style::column()
-                .gap(6.)
-                .padding(12.)
-                .radius(12.)
-                .background(SURFACE_HIGH),
-            [
-                medium("No waiting question", 13., ON_SURFACE),
-                text(
-                    "Questions from this tab will appear here.",
-                    12.,
-                    ON_SURFACE_VARIANT,
-                ),
-            ],
-        );
-        vec![card]
-    };
-    let mut style = Style::column().gap(10.).clip(true);
+    let children =
+        if let Some(ask_parts) = crate::ask::panel::view_sized(app, session, state, ui, body_min) {
+            ask_parts
+        } else {
+            let card = part(
+                "inspector-questions-card",
+                "No waiting question",
+                Style::column()
+                    .gap(6.)
+                    .padding(12.)
+                    .radius(12.)
+                    .background(SURFACE_HIGH),
+                [
+                    medium("No waiting question", 13., ON_SURFACE),
+                    text(
+                        "Questions from this tab will appear here.",
+                        12.,
+                        ON_SURFACE_VARIANT,
+                    ),
+                ],
+            );
+            vec![card]
+        };
+    let grow = body_min.is_some();
+    let mut style = Style::column().gap(QUESTIONS_GAP).clip(true);
     style = if grow {
         style.grow(1.)
     } else {
@@ -975,8 +1205,6 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
         )],
     );
     let status = status_line(app, session);
-    let has_status = status.is_some();
-    let has_detail = session.task_message.is_some();
     let mut pane_children = vec![head];
     if let Some(status_view) = status {
         pane_children.push(group(
@@ -999,12 +1227,6 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
     let pinned_q_open = pinned
         && app.section_open(session, process_page::InspectorSection::Questions)
         && order.contains(&process_page::InspectorSection::Questions);
-    let has_live_ask = pinned_q_open
-        && (session.asking
-            || session.forwarded_waiting
-            || session
-                .live
-                .is_some_and(|id| app.asks.of(id).is_some() || app.asks.has_tab_panel(id)));
     let other_open = order
         .iter()
         .any(|s| *s != process_page::InspectorSection::Questions && app.section_open(session, *s));
@@ -1012,28 +1234,31 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
         .iter()
         .filter(|s| **s != process_page::InspectorSection::Questions)
         .count();
-    let head_h = 56.;
-    let status_h = if has_status {
-        if has_detail {
-            86.
-        } else {
-            58.
-        }
+    let pinned_layout = if pinned_q_open {
+        pinned_ask_layout(app, session, below_count, other_open)
     } else {
-        0.
+        PinnedCardLayout::Natural
     };
-    let avail = (app.window.1 - WINDOW_CHROME_HEIGHT - head_h - status_h - SECTIONS_PAD).max(0.);
-    let below_h = below_count as f32 * process_page::FOLDED_SLOT_HEIGHT;
-    let pin_fixed_layout = has_live_ask && !other_open && avail >= below_h + MIN_PINNED_Q_HEIGHT;
     let cached_procs = process_page::tab_processes(session, ui);
 
     let mut cards = Vec::with_capacity(order.len());
     for section in order {
         let open = app.section_open(session, section);
-        let is_pinned_q = section == process_page::InspectorSection::Questions && has_live_ask;
-        let grow = is_pinned_q && pin_fixed_layout;
-        let explicit_height =
-            (is_pinned_q && !pin_fixed_layout).then(|| avail.clamp(MIN_PINNED_Q_HEIGHT, 380.));
+        let is_pinned_q = section == process_page::InspectorSection::Questions && pinned_q_open;
+        let (grow, min_height, explicit_height, body_min) = if is_pinned_q {
+            match pinned_layout {
+                PinnedCardLayout::Natural => (false, 0., None, None),
+                PinnedCardLayout::Grow {
+                    min_card_h,
+                    min_body_h,
+                } => (true, min_card_h, None, Some(min_body_h)),
+                PinnedCardLayout::Fixed { card_h, min_body_h } => {
+                    (false, 0., Some(card_h), Some(min_body_h))
+                }
+            }
+        } else {
+            (false, 0., None, None)
+        };
         let body = if !open {
             None
         } else {
@@ -1042,7 +1267,6 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
                     let mut parts = Vec::new();
                     parts.extend(task(session));
                     parts.extend(subtasks(session));
-                    parts.extend(crate::msg_queue_view::section(app, session, state, ui));
                     parts.extend(crate::context_view::parts(app, session));
                     parts.extend(crate::start_claude_view::parts(app, session, state, ui));
                     parts.extend(changes(app, session));
@@ -1057,13 +1281,12 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
                     cached_procs.as_ref(),
                     process_page::now_us(),
                 )),
-                process_page::InspectorSection::Questions => Some(questions_page(
-                    app,
-                    session,
-                    state,
-                    ui,
-                    grow || explicit_height.is_some(),
-                )),
+                process_page::InspectorSection::Questions => {
+                    Some(questions_page(app, session, state, ui, body_min))
+                }
+                process_page::InspectorSection::Messages => {
+                    Some(crate::messages_view::body(app, session, state, ui))
+                }
             }
         };
         cards.push(process_page::section_card(
@@ -1075,6 +1298,7 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
                 waiting,
                 pinned,
                 grow,
+                min_height,
                 explicit_height,
                 body,
                 tab: cached_procs.as_ref(),
@@ -1090,38 +1314,22 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
         bottom: SECTIONS_PAD,
         top: 0.,
     };
-    let sections_view = if pin_fixed_layout {
-        let node = Node::new(Role::Group, "Inspector sections")
-            .id("inspector-scroll")
-            .styled(
-                Style::column()
-                    .padding_edges(pad)
-                    .gap(SECTIONS_GAP)
-                    .grow(1.)
-                    .clip(true),
-            )
-            .shrink_to_fit_width()
-            .shrink_to_fit_height();
-        View::new(node).children(cards)
-    } else {
-        let content = group(
-            "",
+    let node = Node::new(Role::Group, "Inspector sections")
+        .id("inspector-scroll")
+        .styled(
             Style::column()
                 .padding_edges(pad)
                 .gap(SECTIONS_GAP)
-                .shrink(0.),
-            cards,
-        );
-        let body = Node::new(Role::Group, "Inspector sections")
-            .id("inspector-scroll")
-            .styled(Style::column().grow(1.).clip(true))
-            .shrink_to_fit_height();
-        View::new(body)
-            .children([content])
-            .on_scroll_input(|_| None)
-            .vertical_touch_scroll()
-            .accessibility_scroll_pages()
-    };
+                .grow(1.)
+                .clip(true),
+        )
+        .shrink_to_fit_width()
+        .shrink_to_fit_height();
+    let sections_view = View::new(node)
+        .children(cards)
+        .on_scroll_input(|_| None)
+        .vertical_touch_scroll()
+        .accessibility_scroll_pages();
     pane_children.push(sections_view);
 
     let pane = Node::new(Role::Group, "Inspector")

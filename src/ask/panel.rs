@@ -24,7 +24,15 @@ use crate::view::{control, gap, group, icon_button, pad, symbol, type_style, V};
 use crate::{Rusterm, Session, Shared, Ui};
 
 /// Minimum height of each vertical option row.
-const OPTION_MIN_HEIGHT: f32 = 42.;
+pub(crate) const OPTION_MIN_HEIGHT: f32 = 42.;
+/// Border width of `#ask-panel`.
+pub(crate) const PANEL_BORDER: f32 = 1.;
+/// Inner padding of `#ask-panel`.
+pub(crate) const PANEL_PAD: f32 = 12.;
+/// Vertical gap between `#ask-panel` sections (`top`, `body`, `bottom`).
+pub(crate) const PANEL_GAP: f32 = 6.;
+/// Vertical gap between parts inside `#ask-scroll` (`head`, `choices`/`rows`).
+pub(crate) const BODY_PARTS_GAP: f32 = 8.;
 /// Comfortable reading measure for stacked long option text.
 const LONG_OPTION_MAX_WIDTH: f32 = 620.;
 /// The width of the thumb of a scroll bar.
@@ -185,6 +193,7 @@ impl Of {
             });
             if let Some(node) = node {
                 of.sessions.focus_node(&node);
+                of.sessions.reveal_node_in_all(&node);
             }
         })
     }
@@ -303,7 +312,18 @@ impl Of {
 }
 
 /// The panel of the shown tab, or what it says of its last question.
+#[cfg(test)]
 pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> Option<Vec<V>> {
+    view_sized(app, session, state, ui, None)
+}
+
+pub(crate) fn view_sized(
+    app: &Rusterm,
+    session: &Session,
+    state: Shared,
+    ui: &Ui,
+    body_min: Option<f32>,
+) -> Option<Vec<V>> {
     let id = session.live?;
     let sessions = Rc::clone(ui.as_ref()?);
     let waiting = app.asks.of(id);
@@ -319,7 +339,7 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
         step,
     };
     let terminal = crate::live::input_node(id);
-    let mut shown = Vec::new();
+    let mut extras = Vec::new();
     // What became of an earlier question stays above the next one.
     if let Some(copy) = app.asks.notices.get(&id) {
         let back = app.asks.went_back.contains(&id);
@@ -334,7 +354,7 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
             NoticeOrigin::Forwarded(Some(oid)) => app.session_display_name(oid),
             _ => None,
         };
-        shown.push(left(
+        extras.push(left(
             copy.join("\n\n"),
             back,
             locked,
@@ -344,19 +364,31 @@ pub(crate) fn view(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) -> 
         ));
     }
     if let Some(returned_msg) = app.asks.returned.get(&id) {
-        shown.push(returned_banner(returned_msg, &of));
+        extras.push(returned_banner(returned_msg, &of));
     }
     if let Some(fwd) = app.asks.forwarded_from(id) {
-        shown.push(forwarded_strip(app, fwd, &of));
+        extras.push(forwarded_strip(app, fwd, &of));
     }
     if let Some((_, outcome)) = app.asks.outcome.get(&id) {
-        shown.push(outcome_note(*outcome));
+        extras.push(outcome_note(*outcome));
+    }
+    let mut shown = Vec::new();
+    if !extras.is_empty() {
+        shown.push(
+            View::new(
+                Node::new(Role::Group, "")
+                    .id("ask-extras")
+                    .styled(Style::column().gap(10.).shrink(0.))
+                    .shrink_to_fit_width(),
+            )
+            .children(extras),
+        );
     }
     match waiting {
         Some(one) => {
             let panel = match one.draft.folded {
                 true => folded(one, &of),
-                false => open(app, session, one, &of),
+                false => open(app, session, one, &of, body_min),
             };
             let locked = app.asks.notice_locked.contains(&id);
             let held = match app.asks.notices.contains_key(&id) {
@@ -526,22 +558,50 @@ fn stack(spacing: f32, children: impl IntoIterator<Item = V>) -> V {
     .children(children)
 }
 
+fn stack_id(id: &str, spacing: f32, children: impl IntoIterator<Item = V>) -> V {
+    View::new(
+        Node::new(Role::Group, "")
+            .id(id)
+            .styled(Style::column().gap(spacing).shrink(0.))
+            .shrink_to_fit_width(),
+    )
+    .children(children)
+}
+
 /// What the panel has between its header and its buttons. It scrolls when the
-/// panel has not the height for all of it.
-fn body(one: &Waiting, parts: Vec<V>) -> V {
+/// panel has not the height for all of it. When `body_min` is `Some(min)`, the
+/// scroll viewport grows/shrinks inside the panel while refusing to shrink
+/// below `min`. When `None`, it lays out at its full natural height so the
+/// first layout pass can measure every part without clipping or scrolling.
+fn body(one: &Waiting, parts: Vec<V>, body_min: Option<f32>) -> V {
     // Each question has a scroll area of its own, so that none starts where
     // another one was left.
-    let node = Node::new(Role::Group, "The question and its answers")
-        .id(format!("ask-scroll-{}-{}", one.token, one.draft.at))
-        .persistent_scrollbar()
-        .styled(Style::column().grow(1.).clip(true))
-        .shrink_to_fit_width()
-        .shrink_to_fit_height();
+    let mut style = Style::column().clip(true);
+    let node = match body_min {
+        Some(min_h) => {
+            style = style.grow(1.);
+            style.min_height = min_h;
+            Node::new(Role::Group, "The question and its answers")
+                .id(format!("ask-scroll-{}-{}", one.token, one.draft.at))
+                .persistent_scrollbar()
+                .styled(style)
+                .shrink_to_fit_width()
+                .shrink_to_fit_height()
+        }
+        None => {
+            style = style.shrink(0.);
+            Node::new(Role::Group, "The question and its answers")
+                .id(format!("ask-scroll-{}-{}", one.token, one.draft.at))
+                .persistent_scrollbar()
+                .styled(style)
+                .shrink_to_fit_width()
+        }
+    };
     // The thumb of the scroll bar lies over what is at the right edge.
     let beside = Node::new(Role::Group, "")
         .styled(Style::row().shrink(0.))
         .shrink_to_fit_width();
-    let inside = View::new(beside).children([column(8., parts), pad(SCROLL_BAR)]);
+    let inside = View::new(beside).children([column(BODY_PARTS_GAP, parts), pad(SCROLL_BAR)]);
     View::new(node)
         .children([inside])
         .on_scroll_input(|_| None)
@@ -551,13 +611,22 @@ fn body(one: &Waiting, parts: Vec<V>) -> V {
 
 /// The panel inside the Tab Inspector. Header and footer stay fixed while
 /// only `body` scrolls.
-fn panel(name: String, parts: Vec<V>) -> V {
-    let style = frame_style(12.).gap(6.).grow(1.);
-    let node = Node::new(Role::Group, name)
-        .id("ask-panel")
-        .styled(style)
-        .shrink_to_fit_width()
-        .shrink_to_fit_height();
+fn panel(name: String, parts: Vec<V>, constrained: bool) -> V {
+    let mut style = frame_style(PANEL_PAD).gap(PANEL_GAP);
+    let node = if constrained {
+        style = style.grow(1.);
+        Node::new(Role::Group, name)
+            .id("ask-panel")
+            .styled(style)
+            .shrink_to_fit_width()
+            .shrink_to_fit_height()
+    } else {
+        style = style.shrink(0.);
+        Node::new(Role::Group, name)
+            .id("ask-panel")
+            .styled(style)
+            .shrink_to_fit_width()
+    };
     View::new(node).children(parts)
 }
 
@@ -568,7 +637,7 @@ fn row(spacing: f32, children: impl IntoIterator<Item = V>) -> V {
 fn frame_style(padding: f32) -> Style {
     Style::column()
         .background(DIALOG)
-        .border(1., OUTLINE)
+        .border(PANEL_BORDER, OUTLINE)
         .radius(14.)
         .padding(padding)
         .gap(8.)
@@ -588,7 +657,7 @@ fn ago(one: &Waiting) -> String {
     }
 }
 
-fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
+fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of, body_min: Option<f32>) -> V {
     let count = one.questions.len();
     let at = one.draft.at;
     let nav = NavCtx::for_waiting(one);
@@ -695,14 +764,14 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
             }
         }),
     );
-    let mut all = vec![group(
+    let mut top_parts = vec![group(
         "",
         Style::row().align(Align::Start).gap(6.).shrink(0.),
         head,
     )];
     if show_forward {
         let fwd_keys = of.clone();
-        all.push(row(
+        top_parts.push(row(
             8.,
             [
                 word(
@@ -785,7 +854,7 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
                 confirm_btn,
             ],
         );
-        all.push(frame(
+        top_parts.push(frame(
             Node::new(Role::Group, "Forward to console"),
             "ask-forward-bar",
             8.,
@@ -802,27 +871,33 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of) -> V {
     if count > 1 {
         let names = (0..count).map(|n| name_of(one, n, of, true));
         let style = Style::row().height(Length::Px(32.)).gap(4.).shrink(0.);
-        all.push(group("", style, names));
+        top_parts.push(group("", style, names));
     }
+    let mut all = Vec::new();
     if one.draft.confirming_stop {
-        all.push(stop_confirm_bar(one, of));
+        top_parts.push(stop_confirm_bar(one, of));
+        all.push(stack_id("ask-panel-top", PANEL_GAP, top_parts));
         let (parts, _, _) = match at == count {
             true => list(one, of),
             false => question(one, of),
         };
-        all.push(body(one, parts).without_interaction(Some("ask-stop-keep")));
+        all.push(body(one, parts, body_min).without_interaction(Some("ask-stop-keep")));
     } else if one.draft.ask_back_open && at < count {
+        all.push(stack_id("ask-panel-top", PANEL_GAP, top_parts));
         let (parts, footer, shortcuts) = ask_back_view(one, of);
-        all.extend([body(one, parts), footer, shortcuts]);
+        let bottom = stack_id("ask-panel-bottom", PANEL_GAP, [footer, shortcuts]);
+        all.extend([body(one, parts, body_min), bottom]);
     } else {
+        all.push(stack_id("ask-panel-top", PANEL_GAP, top_parts));
         let (parts, buttons, shortcuts) = match at == count {
             true => list(one, of),
             false => question(one, of),
         };
-        all.extend([body(one, parts), buttons, shortcuts]);
+        let bottom = stack_id("ask-panel-bottom", PANEL_GAP, [buttons, shortcuts]);
+        all.extend([body(one, parts, body_min), bottom]);
     }
     let name = format!("Question of the agent in {}", session.display_name());
-    panel(name, all)
+    panel(name, all, body_min.is_some())
 }
 
 /// A line that does not wrap.
@@ -1302,7 +1377,7 @@ fn question(one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
     };
 
     (
-        vec![stack(2., head), choices],
+        vec![stack_id("ask-question-head", 2., head), choices],
         stack(
             4.,
             [
@@ -1436,7 +1511,8 @@ fn ask_back_view(one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
         .text_spans(vec![TextSpan::new(question.text.as_str())])
         .styled(type_style(15., ON_SURFACE, UI_FONT_FAMILY).font_weight(500))
         .shrink_to_fit_width();
-    let head = stack(
+    let head = stack_id(
+        "ask-question-head",
         4.,
         [
             once(asks),
@@ -1975,7 +2051,8 @@ fn list(one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
         plain_line("Enter"),
         send(one, ready, "Send answers", of, true, count, nav),
     ];
-    let head = stack(
+    let head = stack_id(
+        "ask-question-head",
         2.,
         [
             medium(&title, 15., ON_SURFACE),
@@ -2103,10 +2180,11 @@ fn forwarded_strip(app: &Rusterm, fwd: &Waiting, of: &Of) -> V {
                     }
                 }
             });
-            go_sessions.scroll_to_child_top("inspector-scroll", "inspector-section-questions");
             if let Some(n) = node {
                 go_sessions.focus_node(&n);
+                go_sessions.reveal_node_in_all(&n);
             } else {
+                go_sessions.scroll_to_child_top("inspector-scroll", "inspector-section-questions");
                 go_sessions.focus(Some(dest_id));
             }
         }),
