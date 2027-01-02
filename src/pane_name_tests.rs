@@ -798,11 +798,8 @@ fn an_inner_claude_changes_no_name_in_window_or_saved_tab() {
     ] {
         shown.session_changed(1, None, None, Some(&info), false);
         assert_eq!(name(&shown), Some("rusterm:worker"));
-        // Rule 6: conversation id still becomes what detect_if picks.
-        assert_eq!(
-            shown.workspaces[0].sessions[0].claude_session_id.as_deref(),
-            Some("inner-1")
-        );
+        // #558: resolved_claude never takes an inner claude's conversation id.
+        assert_eq!(shown.workspaces[0].sessions[0].claude_session_id, None);
     }
     // Inner ends.
     shown.session_changed(1, None, None, None, false);
@@ -827,9 +824,10 @@ fn an_inner_claude_changes_no_name_in_window_or_saved_tab() {
         shown.workspaces[0].sessions[0].claude_name,
         remembered_before
     );
+    // #558: resolved_claude keeps own conversation id when handed inner: true.
     assert_eq!(
         shown.workspaces[0].sessions[0].claude_session_id.as_deref(),
-        Some("inner-1")
+        Some("own")
     );
 
     let inner_rename = inner_info("inner-1", Some("Inner rename"), json!({}));
@@ -919,9 +917,8 @@ fn unnamed_tab_keeps_claude_name_across_save_and_restart() {
     again.session_changed(1, None, None, Some(&auto2), false);
     assert_eq!(name(&again), Some("Auto 2"));
 
-    // 1c. Given name of outer conversation saved while inner claude holds the id:
-    //     after restart, conversation id stays "inner" (#558), and when outer
-    //     returns with an auto title, the given name stays.
+    // 1c. Given name of outer conversation stays when handed inner: true (#558),
+    //     and when outer returns with an auto title, the given name stays.
     let mut shown = window(vec![pane(1, "/x/a")]);
     let outer_given = given_info("outer", "mine-by-rename");
     shown.session_changed(1, None, None, Some(&outer_given), false);
@@ -929,7 +926,7 @@ fn unnamed_tab_keeps_claude_name_across_save_and_restart() {
     shown.session_changed(1, None, None, Some(&inner), false);
     assert_eq!(
         shown.workspaces[0].sessions[0].claude_session_id.as_deref(),
-        Some("inner")
+        Some("outer")
     );
     assert_eq!(name(&shown), Some("mine-by-rename"));
     let saved_json = serde_json::to_value(shown.saved()).unwrap();
@@ -942,7 +939,7 @@ fn unnamed_tab_keeps_claude_name_across_save_and_restart() {
     again.workspaces[0].sessions[0].live = Some(1);
     assert_eq!(
         again.workspaces[0].sessions[0].claude_session_id.as_deref(),
-        Some("inner")
+        Some("outer")
     );
     let outer_auto = auto_info("outer", "Auto outer");
     again.session_changed(1, None, None, Some(&outer_auto), false);
@@ -963,7 +960,7 @@ fn outer_name_survives_returning_without_name_after_inner_claude_and_a_b_a_clear
     shown.session_changed(1, None, None, Some(&inner), false);
     assert_eq!(
         shown.workspaces[0].sessions[0].claude_session_id.as_deref(),
-        Some("inner")
+        Some("outer")
     );
     assert_eq!(name(&shown), Some("mine-by-rename"));
 
@@ -1106,8 +1103,8 @@ fn name_owner_table_in_window_and_old_tab_inner_claude() {
     }
 
     // Older tab with name "name-a" and held id "a" but NO claude_name:
-    // when an inner claude "inner" takes the id, the owner "a" is recorded
-    // first so "a" keeps its name when it returns without a name.
+    // #558 keeps id "a" when handed inner: true, so claude_name stays None
+    // and "a" keeps its name by owning held_id.
     let mut tab = pane(1, "/x/a");
     tab.session_name = Some("name-a".to_owned());
     tab.claude_session_id = Some("a".to_owned());
@@ -1118,13 +1115,10 @@ fn name_owner_table_in_window_and_old_tab_inner_claude() {
     shown.session_changed(1, None, None, Some(&inner), false);
     assert_eq!(
         shown.workspaces[0].sessions[0].claude_session_id.as_deref(),
-        Some("inner")
+        Some("a")
     );
     assert_eq!(name(&shown), Some("name-a"));
-    assert_eq!(
-        serde_json::to_value(&shown.workspaces[0].sessions[0].claude_name).unwrap(),
-        json!({"conversation": "a", "name": "name-a"})
-    );
+    assert!(shown.workspaces[0].sessions[0].claude_name.is_none());
     let a_none = claude("a", None);
     shown.session_changed(1, None, None, Some(&a_none), false);
     assert_eq!(

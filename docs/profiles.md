@@ -13,4 +13,4 @@
 
 登入來源由 Profile 的 `claude` 啟動器檢查。在 Profile 分頁直接用完整路徑（或自訂 alias）執行另一份 `claude` 會繞過它。請用 `claude` 或 `"$RUSTERM_CLAUDE"`。
 
-操作步驟見 [README](../README.md#個人和公司-claude-code-帳號)，畫面規格見 [design/profiles.md](../design/profiles.md)，控制介面的範圍見 [control-plane.md](control-plane.md#profile-scope)。
+操作步驟見 [README](../README.md#個人和公司-claude-code-帳號)，畫面規格見 [design/profiles.md](../design/profiles.md)，控制介面的範圍見 [control-plane.md](control-plane.md#profile-scope)，檔案與 Keychain 細節見 [storage.md](storage.md)。

@@ -89,9 +89,14 @@ type Looked = (SessionId, Slot, Option<PathBuf>, Arc<AtomicBool>);
 enum Says {
     /// The tab has this conversation, or none.
     Has(Option<ClaudeSessionInfo>),
-    /// It cannot be told now, and may be in the next pass.
+    /// It cannot be told now for a non-ancestry reason (missing transcript,
+    /// unsure move, unreadable file, raced process) and must be tried again on
+    /// every pass.
     NotNow,
-    /// It cannot be told until a session file changes.
+    /// Transient unknown ancestry: allowed one early retry before remembering
+    /// the unchanged failure.
+    NotNowAncestry,
+    /// It cannot be told until a process, file, or output changes.
     Nothing,
 }
 
@@ -139,11 +144,21 @@ struct AgyTabs {
     shells: HashMap<SessionId, Option<u32>>,
 }
 
+#[derive(PartialEq)]
+struct UnknownKey {
+    stamp: Stamp,
+    claudes: Vec<(u32, Option<i64>)>,
+    not_now: Vec<SessionId>,
+}
+
 /// What is kept from one pass to the next.
 #[derive(Default)]
 struct State {
     /// The stamp of the last pass, if it could answer for every tab.
     complete: Option<Stamp>,
+    /// Transient `Says::NotNow` results from the last pass, allowed one early
+    /// retry before the unchanged failure is remembered as complete.
+    retried_unknown: Option<UnknownKey>,
     walked: Option<Instant>,
     files: Files,
     transcripts: Transcripts,
@@ -171,6 +186,11 @@ pub(crate) enum ScanOutcome {
     Unavailable,
 }
 
+#[cfg(test)]
+type Names = Arc<dyn Fn(u32) -> Option<Vec<u8>> + Send + Sync>;
+#[cfg(test)]
+type Args = Arc<dyn Fn(u32) -> Vec<String> + Send + Sync>;
+
 /// The tabs to look at, and the walk that serves them.
 pub(crate) struct Scanner {
     targets: Mutex<Vec<Target>>,
@@ -180,6 +200,10 @@ pub(crate) struct Scanner {
     table: Table,
     /// When the process with an id started.
     starts: Starts,
+    #[cfg(test)]
+    names: Mutex<Names>,
+    #[cfg(test)]
+    args: Mutex<Args>,
     walks: AtomicUsize,
     #[cfg(test)]
     pass_threads: Mutex<Vec<std::thread::ThreadId>>,
@@ -203,6 +227,10 @@ impl Scanner {
             shells,
             table,
             starts: claude_session::starts(),
+            #[cfg(test)]
+            names: Mutex::new(Arc::new(claude_session::process_name)),
+            #[cfg(test)]
+            args: Mutex::new(Arc::new(claude_session::process_args)),
             walks: AtomicUsize::new(0),
             #[cfg(test)]
             pass_threads: Mutex::default(),
@@ -216,6 +244,16 @@ impl Scanner {
     #[cfg(test)]
     pub(crate) fn set_dir(&self, dir: PathBuf) {
         *self.dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_names(&self, names: Names) {
+        *self.names.lock().unwrap_or_else(PoisonError::into_inner) = names;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_args(&self, args: Args) {
+        *self.args.lock().unwrap_or_else(PoisonError::into_inner) = args;
     }
 
     /// Adds a tab of the default profile. The scanner forgets it once its slot
@@ -429,6 +467,7 @@ impl Scanner {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(std::thread::current().id());
+        let prev_retried = state.retried_unknown.take();
         state.complete = None;
         state.walked = Some(Instant::now());
         state.transcripts.start_pass();
@@ -457,7 +496,8 @@ impl Scanner {
         let mut children = None;
         let without = Children::default();
         let mut found_all = Vec::new();
-        let mut all = true;
+        let mut not_now = Vec::new();
+        let mut retry_always = false;
         for (dir, tabs) in folders {
             let folder = Folder::load_with(&dir, &mut state.files);
             // Before the table is read: one that ends after it must differ.
@@ -491,14 +531,36 @@ impl Scanner {
             };
             // Without a process table no tab is changed, as the window would not
             // be told of it. The next pass tries again.
-            let found = claude_session::detect_trees(
+            #[cfg(test)]
+            let found = {
+                let names = Arc::clone(&self.names.lock().unwrap_or_else(PoisonError::into_inner));
+                let args = Arc::clone(&self.args.lock().unwrap_or_else(PoisonError::into_inner));
+                claude_session::detect_trees_for_scan_with_names(
+                    &pids,
+                    &folder,
+                    children,
+                    |pid| args(pid),
+                    |pid| names(pid),
+                    &mut state.transcripts,
+                )?
+            };
+            #[cfg(not(test))]
+            let found = claude_session::detect_trees_for_scan(
                 &pids,
                 &folder,
                 children,
                 claude_session::process_args,
                 &mut state.transcripts,
             )?;
-            found_all.extend(running.into_iter().zip(found.into_iter().map(Says::from)));
+            found_all.extend(
+                running
+                    .into_iter()
+                    .zip(found.into_iter().map(|(det, unknown)| match unknown {
+                        claude_session::ScanUnknown::StableAncestry => Says::Nothing,
+                        claude_session::ScanUnknown::TransientAncestry => Says::NotNowAncestry,
+                        claude_session::ScanUnknown::None => Says::from(det),
+                    })),
+            );
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return None;
@@ -508,7 +570,12 @@ impl Scanner {
             let next = match says {
                 Says::Has(next) => next,
                 Says::NotNow => {
-                    all = false;
+                    retry_always = true;
+                    pass.unsure.push(session);
+                    continue;
+                }
+                Says::NotNowAncestry => {
+                    not_now.push(session);
                     pass.unsure.push(session);
                     continue;
                 }
@@ -530,7 +597,26 @@ impl Scanner {
                 pass.changed.push(session);
             }
         }
-        state.complete = all.then_some(stamp);
+        if retry_always {
+            state.complete = None;
+            state.retried_unknown = None;
+        } else if not_now.is_empty() {
+            state.complete = Some(stamp);
+        } else {
+            let mut claudes = state.claudes.clone();
+            claudes.sort_unstable();
+            not_now.sort_unstable();
+            let key = UnknownKey {
+                stamp,
+                claudes,
+                not_now,
+            };
+            if prev_retried.as_ref() == Some(&key) {
+                state.complete = Some(key.stamp);
+            } else {
+                state.retried_unknown = Some(key);
+            }
+        }
         Some(pass)
     }
 
@@ -829,6 +915,7 @@ fn save_ids(
         &claude_session::process_args,
         claude_session::starts(),
         false,
+        false,
     )
 }
 
@@ -846,12 +933,23 @@ pub(crate) fn save_ids_at(
     args: &dyn Fn(u32) -> Vec<String>,
     starts: Starts,
 ) -> Result<Vec<String>, String> {
-    save_ids_keeping(status, file, at, sessions_dir, table, args, starts, false)
+    save_ids_keeping(
+        status,
+        file,
+        at,
+        sessions_dir,
+        table,
+        args,
+        starts,
+        false,
+        false,
+    )
 }
 
 /// As [`save_ids_at`], keeping any existing `session_name` when `follow`
-/// returns `None` (used by `move_in`, which never drops a name from the old
-/// app's file).
+/// returns `None` and taking a found conversation when ancestry is unknown
+/// (used by `move_in`, which never drops a name from the old app's file and
+/// has no second try after stopping the old app).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn save_ids_at_keeping_names(
     status: &DaemonStatus,
@@ -862,7 +960,17 @@ pub(crate) fn save_ids_at_keeping_names(
     args: &dyn Fn(u32) -> Vec<String>,
     starts: Starts,
 ) -> Result<Vec<String>, String> {
-    save_ids_keeping(status, file, at, sessions_dir, table, args, starts, true)
+    save_ids_keeping(
+        status,
+        file,
+        at,
+        sessions_dir,
+        table,
+        args,
+        starts,
+        true,
+        true,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -875,6 +983,7 @@ fn save_ids_keeping(
     args: &dyn Fn(u32) -> Vec<String>,
     starts: Starts,
     keep_existing_name: bool,
+    accept_unknown_ancestry: bool,
 ) -> Result<Vec<String>, String> {
     let failed = |e: &dyn std::fmt::Display| format!("cannot use {}: {e}", file.display());
     // Through a link, so that the link stays one.
@@ -902,10 +1011,12 @@ fn save_ids_keeping(
         let folder = folders
             .entry(dir)
             .or_insert_with_key(|dir| Folder::load(dir).asking(&starts));
-        let Some(detection) =
+        let detected = if accept_unknown_ancestry {
+            claude_session::detect_trees_for_move(&[pid], folder, &children, args, &mut transcripts)
+        } else {
             claude_session::detect_trees(&[pid], folder, &children, args, &mut transcripts)
-                .and_then(|mut found| found.pop())
-        else {
+        };
+        let Some(detection) = detected.and_then(|mut found| found.pop()) else {
             continue;
         };
         let place = places.get(&info.id);
@@ -1124,6 +1235,10 @@ mod cost_tests;
 mod ended_tests;
 
 #[cfg(test)]
+#[path = "claude_scan_inner_tests.rs"]
+mod inner_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::terminal::ExitStatus;
@@ -1289,6 +1404,10 @@ mod tests {
     pub(super) fn scanner_for(dir: &std::path::Path, shells: Shells) -> Scanner {
         let scanner = Scanner::new(shells, three_trees());
         scanner.set_dir(dir.to_path_buf());
+        scanner.set_names(Arc::new(|pid| {
+            claude_session::process_name(pid)
+                .or_else(|| matches!(pid, 100 | 200 | 300).then(|| b"zsh".to_vec()))
+        }));
         scanner
     }
 
@@ -1550,6 +1669,9 @@ mod tests {
         })
         .unwrap();
         lp.scanner().set_dir(dir.clone());
+        lp.scanner().set_names(Arc::new(|pid| {
+            claude_session::process_name(pid).or_else(|| (pid == 100).then(|| b"zsh".to_vec()))
+        }));
         let a = slot(None);
         lp.scanner().register(1, Arc::clone(&a));
         // No request at all.
@@ -1706,6 +1828,9 @@ mod tests {
         })
         .unwrap();
         lp.scanner().set_dir(dir.clone());
+        lp.scanner().set_names(Arc::new(|pid| {
+            claude_session::process_name(pid).or_else(|| (pid == 100).then(|| b"zsh".to_vec()))
+        }));
         let a = slot(None);
         lp.scanner().register(1, Arc::clone(&a));
         lp.request();
@@ -1774,6 +1899,24 @@ mod tests {
         use crate::daemon::DaemonStatus;
         use serde_json::{json, Value};
         use std::path::Path;
+
+        fn save_ids(
+            status: &DaemonStatus,
+            file: &Path,
+            default_dir: &Path,
+            table: Table,
+        ) -> Result<Vec<String>, String> {
+            let mut names = HashMap::new();
+            for s in &status.sessions {
+                if let Some(pid) = s.pid {
+                    names.insert(pid, b"zsh".to_vec());
+                }
+            }
+            claude_session::set_test_process_names(Some(names));
+            let res = super::save_ids(status, file, default_dir, table);
+            claude_session::set_test_process_names(None);
+            res
+        }
 
         /// A session as protocol 1 reports it: no tab id and no binding.
         fn session(id: u64, pid: u32, folder: &str) -> Value {
@@ -1917,6 +2060,11 @@ mod tests {
                 ],
                 Some(layout(&[("/p", 1), ("/q", 2), ("/r", 3)])),
             );
+            let mut names = HashMap::new();
+            for pid in [100, 200, 300] {
+                names.insert(pid, b"zsh".to_vec());
+            }
+            claude_session::set_test_process_names(Some(names));
             let missing = save_ids_at(
                 &status,
                 &file,
@@ -1927,6 +2075,7 @@ mod tests {
                 // Only the third can be asked.
                 Arc::new(|pid| (pid == 301).then_some(0)),
             );
+            claude_session::set_test_process_names(None);
             assert_eq!(missing, Ok(vec!["fix it".to_owned()]));
             let tabs = tabs(&file);
             assert_eq!(tabs[0]["claude_session_id"], "sess-kept");
@@ -2222,7 +2371,8 @@ mod tests {
             let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
             assert_eq!(save_ids(&daemon_status, &file, &dir, table), Ok(Vec::new()));
             let tab = &tabs(&file)[0];
-            assert_eq!(tab["claude_session_id"], "sess-inner");
+            // #558: outer conversation id is kept while inner claude runs.
+            assert_eq!(tab["claude_session_id"], "sess-outer");
             assert_eq!(tab["session_name"], "rusterm:worker");
             assert_eq!(
                 tab["claude_name"],
@@ -2600,7 +2750,8 @@ mod tests {
                 save_ids(&daemon_status, &file, &dir, Arc::clone(&inner_table)),
                 Ok(Vec::new())
             );
-            assert_eq!(tabs(&file)[0]["claude_session_id"], "inner");
+            // #558: outer conversation id is kept while inner claude runs.
+            assert_eq!(tabs(&file)[0]["claude_session_id"], "outer");
             assert_eq!(tabs(&file)[0]["session_name"], "mine-by-rename");
 
             // Inner ends; outer momentarily reports no name.
@@ -2667,7 +2818,8 @@ mod tests {
                 save_ids(&daemon_status, &file, &dir, Arc::clone(&inner_table)),
                 Ok(Vec::new())
             );
-            assert_eq!(tabs(&file)[0]["claude_session_id"], "inner");
+            // #558: outer conversation id is kept while inner claude runs.
+            assert_eq!(tabs(&file)[0]["claude_session_id"], "outer");
             assert_eq!(tabs(&file)[0]["session_name"], "Auto 1");
 
             fs::remove_file(dir.join("102.json")).unwrap();
@@ -2877,7 +3029,8 @@ mod tests {
                 save_ids(&daemon_status, &file, &dir, Arc::clone(&inner_table)),
                 Ok(Vec::new())
             );
-            assert_eq!(tabs(&file)[0]["claude_session_id"], "inner");
+            // #558: outer conversation id is kept while inner claude runs.
+            assert_eq!(tabs(&file)[0]["claude_session_id"], "a");
             assert_eq!(tabs(&file)[0]["session_name"], "name-a");
             assert_eq!(
                 tabs(&file)[0]["claude_name"],

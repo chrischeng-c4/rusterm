@@ -41,6 +41,10 @@ impl World {
         let shells = listed(&[(1, 100, None), (2, 200, None)]);
         let mut scanner = Scanner::new(shells, table);
         scanner.set_dir(base.join("sessions"));
+        scanner.set_names(Arc::new(|pid| {
+            claude_session::process_name(pid)
+                .or_else(|| matches!(pid, 100 | 200).then(|| b"zsh".to_vec()))
+        }));
         let at = Arc::clone(&started);
         scanner.starts = Arc::new(move |pid| match pid {
             101 => Some(at.load(Ordering::SeqCst)).filter(|&start| start > 0),

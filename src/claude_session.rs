@@ -142,6 +142,18 @@ pub(crate) fn test_sessions_dir() -> Option<PathBuf> {
     TEST_SESSIONS_DIR.with(|d| d.borrow().clone())
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PROCESS_NAMES: std::cell::RefCell<Option<HashMap<u32, Vec<u8>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test seam: replaces process-name lookups for this thread.
+#[cfg(test)]
+pub(crate) fn set_test_process_names(names: Option<HashMap<u32, Vec<u8>>>) {
+    TEST_PROCESS_NAMES.with(|m| *m.borrow_mut() = names);
+}
+
 /// The processes of this Mac.
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) struct Live;
@@ -216,16 +228,51 @@ pub fn for_process_tree_in(shell_pid: u32, sessions_dir: &Path) -> Option<Claude
 }
 
 /// The process under `shell_pid`, or that itself, whose session file in
-/// `sessions_dir` names the conversation `id`.
+/// `sessions_dir` names the tab's own conversation `id`.
 pub(crate) fn pid_of_session(shell_pid: u32, sessions_dir: &Path, id: &str) -> Option<u32> {
+    if shell_pid == 0 {
+        return None;
+    }
+    let folder = Folder::load(sessions_dir);
+    if folder.is_empty() {
+        return None;
+    }
     let table = list_pid_ppid();
-    let tree = Children::of(&table).under(shell_pid);
-    tree.into_iter().find(|pid| {
-        std::fs::read(sessions_dir.join(format!("{pid}.json")))
-            .ok()
-            .and_then(|file| serde_json::from_slice::<serde_json::Value>(&file).ok())
-            .is_some_and(|file| file["sessionId"] == id)
-    })
+    let children = Children::of(&table);
+    let tree = children.under(shell_pid);
+    pid_of_session_in_table(
+        &folder,
+        shell_pid,
+        &children,
+        &tree,
+        &process_args,
+        &process_name,
+        id,
+    )
+}
+
+fn pid_of_session_in_table(
+    folder: &Folder,
+    shell_pid: u32,
+    children: &Children,
+    tree: &[u32],
+    args: &dyn Fn(u32) -> Vec<String>,
+    names: &dyn Fn(u32) -> Option<Vec<u8>>,
+    id: &str,
+) -> Option<u32> {
+    let wrote = |pid, file: &SessionFile| folder.wrote(pid, file);
+    let (detection, pid, _) = detect_if_with_pid(
+        folder,
+        tree,
+        args,
+        &mut Transcripts::default(),
+        &wrote,
+        Some((shell_pid, children, names, OnUnknown::Keep)),
+    );
+    match (detection, pid) {
+        (Detection::Found(info), Some(pid)) if info.id == id => Some(pid),
+        _ => None,
+    }
 }
 
 /// [`for_process_tree_in`] with the session files and a process table that was
@@ -240,8 +287,11 @@ fn shown_under(folder: &Folder, shell_pid: u32, table: &[(u32, u32)]) -> Option<
         &tree,
         &process_args,
         &process_name,
+        OnUnknown::Keep,
         &mut Transcripts::default(),
-    ) {
+    )
+    .0
+    {
         Detection::Found(info) => Some(info),
         Detection::Unsure(before) => before,
         _ => None,
@@ -278,11 +328,19 @@ pub(crate) fn detect_trees_with(
     table: impl FnOnce() -> Vec<(u32, u32)>,
 ) -> Option<Vec<Detection>> {
     let folder = Folder::load(sessions_dir);
-    detect_trees_in(
+    let children = if folder.is_empty() {
+        Children::default()
+    } else {
+        Children::of(&table())
+    };
+    let names =
+        |pid: u32| process_name(pid).or_else(|| shell_pids.contains(&pid).then(|| b"zsh".to_vec()));
+    detect_trees_with_lookup(
         shell_pids,
         &folder,
-        table,
+        &children,
         process_args,
+        names,
         &mut Transcripts::default(),
     )
 }
@@ -343,6 +401,84 @@ pub(crate) fn detect_trees(
     )
 }
 
+/// Like [`detect_trees`], for the one-shot move from the old app: when
+/// nothing says a `claude` was started by another agent (unreadable ancestry
+/// or arguments), takes the conversation it finds instead of returning
+/// `Detection::Unknown`; only a `claude` that is surely inner is skipped.
+pub(crate) fn detect_trees_for_move(
+    shell_pids: &[u32],
+    folder: &Folder,
+    children: &Children,
+    args: impl Fn(u32) -> Vec<String>,
+    transcripts: &mut Transcripts,
+) -> Option<Vec<Detection>> {
+    detect_trees_with_lookup_scan(
+        shell_pids,
+        folder,
+        children,
+        args,
+        process_name,
+        OnUnknown::Take,
+        transcripts,
+    )
+    .map(|found| found.into_iter().map(|(det, _)| det).collect())
+}
+
+/// What kind of unknown-ancestry result a scan saw for one tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScanUnknown {
+    /// Not an unknown-ancestry result (either decided, or another `NotNow`
+    /// reason such as a missing transcript, unsure move, unreadable file, or
+    /// raced process that must be tried again on every pass).
+    None,
+    /// Unknown ancestry that stays so until a process, file, or output changes.
+    StableAncestry,
+    /// Unknown ancestry that may pass (allowed one early retry before remembering).
+    TransientAncestry,
+}
+
+/// Like [`detect_trees`], also reporting whether an `Unknown` result comes
+/// from unreadable ancestry (stable or transient) rather than another `NotNow`
+/// reason.
+#[cfg(not(test))]
+pub(crate) fn detect_trees_for_scan(
+    shell_pids: &[u32],
+    folder: &Folder,
+    children: &Children,
+    args: impl Fn(u32) -> Vec<String>,
+    transcripts: &mut Transcripts,
+) -> Option<Vec<(Detection, ScanUnknown)>> {
+    detect_trees_with_lookup_scan(
+        shell_pids,
+        folder,
+        children,
+        args,
+        process_name,
+        OnUnknown::Keep,
+        transcripts,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn detect_trees_for_scan_with_names(
+    shell_pids: &[u32],
+    folder: &Folder,
+    children: &Children,
+    args: impl Fn(u32) -> Vec<String>,
+    names: impl Fn(u32) -> Option<Vec<u8>>,
+    transcripts: &mut Transcripts,
+) -> Option<Vec<(Detection, ScanUnknown)>> {
+    detect_trees_with_lookup_scan(
+        shell_pids,
+        folder,
+        children,
+        args,
+        names,
+        OnUnknown::Keep,
+        transcripts,
+    )
+}
+
 fn detect_trees_with_lookup(
     shell_pids: &[u32],
     folder: &Folder,
@@ -351,6 +487,27 @@ fn detect_trees_with_lookup(
     names: impl Fn(u32) -> Option<Vec<u8>>,
     transcripts: &mut Transcripts,
 ) -> Option<Vec<Detection>> {
+    detect_trees_with_lookup_scan(
+        shell_pids,
+        folder,
+        children,
+        args,
+        names,
+        OnUnknown::Keep,
+        transcripts,
+    )
+    .map(|found| found.into_iter().map(|(det, _)| det).collect())
+}
+
+fn detect_trees_with_lookup_scan(
+    shell_pids: &[u32],
+    folder: &Folder,
+    children: &Children,
+    args: impl Fn(u32) -> Vec<String>,
+    names: impl Fn(u32) -> Option<Vec<u8>>,
+    on_unknown: OnUnknown,
+    transcripts: &mut Transcripts,
+) -> Option<Vec<(Detection, ScanUnknown)>> {
     let nothing = folder.is_empty();
     if !nothing && !children.read {
         return None;
@@ -360,9 +517,9 @@ fn detect_trees_with_lookup(
             .iter()
             .map(|&shell| {
                 if shell == 0 || folder.unreadable {
-                    Detection::Unknown
+                    (Detection::Unknown, ScanUnknown::None)
                 } else if nothing {
-                    Detection::Gone
+                    (Detection::Gone, ScanUnknown::None)
                 } else {
                     detect_in_table(
                         folder,
@@ -371,6 +528,7 @@ fn detect_trees_with_lookup(
                         &children.under(shell),
                         &args,
                         &names,
+                        on_unknown,
                         transcripts,
                     )
                 }
@@ -418,9 +576,10 @@ impl Children {
         self.read
     }
 
-    /// The processes strictly between `pid` and `shell`, nearest parent first.
+    /// The ancestors of `pid` up to and including `shell`, nearest parent first.
+    /// Returns `Some(Vec::new())` when `pid == shell` (the tab's own root process).
     /// Returns `None` if `shell` cannot be reached (missing parent or cycle).
-    pub(crate) fn between(&self, shell: u32, pid: u32) -> Option<Vec<u32>> {
+    pub(crate) fn ancestors_up_to(&self, shell: u32, pid: u32) -> Option<Vec<u32>> {
         if shell == 0 || pid == 0 {
             return None;
         }
@@ -431,13 +590,13 @@ impl Children {
         let mut visited = HashSet::from([pid]);
         let mut current = pid;
         while let Some(&ppid) = self.parent.get(&current) {
-            if ppid == shell {
-                return Some(path);
-            }
             if !visited.insert(ppid) {
                 return None;
             }
             path.push(ppid);
+            if ppid == shell {
+                return Some(path);
+            }
             current = ppid;
         }
         None
@@ -1048,14 +1207,34 @@ impl Transcripts {
     }
 }
 
+#[derive(Clone, Copy)]
+enum OnUnknown {
+    /// Return `Detection::Unknown` so the caller keeps what it already has.
+    Keep,
+    /// Treat unknown ancestry as not inner (used by the one-shot move from the
+    /// old app, which has no second try after stopping the old app).
+    Take,
+}
+
+enum Inner {
+    Yes,
+    No,
+    /// Persistent unreadable ancestry (unreadable name, missing/cycle parent, bad file).
+    UnknownStable,
+    /// Transient race while reading an ancestor's start time.
+    UnknownTransient,
+}
+
 /// Whether `pid` is an inner `claude` below `shell`, meaning another agent
-/// sits strictly between them: a Claude Code (interactive, `-p`, or a job),
-/// `agy`, or Codex.
+/// sits above `pid` up to and including `shell` itself (so `exec claude`,
+/// `exec agy`, `exec codex`, and `exec claude attach` are all detected):
+/// a Claude Code (interactive, `-p`, job, or `claude attach`), `agy`, or Codex.
 ///
-/// Returns `Some(true)` when another agent is between `pid` and `shell`,
-/// `Some(false)` when the full way up to `shell` was read with no agent, and
-/// `None` when the way up could not be read (e.g. a process just ended, a
-/// session file is unreadable, or `shell` cannot be reached).
+/// Returns `Some(true)` when another agent sits above `pid`, `Some(false)` when
+/// the full way up to `shell` was read with no agent, and `None` when the way
+/// up could not be read (e.g. a process just ended, a session file is
+/// unreadable, or `shell` cannot be reached).
+#[cfg(test)]
 pub(crate) fn is_inner(
     shell: u32,
     pid: u32,
@@ -1063,26 +1242,97 @@ pub(crate) fn is_inner(
     folder: &Folder,
     names: &dyn Fn(u32) -> Option<Vec<u8>>,
 ) -> Option<bool> {
-    let ancestors = children.between(shell, pid)?;
+    match classify_inner(shell, pid, children, folder, &|_| Vec::new(), names) {
+        Inner::Yes => Some(true),
+        Inner::No => Some(false),
+        Inner::UnknownStable | Inner::UnknownTransient => None,
+    }
+}
+
+fn classify_inner(
+    shell: u32,
+    pid: u32,
+    children: &Children,
+    folder: &Folder,
+    args: &dyn Fn(u32) -> Vec<String>,
+    names: &dyn Fn(u32) -> Option<Vec<u8>>,
+) -> Inner {
+    let Some(ancestors) = children.ancestors_up_to(shell, pid) else {
+        return Inner::UnknownStable;
+    };
+    let mut unknown: Option<Inner> = None;
+    let mark_unknown = |slot: &mut Option<Inner>, next: Inner| {
+        if !matches!(*slot, Some(Inner::UnknownTransient)) {
+            *slot = Some(next);
+        }
+    };
     for ancestor in ancestors {
         match folder.files.get(&ancestor) {
-            Some(Err(())) => return None,
-            Some(Ok(Some(file))) if !file.spare => {
-                let start = (folder.starts)(ancestor)?;
-                match file.fits(start) {
-                    Some(true) => return Some(true),
+            Some(Err(())) => mark_unknown(&mut unknown, Inner::UnknownStable),
+            Some(Ok(Some(file))) if !file.spare => match (folder.starts)(ancestor) {
+                None => mark_unknown(&mut unknown, Inner::UnknownTransient),
+                Some(start) => match file.fits(start) {
+                    Some(true) => return Inner::Yes,
                     Some(false) => {}
-                    None => return None,
-                }
-            }
+                    None => mark_unknown(&mut unknown, Inner::UnknownTransient),
+                },
+            },
             None | Some(Ok(_)) => {}
         }
-        let proc_name = names(ancestor)?;
-        if is_agent_process_name(&proc_name) {
-            return Some(true);
+        let anc_args = args(ancestor);
+        if attached_to(&anc_args).is_some() {
+            return Inner::Yes;
+        }
+        match names(ancestor) {
+            None => mark_unknown(&mut unknown, Inner::UnknownStable),
+            Some(proc_name) => {
+                if is_agent_process_name(&proc_name) {
+                    return Inner::Yes;
+                }
+                // A `claude` ancestor with no session file whose arguments could not
+                // be read once may be `claude attach` (which writes no session file).
+                if anc_args.is_empty() && proc_name == b"claude" {
+                    mark_unknown(&mut unknown, Inner::UnknownTransient);
+                }
+            }
         }
     }
-    Some(false)
+    unknown.unwrap_or(Inner::No)
+}
+
+enum AncestryUse {
+    Skip,
+    Use { inner: bool },
+    Unknown(ScanUnknown),
+}
+
+/// Single decision table for both a `claude` with a session file and a
+/// `claude attach` candidate.
+fn check_ancestry(
+    ancestry: Ancestry<'_>,
+    pid: u32,
+    folder: &Folder,
+    args: &dyn Fn(u32) -> Vec<String>,
+) -> AncestryUse {
+    let Some((shell, children, names, on_unknown)) = ancestry else {
+        return AncestryUse::Use { inner: false };
+    };
+    match (
+        classify_inner(shell, pid, children, folder, args, names),
+        on_unknown,
+    ) {
+        (Inner::Yes, _) => AncestryUse::Skip,
+        (Inner::No, _) => AncestryUse::Use { inner: false },
+        (Inner::UnknownStable, OnUnknown::Keep) => {
+            AncestryUse::Unknown(ScanUnknown::StableAncestry)
+        }
+        (Inner::UnknownTransient, OnUnknown::Keep) => {
+            AncestryUse::Unknown(ScanUnknown::TransientAncestry)
+        }
+        (Inner::UnknownStable | Inner::UnknownTransient, OnUnknown::Take) => {
+            AncestryUse::Use { inner: true }
+        }
+    }
 }
 
 fn is_agent_process_name(name: &[u8]) -> bool {
@@ -1104,6 +1354,7 @@ fn detect(
 /// As [`detect`], for a tree from the process table. The table and the session
 /// files are not of one moment, so the process whose file is taken is asked
 /// again.
+#[allow(clippy::too_many_arguments)]
 fn detect_in_table(
     folder: &Folder,
     shell: u32,
@@ -1111,23 +1362,32 @@ fn detect_in_table(
     tree: &[u32],
     args: &dyn Fn(u32) -> Vec<String>,
     names: &dyn Fn(u32) -> Option<Vec<u8>>,
+    on_unknown: OnUnknown,
     transcripts: &mut Transcripts,
-) -> Detection {
+) -> (Detection, ScanUnknown) {
     let wrote = |pid, file: &SessionFile| folder.wrote(pid, file);
-    detect_if(
+    let (detection, _, unknown) = detect_if_with_pid(
         folder,
         tree,
         args,
         transcripts,
         &wrote,
-        Some((shell, children, names)),
-    )
+        Some((shell, children, names, on_unknown)),
+    );
+    (detection, unknown)
 }
 
-type Ancestry<'a> = Option<(u32, &'a Children, &'a dyn Fn(u32) -> Option<Vec<u8>>)>;
+type Ancestry<'a> = Option<(
+    u32,
+    &'a Children,
+    &'a dyn Fn(u32) -> Option<Vec<u8>>,
+    OnUnknown,
+)>;
 
 /// As [`detect`]. Nothing is known when `wrote` does not hold for the process
-/// whose file is taken.
+/// whose file is taken. An inner `claude` started by another agent is never
+/// returned as the tab's conversation (#558); when who started a `claude`
+/// cannot be told, `Detection::Unknown` is returned so what was known stays.
 fn detect_if(
     folder: &Folder,
     tree: &[u32],
@@ -1136,7 +1396,18 @@ fn detect_if(
     wrote: &dyn Fn(u32, &SessionFile) -> bool,
     ancestry: Ancestry<'_>,
 ) -> Detection {
-    let mut own: Option<((u64, usize), u32, &SessionFile)> = None;
+    detect_if_with_pid(folder, tree, args, transcripts, wrote, ancestry).0
+}
+
+fn detect_if_with_pid(
+    folder: &Folder,
+    tree: &[u32],
+    args: &dyn Fn(u32) -> Vec<String>,
+    transcripts: &mut Transcripts,
+    wrote: &dyn Fn(u32, &SessionFile) -> bool,
+    ancestry: Ancestry<'_>,
+) -> (Detection, Option<u32>, ScanUnknown) {
+    let mut candidates: Vec<((u64, usize), u32, &SessionFile)> = Vec::new();
     let mut helpers = Vec::new();
     let mut unreadable = false;
     for (idx, pid) in tree.iter().enumerate() {
@@ -1148,31 +1419,46 @@ fn detect_if(
             Some(Ok(Some(file))) if file.background => {}
             Some(Ok(Some(file))) if file.headless => helpers.push(file.info.id.clone()),
             Some(Ok(Some(file))) => {
-                let key = (file.started_at, idx);
-                if own.as_ref().is_none_or(|(prev, ..)| key > *prev) {
-                    own = Some((key, *pid, file));
-                }
+                candidates.push(((file.started_at, idx), *pid, file));
             }
         }
     }
-    if let Some((_, pid, file)) = own {
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut own: Option<(u32, &SessionFile, Option<String>, bool)> = None;
+    for (_, pid, file) in candidates {
         let resumed = opened_session(&args(pid));
         // After its arguments, so that these are of the same process.
         if !wrote(pid, file) {
-            return Detection::Unknown;
+            return (Detection::Unknown, None, ScanUnknown::None);
         }
-        let inner = ancestry.is_some_and(|(shell, children, names)| {
-            is_inner(shell, pid, children, folder, names) != Some(false)
-        });
+        let inner = match check_ancestry(ancestry, pid, folder, args) {
+            AncestryUse::Skip => continue,
+            AncestryUse::Use { inner } => inner,
+            AncestryUse::Unknown(kind) => return (Detection::Unknown, None, kind),
+        };
+        own = Some((pid, file, resumed, inner));
+        break;
+    }
+    if let Some((pid, file, resumed, inner)) = own {
         let found = |info: ClaudeSessionInfo| {
-            Detection::Found(ClaudeSessionInfo {
-                resumed: resumed.clone(),
-                inner,
-                ..info
-            })
+            (
+                Detection::Found(ClaudeSessionInfo {
+                    resumed: resumed.clone(),
+                    inner,
+                    ..info
+                }),
+                Some(pid),
+                ScanUnknown::None,
+            )
         };
         let parked = file.parked.as_deref();
-        let unsure = || Detection::Unsure(Some(file.info.clone()));
+        let unsure = || {
+            (
+                Detection::Unsure(Some(file.info.clone())),
+                None,
+                ScanUnknown::None,
+            )
+        };
         let Some(chain) = transcripts.moves(&folder.projects, &file.info.id, parked.is_some())
         else {
             return unsure();
@@ -1196,11 +1482,19 @@ fn detect_if(
         };
     }
     // A terminal attached to a job writes no file of its own.
-    let attached = tree
-        .iter()
-        .filter(|pid| !folder.files.contains_key(pid))
-        .find_map(|&pid| attached_to(&args(pid)));
-    if let Some(target) = attached {
+    let mut attached: Option<(u32, Target, bool)> = None;
+    for &pid in tree.iter().filter(|pid| !folder.files.contains_key(pid)) {
+        if let Some(target) = attached_to(&args(pid)) {
+            let inner = match check_ancestry(ancestry, pid, folder, args) {
+                AncestryUse::Skip => continue,
+                AncestryUse::Use { inner } => inner,
+                AncestryUse::Unknown(kind) => return (Detection::Unknown, None, kind),
+            };
+            attached = Some((pid, target, inner));
+            break;
+        }
+    }
+    if let Some((pid, target, inner)) = attached {
         let job = folder
             .jobs()
             .filter(|job| match &target {
@@ -1210,16 +1504,26 @@ fn detect_if(
             .filter(|job| transcripts.place(&folder.projects, &job.info.id).is_some())
             .max_by_key(|job| job.started_at);
         let chain = job.and_then(|job| transcripts.moves(&folder.projects, &job.info.id, true));
-        return chain.map_or(Detection::Unsure(None), |chain| {
-            Detection::Found(end_of(folder, &chain))
-        });
+        return chain.map_or(
+            (Detection::Unsure(None), None, ScanUnknown::None),
+            |chain| {
+                (
+                    Detection::Found(ClaudeSessionInfo {
+                        inner,
+                        ..end_of(folder, &chain)
+                    }),
+                    Some(pid),
+                    ScanUnknown::None,
+                )
+            },
+        );
     }
     if unreadable {
-        Detection::Unknown
+        (Detection::Unknown, None, ScanUnknown::None)
     } else if helpers.is_empty() {
-        Detection::Gone
+        (Detection::Gone, None, ScanUnknown::None)
     } else {
-        Detection::Helpers(helpers)
+        (Detection::Helpers(helpers), None, ScanUnknown::None)
     }
 }
 
@@ -1379,6 +1683,12 @@ pub(crate) fn process_pgid(pid: u32) -> Option<u32> {
 
 /// The name of this process (`pbi_name`, falling back to `pbi_comm`).
 pub(crate) fn process_name(pid: u32) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    if let Some(found) =
+        TEST_PROCESS_NAMES.with(|m| m.borrow().as_ref().map(|m| m.get(&pid).cloned()))
+    {
+        return found;
+    }
     let bsd = bsd_info(pid)?;
     let long = bsd.pbi_name.first().is_some_and(|&c| c != 0);
     let letters: &[libc::c_char] = if long { &bsd.pbi_name } else { &bsd.pbi_comm };
@@ -2400,11 +2710,13 @@ mod tests {
                 Vec::new()
             }
         };
-        detect_trees_in(
+        let names = |pid: u32| (pid == 100).then(|| b"zsh".to_vec());
+        detect_trees_with_names(
             &[100],
             &Folder::load(dir),
             daemon_under_the_first_tab,
             args,
+            names,
             &mut Transcripts::default(),
         )
         .and_then(|mut found| found.pop())
@@ -2490,11 +2802,13 @@ mod tests {
                     Vec::new()
                 }
             };
-            detect_trees_in(
+            let names = |pid: u32| (pid == 300).then(|| b"zsh".to_vec());
+            detect_trees_with_names(
                 &[300],
                 &Folder::load(&dir),
                 table,
                 args,
+                names,
                 &mut Transcripts::default(),
             )
         };
@@ -2586,14 +2900,19 @@ mod tests {
     fn look(folder: &Folder, under: &[u32]) -> (Option<Vec<Detection>>, Option<ClaudeSessionInfo>) {
         let mut table = vec![(SHELL, 1), (TERMINAL, SHELL)];
         table.extend(under.iter().map(|pid| (*pid, TERMINAL)));
-        let found = detect_trees_in(
+        let names = |pid: u32| (pid == SHELL).then(|| b"zsh".to_vec());
+        let found = detect_trees_with_names(
             &[SHELL],
             folder,
             || table.to_vec(),
             |_| Vec::new(),
+            names,
             &mut Transcripts::default(),
         );
-        (found, shown_under(folder, SHELL, &table))
+        set_test_process_names(Some(HashMap::from([(SHELL, b"zsh".to_vec())])));
+        let shown = shown_under(folder, SHELL, &table);
+        set_test_process_names(None);
+        (found, shown)
     }
 
     fn unknown() -> (Option<Vec<Detection>>, Option<ClaudeSessionInfo>) {

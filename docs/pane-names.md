@@ -42,7 +42,7 @@ What a name from the Claude Code of the tab does:
 - An automatic title that is skipped is not remembered as a `/rename`, so a later `/rename` still counts, including one to the same words once Claude Code writes it as given.
 - A name that came from Claude Code belongs to its conversation: when the pane gets another one, that name goes and the new conversation's name counts.
 - **Inner `claude`.** When another agent sits between a `claude` process and the tab's shell — another Claude Code (interactive, `-p`, or a background job), `agy`, or Codex (including under `node`) — that `claude` is inner and changes no name, neither with a title, `--name`, or `/rename`, nor when it starts or ends. This applies to tabs with and without a name from Rusterm. A `claude` started directly in a shell, by a script or `Makefile`, after an earlier `claude` or `agy` ended or was stopped with Ctrl+Z, via `claude attach`, or directly behind a wrapper such as `node` that is the agent itself is not inner. If the way up to the shell cannot be read (for example because a process just ended), the name stays as it is for that look and nothing is remembered, so the next look decides.
-- Inner detection only governs names; which conversation a tab holds is unchanged (#558).
+- Inner detection governs both the name and the conversation of a tab: an inner `claude` is skipped where the conversation is found ([window-and-rustermd.md](window-and-rustermd.md#which-claude-code-is-the-tabs-558)).
 
 A pane that Rusterm named keeps the name when its agent ends, and after a new start of the window or of `rustermd`, a reopened tab and a resumed conversation. A name that came only from Claude Code goes with its conversation, as before.
 
@@ -50,7 +50,7 @@ Limits:
 
 - A `/rename` to the name that Claude Code already has changes nothing that Rusterm can see. A pane that was renamed with `tab rename` in between keeps that name.
 - The order is the order in which Rusterm sees the changes. A `/rename` that was not yet read when `tab rename` ran counts as the later one.
-- While an inner `claude` runs, Rusterm sees only that process. A `/rename` in the tab's own Claude Code counts once the inner one has ended.
+- While an inner `claude` runs under an outer Claude Code, Rusterm skips the inner one and still finds the outer Claude Code, so a `/rename` in the tab's own Claude Code counts at once ([window-and-rustermd.md](window-and-rustermd.md#which-claude-code-is-the-tabs-558)).
 - A name that was lost before this change does not come back.
 
 ## What a name may be
@@ -104,3 +104,52 @@ Tab settings has a field **Name** above the feature flags. The name is kept on E
 - A name that is not allowed (see above) is not taken, and is not cut short. The field in the strip stays open with an amber frame until Enter takes a name, Esc leaves or a press elsewhere closes it; Tab settings says why.
 - The edit ends when its tab is closed or another tab is shown; the strip keeps what was typed, when the tab is still there. This also happens when `rusterm tab focus` shows another tab while somebody types: the next keys go to that tab's terminal.
 - Settings or another dialog over Tab settings keeps what its field holds, as Close does.
+
+## Workspace names
+
+Issue: #561 (step 1). Code: `src/unique_names.rs`, `src/dialog.rs`, `src/new_workspace.rs`, `src/shell_commands.rs`, `src/lib.rs`.
+
+Workspace names are unique across **all** profiles of the window, ignoring letter case and invisible characters (reusing `strip_invisible` from `src/pane_name.rs`), and may not contain `:`.
+
+### Rules
+
+- **Explicit name** (dialog, `workspace.create`, `workspace.update`, MCP): trimmed, control characters become `?`. Rejected when it contains `:`, exceeds 64 bytes (unless keeping or only changing letter case of the workspace's own current name), or matches another workspace in any profile:
+  - `A workspace name cannot have a colon.`
+  - `This workspace name is too long.`
+  - `Another workspace is called “<existing>”.` (same profile)
+  - `A workspace in the profile “<profile>” is called “<existing>”.` (other profile)
+- **Automatic name** (folder default, cleared name, `copy_workspaces`, `close_workspace` fallback `~`, `attach_unlisted`, dialog preview): replaces `:` with `-`, falls back to `home` when empty, cuts at a whole UTF-8 character within 64 bytes, and appends `-2`, `-3`, … when taken.
+- **Dialog behavior**: while the Name field follows the folder, it shows the next free name. When an explicit name is refused, the dialog stays open with an amber frame, the warning text below Name, and Save/Create disabled until the text changes. Neither a shell nor a workspace change happens on refusal.
+- **Running tabs**: when the CLI fills `workspace` or `caller_workspace` from `RUSTERM_WORKSPACE` instead of an explicit flag, it passes `workspace_from_env` / `caller_workspace_from_env`, and the window resolves `_caller.session_id` to the workspace that currently holds that tab.
+
+### First-start repair and `names-changed.json`
+
+On start, after both `reattach_from_daemon` and `restored` have built the full window state and before any tab starts a shell, `unique_names::apply_first_start_repair` repairs any workspace name with `:` (replaced with `-`) or duplicates across profiles. A name that is already valid and stands alone always stays wherever it appears in the list (for example `a:b` before `a-b` becomes `a-b-2`, and `api`, `api`, `api-2` keeps `api-2` and renames the second `api` to `api-3`); for duplicates the first stays. Older names longer than 64 bytes are kept intact.
+
+`workspaces.json` keeps its existing schema with no new field and no version bump. When repair is needed and the file is writable:
+
+1. Write a backup copy beside `workspaces.json` (`workspaces.before-unique-names.bak`, or `.bak.2`, `.bak.3`, … when an existing copy differs; never overwrite).
+2. Set aside any unreadable `names-changed.json` as `names-changed.json.bad` (or `.bad.2`, …), then write `names-changed.json` (mode `0600`, atomic rename) with `"pending": true` on the new entries.
+3. Apply the renames and flush `workspaces.json` (reverting in memory if flushing fails).
+4. Clear `"pending"` and rewrite `names-changed.json`.
+
+If `workspaces.json` is not writable or left alone, no workspace is renamed and an error is written to `stderr`. While a workspace entry is pending, it also records `pending_workspace_tabs` (the workspace's tab IDs) so the next start clears `pending` only when that same workspace holds `new`; doubtful pending entries (without proof or whose `new` name was taken by another workspace) are dropped, and `pending_workspace_tabs` is removed once finalized. If a flush times out, memory reverts to the old names while `names-changed.json` keeps `pending: true`; if the queued flush still lands on disk afterwards, the next start verifies the new names and clears `pending`. When there are no faults and no pending entries, no file is written.
+
+`names-changed.json` format (version `1`):
+
+```json
+{
+  "version": 1,
+  "changes": [
+    {
+      "kind": "workspace",
+      "profile": "Work",
+      "old": "docs",
+      "new": "docs-2",
+      "why": "taken"
+    }
+  ]
+}
+```
+
+Fields: `kind` (`"workspace"` or `"tab"`), `profile`, optional `tab_id` (for tabs), `old`, `new`, `why` (`"taken"` or `"colon"`), and optional `pending` (`true` only while the rename has not yet been flushed to `workspaces.json`). The user-facing notice that consumes this file is step 3 of #561.

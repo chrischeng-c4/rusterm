@@ -240,6 +240,9 @@ fn a_pass_without_a_process_table_changes_no_tab_and_the_next_one_tells() {
     let shells = listed(&[(1, 900, ENDED), (2, 901, ENDED), (3, 300, None)]);
     let scanner = Scanner::new(shells, table);
     scanner.set_dir(dir.clone());
+    scanner.set_names(Arc::new(|pid| {
+        claude_session::process_name(pid).or_else(|| (pid == 300).then(|| b"zsh".to_vec()))
+    }));
     let own = info("own", None);
     let (a, b, c) = (slot(Some(own.clone())), slot(Some(own.clone())), slot(None));
     scanner.register(1, Arc::clone(&a));

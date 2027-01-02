@@ -4859,3 +4859,124 @@ fn a_start_without_a_home_folder_ends_only_with_the_new_names() {
     let said = String::from_utf8_lossy(&done.stdout);
     assert!(done.status.success() && said.contains("1 passed"), "{said}");
 }
+
+/// Move from the old app with two workspaces of the same name (#561 step 1):
+/// `move_in` keeps the old names intact so tabs match by name, and the first
+/// start of the window after the move repairs the duplicate once with all tabs
+/// preserved and each change listed once.
+#[test]
+fn a_move_with_duplicate_workspace_names_keeps_all_tabs_and_lists_each_change_once() {
+    let sim = Sim::new();
+    let folder = sim.work();
+    let tab = |id: &str| {
+        json!({
+            "tab_id": id,
+            "folder": folder,
+            "session_name": format!("name-{id}"),
+        })
+    };
+    let document = json!({
+        "version": 1,
+        "selected": 0,
+        "workspaces": [
+            { "name": "dup", "folder": folder, "selected": 0, "tabs": [tab("a")] },
+            { "name": "dup", "folder": folder, "selected": 0, "tabs": [tab("b")] },
+        ]
+    });
+    write(
+        &sim.old_file(),
+        serde_json::to_vec_pretty(&document).unwrap(),
+    );
+    sim.world().sessions.clear();
+    sim.run_tab(1, "dup", "a", None);
+    sim.run_tab(2, "dup", "b", None);
+
+    moved(&drive(&mut sim.mover()));
+    let new_file = sim.new_file();
+    assert!(new_file.exists(), "move_in should write workspaces.json");
+
+    // Start the window on the moved file (restored path, no live daemon needed).
+    let socket = sim.root.join("s/after-move-dup.sock");
+    let control = sim.root.join("s/after-move-dup-ctl.sock");
+    let _ = fs::remove_file(&control);
+    let ctl_for_app = control.clone();
+    let file_for_app = new_file.clone();
+    let mut window = Harness::open(1280., 800., move |wake| {
+        rusterm::live_app_with_daemon_and_control(
+            move || wake.wake(),
+            || {
+                let mut options = rusterm::terminal::SpawnOptions::new("/bin/sh", "/")
+                    .args(["-c", "echo ready; exec cat"])
+                    .env("PATH", "/usr/bin:/bin");
+                options.alone();
+                Ok(rusterm::Launch {
+                    options,
+                    fallback: false,
+                })
+            },
+            surface_platform::Clipboard::memory(),
+            Some(file_for_app),
+            Arc::new(rusterm::notify::NoopNotifier),
+            socket,
+            Some(ctl_for_app),
+        )
+    });
+    window.draw();
+
+    let call = |win: &mut Harness, method: &str, params: Value| -> Value {
+        let ctl = control.clone();
+        let method_owned = method.to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(rusterm::control::send_request(&ctl, &method_owned, params));
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(res) = rx.try_recv() {
+                return res.unwrap_or_else(|e| panic!("{method} failed: {e}"));
+            }
+            assert!(std::time::Instant::now() < deadline, "{method} timed out");
+            win.take_wake(Duration::from_millis(10));
+            win.draw();
+        }
+    };
+
+    let listed = call(&mut window, "workspace.list", json!({}));
+    let ws_names: Vec<&str> = listed["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(ws_names, vec!["dup", "dup-2"]);
+
+    let tabs = call(&mut window, "tab.list", json!({}));
+    let tab_entries = tabs["tabs"].as_array().unwrap();
+    assert_eq!(tab_entries.len(), 2, "{tabs}");
+    assert_eq!(tab_entries[0]["workspace"], "dup");
+    assert_eq!(tab_entries[0]["session_name"], "name-a");
+    assert_eq!(tab_entries[1]["workspace"], "dup-2");
+    assert_eq!(tab_entries[1]["session_name"], "name-b");
+
+    let changed_path = new_file.with_file_name("names-changed.json");
+    let changed: Value = serde_json::from_slice(&fs::read(&changed_path).unwrap()).unwrap();
+    assert_eq!(changed["version"], 1);
+    let entries = changed["changes"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{changed}");
+    assert_eq!(entries[0]["kind"], "workspace");
+    assert_eq!(entries[0]["old"], "dup");
+    assert_eq!(entries[0]["new"], "dup-2");
+    assert_eq!(entries[0]["why"], "taken");
+    assert_ne!(entries[0]["pending"], true);
+
+    let backups: Vec<_> = fs::read_dir(new_file.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("workspaces.") && n.contains("bak")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1, "expected one backup: {backups:?}");
+    drop(window);
+}

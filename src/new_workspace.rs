@@ -172,8 +172,9 @@ pub(crate) struct Form {
     /// The name that the folder of the text `rows_for` gives.
     default_name: String,
     /// `None` when creating a new workspace, `Some(index)` when editing an
-    /// existing workspace's settings.
-    pub editing: Option<usize>,
+    /// The stable key of the workspace being edited (`ws.key.number()`), or
+    /// `None` when creating a new workspace.
+    pub editing: Option<u64>,
     pub folder: String,
     /// The name, once the user has edited it (or pre-filled in Edit mode).
     pub name: Option<String>,
@@ -185,6 +186,8 @@ pub(crate) struct Form {
     chosen: Option<usize>,
     /// Why the folder cannot be used.
     pub error: Option<&'static str>,
+    /// Why the workspace name was refused (`#561`).
+    pub name_error: Option<String>,
     /// The main checkout of the folder that the workspace has.
     pub checkout: Option<PathBuf>,
     /// Create/Save was asked for and the folder is being looked at.
@@ -203,7 +206,7 @@ impl Form {
 
     /// Opens the dialog pre-filled for editing an existing workspace.
     pub fn for_edit(
-        index: usize,
+        workspace_key: u64,
         folder: String,
         name: String,
         layout: WorktreeLayout,
@@ -211,7 +214,7 @@ impl Form {
     ) -> Self {
         Self {
             layout: Some(layout),
-            editing: Some(index),
+            editing: Some(workspace_key),
             folder,
             name: Some(name),
             return_focus_to,
@@ -283,17 +286,33 @@ impl Form {
 
     /// What the Name field shows: the name that the folder gives until the
     /// user writes one. Until the folder was looked at, only its path counts.
-    pub fn name_shown(&self, home: Option<&Path>) -> String {
+    /// When following the folder, returns the free name (`#561`).
+    pub fn name_shown(
+        &self,
+        home: Option<&Path>,
+        taken: &[crate::unique_names::TakenWorkspace],
+    ) -> String {
         match &self.name {
             Some(name) => name.clone(),
-            None if self.rows_for == self.folder => self.default_name.clone(),
-            None => expanded(&self.folder, home).map_or_else(String::new, |path| {
-                discover::default_name(Some(&without_dots(&path)))
-            }),
+            None => {
+                let raw = if self.rows_for == self.folder {
+                    self.default_name.clone()
+                } else {
+                    expanded(&self.folder, home).map_or_else(String::new, |path| {
+                        discover::default_name(Some(&without_dots(&path)))
+                    })
+                };
+                if raw.is_empty() {
+                    raw
+                } else {
+                    crate::unique_names::decide_workspace_auto(taken, &raw)
+                }
+            }
         }
     }
 
     /// The name of the workspace. `default` is the one that its folder gives.
+    #[cfg(test)]
     pub fn name_or(&self, default: &str) -> String {
         match self.name.as_deref().map(str::trim) {
             Some(name) if !name.is_empty() => name.replace(char::is_control, "?"),
