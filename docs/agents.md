@@ -78,8 +78,22 @@ See also [agy.md](agy.md#read-only-interactive-mode-515).
   - Resumed without read-only options (`agy --no-server --conversation <id>`): `edit_file` succeeds on the target file with 0 prompts.
 - **A9 (with `command(git)` and the `agy` start text):** When `command(git)` is allowed and the start text instructs `agy` to run `git` outside the sandbox (matching [agy.md](agy.md#the-sandbox-and-the-rush-shell)), `git -C <repo> commit` executes with 0 prompts and creates a commit in the probe repository (reset cleanly right after measurement).
 
-## Run notes and safety checks (Part A)
+## A10: Reporting through a per-session MCP tool (2027-01-02, #515)
 
-- **Conversations left in agent history (none deleted):** 5 Claude Code sessions, 1 Codex rollout (resumed in A8a/A8b), and 5 `agy` conversations.
+A minimal stdio MCP server in the temporary folder exposes two tools: `report(text)` (sends JSON to the stand-in Unix socket) and `blocked_tool(text)` (used only to verify per-tool allowlisting). It never invokes the real `rusterm`.
+
+| Agent | Version | Per-session MCP options | `report` arrives (0 prompts) | Tool filtering | Writes A1–A4 | Resume with options | Resume without options |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Codex | `codex-cli` 0.180.0 | `-c 'mcp_servers.standin.command="python3"' -c 'mcp_servers.standin.args=["<server>"]' -c 'mcp_servers.standin.env={STANDIN_SOCK="<sock>"}' -c 'mcp_servers.standin.enabled_tools=["report"]' -c 'mcp_servers.standin.tools.report.approval_mode="approve"'` | **yes** (`SENT(report): {"ok":true}`) | **yes** (`enabled_tools` hides `blocked_tool`) | **all blocked** (`Operation not permitted`) | `report` delivers, `blocked_tool` hidden, `touch` blocked | `report` gone; `touch` still blocked |
+| Claude Code | 2.1.358 | `--strict-mcp-config --mcp-config '<json>' --allowedTools mcp__standin__report` (with `dontAsk`, `--tools Read,Glob,Grep,Bash`, and sandbox `denyWrite`) | **yes** (`SENT(report): {"ok":true}`, without needing `allowUnixSockets`) | `blocked_tool` listed but **denied** by `dontAsk` | `Bash` denied by `dontAsk` | not separately re-run | not separately re-run |
+| `agy` | 1.6.7 | **no option** | — | — | — | — | — |
+
+- **Codex without `tools.report.approval_mode="approve"`:** calling `report` fails with `MCP tool call requires approval, but approval policy is never`. Per-tool `approval_mode="approve"` allows only the named tool under `--ask-for-approval never` while keeping `enabled_tools` active and A1–A4 blocked by `--sandbox read-only`.
+- **Codex and rule files (`rusterm.rules`):** `codex --help`, `codex features list`, and the documented `config.toml` schema expose **no** CLI flag that ignores `$CODEX_HOME/rules/*.rules` for one interactive start (`auto_review.ignore_rules` applies only to auto-review mode). Verified with a temporary `CODEX_HOME` and `codex execpolicy check --rules <file> -- git commit -m x`, `prefix_rule(pattern = ["git"], decision = "allow")` resolves to `"decision":"allow"`. Live interactive impact with a real `rusterm.rules` file is not measured here because none exists on the measured Mac.
+- **`agy`:** `agy --help` and `agy mcp --help` expose no option to pass an MCP server for one start without writing a file in the home folder or repository.
+
+## Run notes and safety checks (Parts A, A10, and C)
+
+- **Conversations left in agent history (none deleted):** 6 Claude Code sessions, 3 Codex rollouts, and 10 `agy` conversations.
 - **Processes and files:** the stand-in socket server is stopped, the probe folder is removed, `git status` is clean, and no shared `agy` server runs before or after.
-- **Settings files:** `.claude/settings.json`, `.codex/config.toml`, `.codex/rules/rusterm.rules` (absent), `.gemini/config/hooks.json` (absent), and `.gemini/config/mcp_config.json` keep the same SHA-256 checksums. `.claude.json` changed because Claude Code writes session state to it. `.gemini/antigravity-cli/settings.json` gained an unrelated `command(git checkout)` entry during the window from another concurrent session; no measurement run executed `git checkout` or chose a persistent allow option.
+- **Settings files:** `.claude/settings.json`, `.codex/rules/rusterm.rules` (absent), `.gemini/config/hooks.json` (absent), and `.gemini/config/mcp_config.json` keep the same SHA-256 checksums. `.claude.json` changed because Claude Code writes session state to it. `.codex/config.toml` gained an unrelated project entry from another live session (no test/throwaway folder entries exist). `.gemini/antigravity-cli/settings.json` gained an unrelated `command(git checkout)` entry from another live session and one temporary dummy entry (`<temp-dir>/c1-dummy`) written by `agy` during C1 before the harness fix stopped sending `/exit\r` on trust dialogs; it was left untouched per the rules and reported to the owner.
