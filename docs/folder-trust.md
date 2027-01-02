@@ -55,6 +55,12 @@ All three agents resolve the symlink to the already-trusted checkout and treat a
 
 **Not measured.** Only the owner presses "no" on a trust dialog. Three fresh throwaway repositories were prepared and offered via `rusterm ask`; the owner chose to skip C4 for now. Whether a saved refusal can be distinguished from "never asked" remains open for all three agents.
 
-### C5: Overwriting behavior (#493)
+### C5: Does a running Claude Code overwrite externally added entries in its state file? (#493)
 
-**Not measured.** Whether saving or updating folder-trust settings overwrites other keys or entries is not measured here.
+**Not measured.** Tested with Claude Code 2.1.358 using an isolated temporary `CLAUDE_CONFIG_DIR` and throwaway folder (no sign-in, no copied credentials, and the user's real `~/.claude.json` never touched or modified by these runs):
+
+- At startup without a sign-in, Claude Code creates `$CLAUDE_CONFIG_DIR/.claude.json` (with initial keys such as `changelogLastFetched`, `firstStartTime`, `firstStartVersion`, `hasResetAutoModeOptInForDefaultOffer`, `machineID`, `migrationVersion`, `seenNotifications`, and `userID`; a pre-existing `projects` object was preserved on startup) and opens the theme picker (`Choose the text style`).
+- While Claude Code was running at the theme picker, a made-up top-level key and a made-up entry under `projects` were added to `$CLAUDE_CONFIG_DIR/.claude.json` via atomic replace.
+- Selecting `Dark mode` in the theme picker wrote `{"theme": "dark"}` to `$CLAUDE_CONFIG_DIR/settings.json` (**not** to `.claude.json`) and opened `Select login method:`.
+- Ending the process with `Ctrl+D`, `Ctrl+C`, `Esc`, and `SIGTERM` (without signing in) exited with code `143` and performed **no further write** to `$CLAUDE_CONFIG_DIR/.claude.json` (SHA-256 and `mtime` matched the injected file).
+- Because Claude Code does not write to `.claude.json` again after startup without a sign-in, whether a running signed-in session overwrites externally added top-level keys or `projects` entries remains **not measured**.
