@@ -443,6 +443,7 @@ impl InProcessTransport {
     }
 
     fn deliver_now(&self, message: Message) -> Answer {
+        let has_handover = message.guard.handover.is_some();
         let write = |bytes: &[u8]| self.write_now(bytes);
         let keys_are_drawn = || {
             self.last_keys
@@ -462,14 +463,14 @@ impl InProcessTransport {
             keys_are_drawn: Some(&keys_are_drawn),
             write: &write,
         };
-        if let Some(check) = &message.guard.before_send {
+        if message.guard.has_check() {
             let now = Now {
                 screen: self.terminal.snapshot(),
                 exit: self.terminal.exit_status(),
                 status: self.terminal.program_status(),
                 typed: self.user_input_seq(),
             };
-            if let Some(why) = check(&now) {
+            if let Some(why) = message.guard.may_write(&now) {
                 return Answer::Not {
                     why,
                     stashed: false,
@@ -477,7 +478,9 @@ impl InProcessTransport {
             }
         }
         let answer = try_now(&mut tab, &message);
-        if matches!(answer, Answer::Sent(_)) || crate::msg_queue::is_unclear_delivery(answer) {
+        if !has_handover
+            && (matches!(answer, Answer::Sent(_)) || crate::msg_queue::is_unclear_delivery(answer))
+        {
             self.turn_marks.note_enter(crate::turn_over::now_ns());
         }
         answer
@@ -659,7 +662,7 @@ impl SessionTransport for InProcessTransport {
     }
 
     fn deliver(&self, message: Message) -> Answer {
-        if message.guard.before_send.is_some() {
+        if message.guard.has_check() {
             // Serialize guarded background handover through hold_input (#570) so
             // no admitted write or concurrent user input can land between the
             // final sign check and the first written byte.
@@ -907,6 +910,7 @@ mod tests {
                         .load(Ordering::Acquire)
                         .then_some(crate::deliver::Why::Working)
                 })),
+                handover: None,
             },
         };
         let deliver_transport = transport.clone();
@@ -925,7 +929,10 @@ mod tests {
             if len >= 1 {
                 break;
             }
-            assert!(Instant::now() < deadline, "deliver never queued behind hold");
+            assert!(
+                Instant::now() < deadline,
+                "deliver never queued behind hold"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         // New turn begins while hold is active.

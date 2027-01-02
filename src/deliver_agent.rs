@@ -284,7 +284,7 @@ pub(super) fn attempt(
         return Ok(Err(why));
     }
     if first.screen.scroll_offset > 0 {
-        if message.guard.empty_only {
+        if message.guard.empty_only() {
             return Ok(Err(Why::ScrolledUp));
         }
         tab.to_bottom();
@@ -307,10 +307,8 @@ pub(super) fn attempt(
         return Ok(Err(Why::Ended));
     }
     // Re-check background-handover guard after rests() directly before the first byte.
-    if let Some(check) = &message.guard.before_send {
-        if let Some(why) = check(&now) {
-            return Ok(Err(why));
-        }
+    if let Some(why) = message.guard.may_write(&now) {
+        return Ok(Err(why));
     }
     if !message.call.begin() {
         return Ok(Err(Why::Gone));
@@ -352,6 +350,8 @@ pub(super) fn attempt(
         return Ok(Err(Why::Ended));
     }
     note_work(message, &now);
+    // Rule 3: stamp Enter immediately before handing it over.
+    message.guard.note_before_enter();
     if let Err(error) = tab.write(ENTER) {
         course.entered = error.kind() != io::ErrorKind::Interrupted || may_arrive(&error);
         return Err(error);

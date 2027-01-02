@@ -464,16 +464,19 @@ impl Shared {
             Change::Message { message, reply } => {
                 // The sender hears of a loss, so the log does not.
                 course.left = 0;
+                let allow_transient = message.guard.is_background();
                 let mut tab = InTurn {
                     shared: self,
                     course,
                     lost: Ok(()),
+                    wrote: false,
+                    allow_transient_look: allow_transient,
                 };
                 // Re-check background-handover guard with live state and marks
                 // right when this message gets its turn in the input queue.
-                let answer = if let Some(check) = &message.guard.before_send {
+                let answer = if message.guard.has_check() {
                     match tab.look() {
-                        Ok(now) => match check(&now) {
+                        Ok(now) => match message.guard.may_write(&now) {
                             Some(why) => Answer::Not {
                                 why,
                                 stashed: false,
@@ -494,8 +497,8 @@ impl Shared {
                                     stashed: false,
                                 }
                             } else {
-                                // Nothing was written: keep the tab and queued
-                                // user keys intact, and retry the message.
+                                // Rule 1: nothing was written; keep the tab and
+                                // queued user keys intact, and retry the message.
                                 Answer::Not {
                                     why: deliver::Why::Slow,
                                     stashed: false,
@@ -755,14 +758,33 @@ struct InTurn<'a> {
     course: &'a mut Course,
     /// The first write that failed. What waits behind it is dropped then.
     lost: io::Result<()>,
+    /// True once any byte write was attempted during this turn.
+    wrote: bool,
+    /// Rule 1: transient `look()` errors before the first byte do not drop
+    /// queued user keys or fail a guarded message.
+    allow_transient_look: bool,
 }
 
 impl Tab for InTurn<'_> {
     fn look(&mut self) -> io::Result<Now> {
-        self.shared.look(self.course)
+        match self.shared.look(self.course) {
+            Ok(now) => Ok(now),
+            Err(error) => {
+                let gone = self.shared.given_up(self.course)
+                    || crate::window_transport::daemon_gone(&error);
+                if self.allow_transient_look && !self.wrote && !gone {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, error));
+                }
+                if self.lost.is_ok() {
+                    self.lost = Err(error.kind().into());
+                }
+                Err(error)
+            }
+        }
     }
 
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.wrote = true;
         let sent = self.shared.write(bytes, self.course);
         if let (Err(error), Ok(())) = (&sent, &self.lost) {
             self.lost = Err(error.kind().into());
@@ -1202,6 +1224,7 @@ mod tests {
             guard: deliver::TurnGuard {
                 empty_only: true,
                 before_send: Some(Arc::new(|_| None)),
+                handover: None,
             },
         };
         queue.put(Change::Message { message, reply }).unwrap();
@@ -1335,6 +1358,7 @@ mod tests {
             guard: deliver::TurnGuard {
                 empty_only: true,
                 before_send: Some(Arc::new(|_| None)),
+                handover: None,
             },
         };
         queue.put(Change::Message { message, reply }).unwrap();

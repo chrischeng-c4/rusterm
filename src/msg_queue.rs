@@ -971,11 +971,12 @@ struct TabQueue {
     /// across `Retry -> BoxChecked(Empty) -> Saving -> HandingOver -> Delivered`
     /// so backoff grows even when the box check disagrees with delivery (#560).
     retry_backoff: Option<(u64, Duration)>,
-    /// Whether the tab transitioned to a busy state (`!may_send`) while the
-    /// head message was in `Phase::HandingOver`, so a fast `Running -> Idle`
-    /// turn finishing before `StepEvent::Delivered` arrives skips the 30 s
-    /// `AwaitStart` gap.
-    saw_busy_during_handover: bool,
+    /// Single delivery object for the in-flight `HandingOver` attempt (#567).
+    active_handover: Option<Arc<deliver::Handover>>,
+    /// Timestamp (Unix ns) when the tab was last observed in a busy state
+    /// (`!may_send`) during `Phase::HandingOver`. Only counts for skipping
+    /// `AwaitStart` when `enter_sent_ns > 0 && last_busy_ns >= enter_sent_ns`.
+    last_busy_ns: u64,
 }
 
 impl Default for TabQueue {
@@ -984,8 +985,23 @@ impl Default for TabQueue {
             messages: VecDeque::new(),
             phase: Phase::Ready,
             retry_backoff: None,
-            saw_busy_during_handover: false,
+            active_handover: None,
+            last_busy_ns: 0,
         }
+    }
+}
+
+/// Whether `Phase::HandingOver` should observe `state` right now to record
+/// `last_busy_ns` once per pre-Enter foreign turn or once after Enter.
+fn handover_needs_busy_mark(q: &TabQueue, state: TabState) -> bool {
+    if !matches!(q.phase, Phase::HandingOver(_)) || !is_busy(state.status) || may_send(state) {
+        return false;
+    }
+    let enter_ns = q.active_handover.as_ref().map_or(0, |h| h.enter_sent_ns());
+    if enter_ns > 0 {
+        q.last_busy_ns < enter_ns
+    } else {
+        q.last_busy_ns == 0
     }
 }
 
@@ -1681,12 +1697,14 @@ impl MsgQueue {
         let saw_busy_now =
             matches!(prev, Phase::HandingOver(_)) && is_busy(state.status) && !may_send(state);
         if saw_busy_now {
-            q.saw_busy_during_handover = true;
+            q.last_busy_ns = q.last_busy_ns.max(crate::turn_over::now_ns().max(1));
         }
+        let enter_ns = q.active_handover.as_ref().map_or(0, |h| h.enter_sent_ns());
         let (mut next, effects) = step(prev, event, front.as_ref(), state, now);
         if is_delivered_event
             && matches!(next, Phase::AwaitStart { .. })
-            && q.saw_busy_during_handover
+            && enter_ns > 0
+            && q.last_busy_ns >= enter_ns
         {
             if is_idle(state.status) {
                 next = Phase::Ready;
@@ -1695,7 +1713,8 @@ impl MsgQueue {
             }
         }
         if !matches!(next, Phase::HandingOver(_)) {
-            q.saw_busy_during_handover = false;
+            q.active_handover = None;
+            q.last_busy_ns = 0;
         }
         // Keep retry backoff across Retry -> BoxChecked(Empty) -> Saving ->
         // HandingOver -> Delivered(retryable) so the delay grows even when the
@@ -2091,10 +2110,7 @@ impl Rusterm {
         let now = Instant::now();
         for (tab_id, q) in &self.msg_queue.tabs {
             let state = self.queue_tab_state(tab_id, sessions);
-            if (matches!(q.phase, Phase::HandingOver(_))
-                && !q.saw_busy_during_handover
-                && is_busy(state.status)
-                && !may_send(state))
+            if handover_needs_busy_mark(q, state)
                 || phase_is_due(&q.phase, q.messages.front(), state, now)
             {
                 return true;
@@ -2519,11 +2535,8 @@ impl Rusterm {
             for _ in 0..3 {
                 let state = self.queue_tab_state(&tab_id, sessions);
                 if let Some(q) = self.msg_queue.tabs.get_mut(&tab_id) {
-                    if matches!(q.phase, Phase::HandingOver(_))
-                        && is_busy(state.status)
-                        && !may_send(state)
-                    {
-                        q.saw_busy_during_handover = true;
+                    if handover_needs_busy_mark(q, state) {
+                        q.last_busy_ns = q.last_busy_ns.max(crate::turn_over::now_ns().max(1));
                     }
                 }
                 let due = self
@@ -2787,18 +2800,13 @@ impl Rusterm {
         let pending_events = Arc::clone(&self.msg_queue.pending_events);
         let tx = self.starts.tx.clone();
         let tab_id = msg.tab_id.clone();
+        // Rule 2: fix the recipient before the first look. Only shell tabs use
+        // `For::Anyone`; agent messages can never fall back to a shell command.
         let whom = match msg.expected_program {
             ProgramKind::Claude => For::Claude,
-            _ => For::Anyone,
-        };
-        let mut message = Message {
-            text: msg.formatted.clone(),
-            paste: false,
-            call: control::Call::default(),
-            came: Instant::now(),
-            whom,
-            met: deliver::Met::default(),
-            guard: deliver::TurnGuard::default(),
+            ProgramKind::Agy => For::Agent(Program::Agy),
+            ProgramKind::Codex => For::Agent(Program::Codex),
+            ProgramKind::Shell => For::Anyone,
         };
         let msg_for_reply = msg.clone();
         let msg_id = msg.id;
@@ -2808,6 +2816,32 @@ impl Rusterm {
         let sessions_dir = self.tab_claude_sessions_dir(&msg.tab_id);
         let turn_over_dir = self.turn_over_dir();
         let program = state.program;
+        let marks = to.turn_marks();
+        let handover = match turn_over_expected.clone() {
+            Some(expected) => deliver::Handover::new_background(
+                live_id,
+                program,
+                expected,
+                turn_over_dir.clone(),
+                sessions_dir.clone(),
+                to.pid(),
+                marks,
+            ),
+            None => deliver::Handover::new_normal(marks),
+        };
+        if let Some(q) = self.msg_queue.tabs.get_mut(&msg.tab_id) {
+            q.active_handover = Some(Arc::clone(&handover));
+            q.last_busy_ns = 0;
+        }
+        let message = Message {
+            text: msg.formatted.clone(),
+            paste: false,
+            call: control::Call::default(),
+            came: Instant::now(),
+            whom,
+            met: deliver::Met::default(),
+            guard: deliver::TurnGuard::from_handover(Arc::clone(&handover)),
+        };
         let spawned = std::thread::Builder::new()
             .name("msg-queue-deliver".into())
             .spawn(move || {
@@ -2896,51 +2930,6 @@ impl Rusterm {
                         }
                         return;
                     }
-                    // Final look runs inside the input queue right before typing,
-                    // with live state from rustermd and current Enter/status marks.
-                    let expected_for_guard = expected.clone();
-                    let dir_for_guard = turn_over_dir.clone();
-                    let sessions_for_guard = sessions_dir.clone();
-                    let marks_for_guard = to.turn_marks();
-                    let shell_pid = to.pid();
-                    message.guard = deliver::TurnGuard {
-                        empty_only: true,
-                        before_send: Some(Arc::new(move |now: &crate::transport::Now| {
-                            if now.exit.is_some() {
-                                return Some(deliver::Why::Ended);
-                            }
-                            let Some(status) = now.status.as_ref() else {
-                                // Missing state stops delivery and stays queued (retryable).
-                                return Some(deliver::Why::Working);
-                            };
-                            match status.state {
-                                State::Blocked => Some(deliver::Why::Question),
-                                State::Error => Some(deliver::Why::Working),
-                                State::Working => {
-                                    let Some(dir) = dir_for_guard.as_deref() else {
-                                        return Some(deliver::Why::Working);
-                                    };
-                                    let env = crate::turn_over::LiveProcEnv::snapshot(
-                                        shell_pid,
-                                        sessions_for_guard.clone(),
-                                    );
-                                    let again = crate::turn_over::evaluate(
-                                        dir,
-                                        live_id,
-                                        program,
-                                        status,
-                                        &marks_for_guard,
-                                        &now.screen,
-                                        &env,
-                                        crate::turn_over::now_ns(),
-                                    );
-                                    (again.as_ref() != Some(&expected_for_guard))
-                                        .then_some(deliver::Why::Working)
-                                }
-                                State::Idle | State::Done => None,
-                            }
-                        })),
-                    };
                 }
                 let overall_end = Instant::now() + DELIVERY_WINDOW;
                 let mut stopped_state: Option<State> = None;

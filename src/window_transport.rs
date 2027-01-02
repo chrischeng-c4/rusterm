@@ -944,6 +944,7 @@ impl SessionTransport for WindowTransport {
     }
 
     fn deliver(&self, message: Message) -> Answer {
+        let has_handover = message.guard.handover.is_some();
         let (reply, answer) = sync_channel(1);
         let size = message.text.len();
         let why = |error: io::Error| match error.kind() {
@@ -962,7 +963,12 @@ impl SessionTransport for WindowTransport {
             why,
             stashed: false,
         });
-        if matches!(answer, Answer::Sent(_)) || crate::msg_queue::is_unclear_delivery(answer) {
+        // Rule 3: when Handover is present, note_before_enter() already recorded
+        // the timestamp right before ENTER was written; never overwrite it with
+        // a late post-reply timestamp.
+        if !has_handover
+            && (matches!(answer, Answer::Sent(_)) || crate::msg_queue::is_unclear_delivery(answer))
+        {
             self.mirror
                 .turn_marks
                 .note_enter(crate::turn_over::now_ns());
@@ -1942,6 +1948,7 @@ mod tests {
                         None
                     }
                 })),
+                handover: None,
             },
             ..message("should not land".into())
         };

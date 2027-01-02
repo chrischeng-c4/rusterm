@@ -213,6 +213,7 @@ fn agent_background_guard_rechecks_after_rests_before_first_byte() {
                 calls_in.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 Some(Why::Working)
             })),
+            handover: None,
         },
     };
     let mut tab = CodexTab::new(FakeCodex::default());
