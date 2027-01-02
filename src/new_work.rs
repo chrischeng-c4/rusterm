@@ -1078,8 +1078,9 @@ pub(crate) fn start(
     };
     let from_caller = caller_id.is_some();
     let workspace = if let Some((sid, _)) = caller_id {
-        // Ask the window once so workspace name, folder and layout come from
-        // the same atomic read. Never parse the returned name as an index.
+        // Ask the window once so workspace name, folder, layout and caller
+        // read-only state come from the same atomic read. Never parse the
+        // returned name as an index.
         let listed = ask(
             &env.socket,
             "workspace.list",
@@ -1089,6 +1090,13 @@ pub(crate) fn start(
         .map_err(|failed| {
             failed.explained(|why| format!("cannot verify calling tab #{sid} workspace: {why}"))
         })?;
+        if listed["caller_read_only"].as_bool() == Some(true) {
+            return Err(
+                crate::roles::check_read_only_caller_method("tab.open", &json!({}))
+                    .unwrap_err()
+                    .into(),
+            );
+        }
         let entry = listed
             .get("caller_workspace")
             .filter(|v| v.is_object())
@@ -1121,6 +1129,13 @@ pub(crate) fn start(
         }
     } else {
         let workspaces = ask(&env.socket, "workspace.list", pin(json!({})), patience)?;
+        if workspaces["caller_read_only"].as_bool() == Some(true) {
+            return Err(
+                crate::roles::check_read_only_caller_method("tab.open", &json!({}))
+                    .unwrap_err()
+                    .into(),
+            );
+        }
         workspace(&workspaces, request.workspace.as_deref())?
     };
     let repo = repository(&env.cwd, &workspace, &request.name)?;
@@ -1137,24 +1152,6 @@ pub(crate) fn start(
             Some(Path::new(crate::roles::CODEX_SYSTEM_RULES_DIR)),
         ) {
             return Err(in_repo(reason).into());
-        }
-    }
-
-    // Rule 12 preflight: refuse a read-only caller before creating any branch or worktree.
-    if let Ok(Some((sid, _))) = crate::caller_identity(&env.socket) {
-        if let Ok(status) = ask(
-            &env.socket,
-            "tab.status",
-            pin(json!({ "session_id": sid })),
-            patience,
-        ) {
-            if status["read_only"].as_bool() == Some(true) {
-                return Err(
-                    crate::roles::check_read_only_caller_method("tab.open", &json!({}))
-                        .unwrap_err()
-                        .into(),
-                );
-            }
         }
     }
 

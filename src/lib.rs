@@ -7497,6 +7497,34 @@ fn handle_control_request(
     later::answer(shared, sessions, pending, result);
 }
 
+/// Returns whether `params["_caller"]` names a read-only tab (#515, Rule 12).
+///
+/// Until #446 authenticates the caller tab from the OS connection, this uses
+/// `params["_caller"]` as a guard against mistakes (not a security boundary).
+/// Requests without a tab identity cannot be attributed and return `false`.
+fn is_caller_read_only(rusterm: &Rusterm, params: &serde_json::Value) -> bool {
+    let Some(caller) = params.get("_caller") else {
+        return false;
+    };
+    let Some(sid) = caller.get("session_id").and_then(serde_json::Value::as_u64) else {
+        return false;
+    };
+    let Some(p) = rusterm.owner(sid) else {
+        return false;
+    };
+    if let Some(pid) = caller.get("profile_id").and_then(serde_json::Value::as_str) {
+        if pid != rusterm.profiles[p].profile.id {
+            return false;
+        }
+    }
+    rusterm.profiles[p]
+        .workspaces
+        .iter()
+        .flat_map(|w| &w.sessions)
+        .find(|s| s.live == Some(sid))
+        .is_some_and(|s| s.read_only)
+}
+
 /// Single entry point checking whether `_caller` names a read-only tab and,
 /// if so, enforcing [`roles::CONTROL_METHODS_READ_ONLY_TABLE`] (#515, Rule 12).
 ///
@@ -7508,28 +7536,7 @@ fn check_read_only_tab_access(
     method: &str,
     params: &serde_json::Value,
 ) -> Result<(), String> {
-    let Some(caller) = params.get("_caller") else {
-        return Ok(());
-    };
-    let Some(sid) = caller.get("session_id").and_then(serde_json::Value::as_u64) else {
-        return Ok(());
-    };
-    let is_read_only = shared.0.with(|h| {
-        let Some(p) = h.owner(sid) else {
-            return false;
-        };
-        if let Some(pid) = caller.get("profile_id").and_then(serde_json::Value::as_str) {
-            if pid != h.profiles[p].profile.id {
-                return false;
-            }
-        }
-        h.profiles[p]
-            .workspaces
-            .iter()
-            .flat_map(|w| &w.sessions)
-            .find(|s| s.live == Some(sid))
-            .is_some_and(|s| s.read_only)
-    });
+    let is_read_only = shared.0.with(|h| is_caller_read_only(h, params));
     if is_read_only {
         roles::check_read_only_caller_method(method, params)
     } else {
@@ -8371,32 +8378,38 @@ fn rpc_workspace_list(
     state: ReadSignal<Rusterm>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let (workspace_sort, workspaces, caller_workspace) = state.with(|rusterm| {
-        let caller_workspace = if params
-            .get("workspace_from_env")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-        {
-            let idx = resolve_request_workspace_index(rusterm, params)?;
-            workspace_info_json(rusterm, idx)
-        } else {
-            None
-        };
-        let workspaces: Vec<serde_json::Value> = (0..rusterm.workspaces.len())
-            .filter_map(|i| workspace_info_json(rusterm, i))
-            .collect();
-        Ok::<_, String>((
-            rusterm.workspace_sort.as_str(),
-            workspaces,
-            caller_workspace,
-        ))
-    })?;
+    let (workspace_sort, workspaces, caller_workspace, caller_read_only) =
+        state.with(|rusterm| {
+            let caller_workspace = if params
+                .get("workspace_from_env")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                let idx = resolve_request_workspace_index(rusterm, params)?;
+                workspace_info_json(rusterm, idx)
+            } else {
+                None
+            };
+            let caller_read_only = is_caller_read_only(rusterm, params);
+            let workspaces: Vec<serde_json::Value> = (0..rusterm.workspaces.len())
+                .filter_map(|i| workspace_info_json(rusterm, i))
+                .collect();
+            Ok::<_, String>((
+                rusterm.workspace_sort.as_str(),
+                workspaces,
+                caller_workspace,
+                caller_read_only,
+            ))
+        })?;
     let mut out = serde_json::json!({
         "workspace_sort": workspace_sort,
         "workspaces": workspaces,
     });
     if let Some(ws) = caller_workspace {
         out["caller_workspace"] = ws;
+    }
+    if caller_read_only {
+        out["caller_read_only"] = serde_json::json!(true);
     }
     Ok(out)
 }

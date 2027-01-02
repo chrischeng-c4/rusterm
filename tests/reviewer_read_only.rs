@@ -164,7 +164,18 @@ impl MockApp {
                             s.methods.push(method.clone());
                             match method.as_str() {
                                 "profile.current" | "profile.roles" => s.profile.clone(),
-                                "workspace.list" => json!({"workspaces": s.workspaces}),
+                                "workspace.list" => {
+                                    let mut out = json!({"workspaces": s.workspaces});
+                                    if params["workspace_from_env"].as_bool() == Some(true) {
+                                        if let Some(ws) = s.workspaces.first() {
+                                            out["caller_workspace"] = ws.clone();
+                                        }
+                                    }
+                                    if s.caller_read_only {
+                                        out["caller_read_only"] = json!(true);
+                                    }
+                                    out
+                                }
                                 "tab.list" => json!({"tabs": s.tabs}),
                                 "tab.status" => {
                                     json!({"session_id": params["session_id"], "program": s.program, "status": s.status, "read_only": s.caller_read_only})
@@ -2092,6 +2103,11 @@ fn wt_new_from_read_only_caller_refuses_before_creating_branch_or_worktree() {
     assert!(
         stderr.contains("read-only"),
         "expected read-only refusal message, got: {stderr}"
+    );
+    assert!(
+        !app.methods().iter().any(|m| m == "tab.status"),
+        "caller read-only check must reuse workspace.list without an extra tab.status call: {:?}",
+        app.methods()
     );
     assert!(
         !app.methods().iter().any(|m| m == "tab.open"),

@@ -266,7 +266,7 @@ fn live_window_refuses_mutating_calls_from_read_only_tab_and_keeps_guard_after_r
         .to_owned();
     let caller = json!({"session_id": ro_sid, "profile_id": profile_id});
 
-    // Allowed calls succeed.
+    // Allowed calls succeed, and workspace.list reports caller_read_only from one read.
     let list_ok = rpc(
         &mut harness,
         &socket,
@@ -274,6 +274,20 @@ fn live_window_refuses_mutating_calls_from_read_only_tab_and_keeps_guard_after_r
         json!({"_caller": caller}),
     );
     assert!(list_ok["error"].is_null(), "{list_ok}");
+    let ws_ro = rpc(
+        &mut harness,
+        &socket,
+        "workspace.list",
+        json!({"_caller": caller}),
+    );
+    assert!(ws_ro["error"].is_null(), "{ws_ro}");
+    assert_eq!(ws_ro["result"]["caller_read_only"], json!(true), "{ws_ro}");
+    let ws_plain = rpc(&mut harness, &socket, "workspace.list", json!({}));
+    assert!(ws_plain["error"].is_null(), "{ws_plain}");
+    assert!(
+        ws_plain["result"].get("caller_read_only").is_none(),
+        "caller_read_only must be omitted when caller is not read-only: {ws_plain}"
+    );
     let hist_ok = rpc(
         &mut harness,
         &socket,
