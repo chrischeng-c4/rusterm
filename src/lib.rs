@@ -828,19 +828,11 @@ pub(crate) fn resolved_claude(
 ) -> HeldClaude {
     if let Some(info) = detected {
         if info.inner {
-            let seen = session.claude_name.clone().or_else(|| {
-                pane_name::keep_owner_for_inner(
-                    session.session_name.as_deref(),
-                    session.named_here,
-                    session.claude_session_id.as_deref(),
-                    session.claude_name.as_ref(),
-                )
-            });
             return HeldClaude {
-                id: Some(info.id.clone()),
+                id: session.claude_session_id.clone(),
                 name: session.session_name.clone(),
-                seen,
-                resume_pending: false,
+                seen: session.claude_name.clone(),
+                resume_pending: session.resume_pending,
             };
         }
         let (name, seen) = pane_name::follow(

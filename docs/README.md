@@ -31,13 +31,13 @@ Technical documentation for Rusterm's runtime architecture, invariants, and oper
 Not written yet (listed without links to avoid broken references):
 
 - `docs/status-and-messaging.md` — Status detection, draft safety, send-once, `unknown`, and message queue (planned, #524).
-- `docs/storage.md` — On-disk files, schemas/versions, locks, atomic writes, and Keychain layout (planned, #525).
 
 ## All documents
 
 ### Architecture, lifecycle, and runtime
 
 - [architecture.md](architecture.md) — `active` — Processes, IPC sockets, spawn/death rules, guarantees, and entrypoints.
+- [storage.md](storage.md) — `active` — On-disk files, schemas/versions, locks, atomic writes, Keychain layout, and foreign files (#525).
 - [lifecycle-and-state.md](lifecycle-and-state.md) — `active` — Tab lifecycle (kept vs. lost), version compatibility matrices, and Release/Preview isolation.
 - [window-and-rustermd.md](window-and-rustermd.md) — `active` — Non-blocking window mirror and `rustermd` transport design.
 - [restart-window.md](restart-window.md) — `active` — Window restart, update prompt, and restore-on-show flow.
@@ -75,6 +75,8 @@ Not written yet (listed without links to avoid broken references):
 
 ### Agents, terminal, and UI
 
+- [agents.md](agents.md) — `active` — Measured interactive agent capabilities, including read-only reviewer launch (#515).
+- [folder-trust.md](folder-trust.md) — `active` — Measured folder-trust behavior for Claude Code, `agy`, and Codex (#493).
 - [agy.md](agy.md) — `active` — Antigravity CLI (`agy`) tab integration design and measurements.
 - [codex.md](codex.md) — `active` — Codex CLI (`codex`) tab integration design and measurements.
 - [context-usage.md](context-usage.md) — `active` — Claude Code context usage via `statusline-tap`.

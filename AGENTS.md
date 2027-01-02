@@ -24,6 +24,7 @@ When a pull request changes invisible runtime behavior, update the canonical doc
 | Changed area | Update this doc |
 | --- | --- |
 | Processes, sockets, spawn/death, Hive entrypoint | [docs/architecture.md](docs/architecture.md) |
+| Added or changed stored file, lock, or Keychain entry | [docs/storage.md](docs/storage.md) |
 | Added, renamed, or superseded `docs/*.md` file | [docs/README.md](docs/README.md) |
 
 Additional canonical docs will be added to this table once written (#523–#527).
