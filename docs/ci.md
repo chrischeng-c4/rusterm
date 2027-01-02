@@ -19,7 +19,7 @@ A draft cannot be merged, and a push to it brings no check with the name `gate`.
 | Pull request, draft | yes | no | `gate (draft)` |
 | Pull request, ready | yes | yes | `gate` |
 | Pull request into `main`, ready, only documents | yes | no | `gate` |
-| Push to `main`, see below | yes | yes, whatever changed | `gate` |
+| Push to `main`, see below | yes | yes, unless its content has been tested | `gate` |
 | By hand | yes | yes | `gate (by hand)` |
 
 - `linux`: `cargo fmt --check`, the search for the old name of the app (`scripts/ci-names.sh`), and the docs index and link check (`scripts/ci-docs.sh`). It comes first: when it fails, no macOS job starts.
@@ -27,13 +27,13 @@ A draft cannot be merged, and a push to it brings no check with the name `gate`.
 - `lint`: clippy. `test`: all tests, in two parts (`scripts/test-part.sh`, see below). Both start when `linux` and `files` are done; the tests do not wait for clippy (#487). A red `linux` job starts neither.
 - The last job decides (`scripts/ci-gate.sh`).
 
-A full run takes about 11 to 13 minutes and uses about 25 minutes of macOS, `dmg` about 8 more. The Linux jobs take less than a minute. Before the change of #487 it took 18 to 22 minutes and about 34 minutes of macOS (three runs on `main`, 2026-12-28). The first full run after it took 12 and a half minutes, with no build cache yet; a part builds about 80 seconds faster once `main` has saved one.
+A full run takes about 12 to 15 minutes without a build cache and uses about 25 minutes of macOS, `dmg` about 8 more. The time with a cache is taken from the first runs after #487. The Linux jobs take less than a minute. Before the change of #487 it took 18 to 22 minutes and about 34 minutes of macOS (three runs on `main`, 2026-12-28). A part builds about 80 seconds faster once `main` has saved a cache.
 
 When a draft becomes ready while its run goes on, the new run replaces it. A run by hand and the run of a pull request do not cancel each other.
 
 On `main` a run that has started goes on to its end. Only one run waits behind it: when another commit comes, the waiting run is cancelled and the newer one waits. So not every commit of `main` has a run of its own, but the newest one always gets it, and it tests everything before it too.
 
-`dmg` does not run for a draft either. It runs when a pull request that changes the packaging becomes ready, by hand and for tags; see [release-dmg.md](release-dmg.md).
+`dmg` does not run for a draft either. It runs when a pull request that changes the packaging (the list `paths` in `dmg.yml`, with each script that the DMG uses by name) becomes ready, by hand and for tags; see [release-dmg.md](release-dmg.md).
 
 ## How the tests run
 
@@ -45,7 +45,27 @@ A part builds all its targets first (`cargo test --no-run`) and then runs severa
 
 - Each file is still one program with the threads of libtest. A lock or a `OnceLock` inside a file keeps its meaning. It does **not** keep two files apart: a new test must not use a fixed folder, socket or port that another file uses too. Put the process id in the name.
 - A new test with a limit of a second or two puts its file into `alone`, and into `ALONE` in `tests/ci_parts.rs`. A long limit and a loop that looks until it is true are better: then the file runs beside others.
-- The output of a file is printed in one piece when the file ends, so the order in the log changes from run to run. A failed file is named again at the end: `failed: --test <name>`.
+- A file is named when it starts (`start --test <name>`). The output of a file is printed in one piece when the file ends, so the order in the log changes from run to run. A failed file is named again at the end: `failed: --test <name>`.
+- Part 1 has the unit tests, the doc tests and the files in `part_1`; part 2 has every other file. So a new file runs without a change. `tests/ci_parts.rs` compares the targets of the two parts with those of Cargo, and lets the script pass nothing to cargo that would choose among the tests of a target.
+- The tests are built with `CARGO_PROFILE_TEST_DEBUG=line-tables-only`: a backtrace still has the file and the line.
+
+On your own computer, `cargo test --workspace --locked` runs the same tests, one file after the other, and needs nothing else.
+
+## The build cache
+
+`lint` and the test parts keep the built dependencies (`Swatinem/rust-cache`). Only a run on `main` saves them (`save-if`): a cache of a pull request had the same key as the one of `main`, 2.9 GB of the 10 GB of the repository, and GitHub throws entries away when it is full. The price: a pull request that changes `Cargo.lock`, the toolchain or a `CARGO_…` variable of the workflow builds the dependencies again on each run, until `main` has it. After the merge of such a change the first run on `main` still builds them all, and saves the new cache.
+
+## How the tests run
+
+A part builds all its targets first (`cargo test --no-run`) and then runs several test files at the same time, each with its own `cargo test --test <name>` (#487). The runner has three cores:
+
+- One **heavy** file at a time: the files in `heavy` of the script. They use the processor or the disk, and beside each other they get slower, not faster (measured on the runner: `bundle_rush` took 61 s alone and 162 s among three others).
+- Beside it two other files, which mostly wait (`RUSTERM_TEST_JOBS`).
+- After them, with nothing beside them: the unit tests of the library and the files in `alone`. Their tests say that something did not wait, or has happened after a short time, and fail when the runner is a second or two late.
+
+- Each file is still one program with the threads of libtest. A lock or a `OnceLock` inside a file keeps its meaning. It does **not** keep two files apart: a new test must not use a fixed folder, socket or port that another file uses too. Put the process id in the name.
+- A new test with a limit of a second or two puts its file into `alone`, and into `ALONE` in `tests/ci_parts.rs`. A long limit and a loop that looks until it is true are better: then the file runs beside others.
+- A file is named when it starts (`start --test <name>`). The output of a file is printed in one piece when the file ends, so the order in the log changes from run to run. A failed file is named again at the end: `failed: --test <name>`.
 - Part 1 has the unit tests, the doc tests and the files in `part_1`; part 2 has every other file. So a new file runs without a change. `tests/ci_parts.rs` compares the targets of the two parts with those of Cargo, and lets the script pass nothing to cargo that would choose among the tests of a target.
 - The tests are built with `CARGO_PROFILE_TEST_DEBUG=line-tables-only`: a backtrace still has the file and the line.
 
@@ -71,6 +91,20 @@ A ruleset requires one check for `main`: `gate`. Nothing else is required. GitHu
 - It has the name `gate` only for a push and for a pull request that is not a draft. If a draft had a green or skipped `gate`, the pull request could merge untested in the moment it becomes ready. Without it the check is missing, GitHub waits, and the run that starts with "ready" brings it.
 - It passes only when `linux`, `files`, `lint` and both test parts succeeded. There is one exception: `lint` and `test` may be skipped when `files` succeeded and said that only documents change.
 - For a draft it passes when `linux` and `files` succeeded.
+
+## A push to `main` whose content has been tested
+
+Decided by the owner on 2026-12-28 (#487): the full run after a merge is skipped when the content on `main` is exactly what the pull request has tested. `scripts/ci-tested.sh`, run by the job `files`, decides, and its log says why.
+
+A run of a ready pull request records the git tree that it checked out, which is GitHub's merge for that run and not the head of the branch, as the name of an artifact (`tested-tree-<tree>`, the job `record`). No job waits for that one: when it fails, `gate` is not touched and `main` runs everything. On `main` the clippy and test jobs are skipped only when all of this is sure:
+
+- the pushed commit is the merge of one pull request into `main`, from a branch of this repository;
+- a run of `ci.yml` for the head of that pull request recorded the same tree;
+- in that run clippy, both test parts and `gate` passed. A draft, a documents-only run and a run by hand never count.
+
+Everything runs when there is any doubt, when GitHub does not answer, and when the push changes what the build cache is made of (`Cargo.lock`, `Cargo.toml`, the toolchain, `.cargo/`, `ci.yml`): then `main` has to save a new cache. `gate` on `main` names the run that it relies on. The token only reads. A run by hand and `dmg` are as before.
+
+What this costs: an unstable test runs less often, so it shows itself less often.
 
 ## Only documents
 

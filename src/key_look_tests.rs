@@ -140,7 +140,8 @@ fn a_program_that_works_is_found_also_as_a_job_of_a_shell() {
         sleep(ms(100));
         let after = sample(terminal.pid()).expect("a sample");
         let found = verdict(&before, &after, began.elapsed()).expect("a verdict");
-        if found.ran >= ms(100) {
+        // And at this rate: a tenth of the time since the first look.
+        if found.ran >= ms(100) && found.ran * 10 >= began.elapsed() {
             break;
         }
         assert!(began.elapsed() < ms(30_000), "ran {:?}", found.ran);
@@ -205,7 +206,12 @@ fn a_program_that_is_held_back_has_its_wait_counted() {
         sleep(ms(600));
         let after = sample(terminal.pid()).expect("a sample");
         let found = verdict(&before, &after, began.elapsed()).expect("a verdict");
-        if found.ran > Duration::ZERO && (!held_back || found.waited >= ms(5)) {
+        // It can run at any moment, so it runs or waits for most of the time,
+        // whatever else the Mac does. A wrong unit of the times shows here.
+        let counted = found.ran + found.waited;
+        if found.ran > Duration::ZERO
+            && (!held_back || found.waited >= ms(5) && counted * 10 >= began.elapsed())
+        {
             break;
         }
         assert!(

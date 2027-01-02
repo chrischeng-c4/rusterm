@@ -18,13 +18,21 @@ if [[ "${1:-}" == "--one" ]]; then
     file="$logs/${target// /_}"
     status=0
     SECONDS=0
+    # At once: a file that hangs is named when the job reaches its time limit.
+    echo "start $target"
     # shellcheck disable=SC2086 # "--test NAME" is two arguments.
     cargo test --workspace --locked --no-fail-fast $target >"$file.log" 2>&1 || status=$?
     echo "$status" >"$file.status"
     echo "$SECONDS" >"$file.seconds"
-    until mkdir "$logs/printing" 2>/dev/null; do sleep 0.1; done
+    # One that died while it printed must not keep the others waiting, so the
+    # wait ends after RUSTERM_PRINT_WAIT seconds.
+    end=$((SECONDS + ${RUSTERM_PRINT_WAIT:-60}))
+    until mkdir "$logs/printing" 2>/dev/null; do
+        [[ $SECONDS -lt $end ]] || break
+        sleep 0.1
+    done
     cat "$file.log"
-    rmdir "$logs/printing"
+    rmdir "$logs/printing" 2>/dev/null || true
     exit 0
 fi
 

@@ -50,6 +50,12 @@ jobs:
     timeout-minutes: 5
     outputs:
       documents: ${{ steps.files.outputs.documents }}
+      tested: ${{ steps.tested.outputs.tested }}
+    # Reading only: the runs and pull requests, for a push to main (#487).
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,6 +69,43 @@ jobs:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: ./scripts/ci-files.sh >> "$GITHUB_OUTPUT"
+      - name: Look for a run that has tested this content
+        id: tested
+        if: github.event_name == 'push'
+        env:
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/ci-tested.sh >> "$GITHUB_OUTPUT"
+
+  # The content that this run of a pull request checks out, in the name of an
+  # artifact: a push to main looks for it (#487). Only a help for later, so no
+  # job waits for this one: without a record main tests again.
+  record:
+    name: "record: tested content"
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Name the content of this run
+        id: tree
+        run: |
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+          git rev-parse 'HEAD^{tree}' > tested-tree
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tested-tree-${{ steps.tree.outputs.tree }}
+          path: tested-tree
+          overwrite: true
+          retention-days: 14
+      - name: Say what a failure means
+        if: failure()
+        run: echo "no record, so main tests this content again"
 
   # rusterm calls macOS system APIs, so it builds only on macOS. The label names
   # a version so that the image does not change under us, as macos-latest does.
@@ -71,7 +114,7 @@ jobs:
   lint:
     name: "lint: clippy"
     needs: [linux, files]
-    if: ${{ !cancelled() && needs.linux.result == 'success' && !(github.event_name == 'pull_request' && github.event.pull_request.draft) && needs.files.outputs.documents != 'yes' }}
+    if: ${{ !cancelled() && needs.linux.result == 'success' && !(github.event_name == 'pull_request' && github.event.pull_request.draft) && needs.files.outputs.documents != 'yes' && needs.files.outputs.tested == '' }}
     runs-on: macos-26
     timeout-minutes: 15
     steps:
@@ -94,7 +137,7 @@ jobs:
     name: "test: workspace (${{ matrix.part }} of 2)"
     # Beside clippy, not after it (#487): the same condition as `lint`.
     needs: [linux, files]
-    if: ${{ !cancelled() && needs.linux.result == 'success' && !(github.event_name == 'pull_request' && github.event.pull_request.draft) && needs.files.outputs.documents != 'yes' }}
+    if: ${{ !cancelled() && needs.linux.result == 'success' && !(github.event_name == 'pull_request' && github.event.pull_request.draft) && needs.files.outputs.documents != 'yes' && needs.files.outputs.tested == '' }}
     strategy:
       # A failure in one part does not hide a failure in the other.
       fail-fast: false
@@ -142,6 +185,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           DRAFT: ${{ github.event.pull_request.draft }}
           DOCUMENTS: ${{ needs.files.outputs.documents }}
+          TESTED: ${{ needs.files.outputs.tested }}
           LINUX: ${{ needs.linux.result }}
           FILES: ${{ needs.files.result }}
           LINT: ${{ needs.lint.result }}
