@@ -1035,7 +1035,7 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "session_id": { "type": ["integer", "string"], "minimum": 0 },
-                    "target": { "type": "string" },
+                    "target": { "type": "string", "description": "Tab number, UUID, whole name, short name in the caller's workspace, or folder (<workspace>:<folder>)." },
                     "caller_workspace": { "type": "string" },
                     "mode": { "type": "string", "enum": ["inherit", "on", "off"] }
                 },
@@ -1045,12 +1045,12 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "rusterm_wait_session",
-            "description": "Get a single status snapshot using a session_id, a tab id or a target selector. This call returns immediately.",
+            "description": "Get a single status snapshot using a session_id, tab id, whole name, short name in the caller's workspace (unique across workspaces from outside), or folder (<workspace>:<folder>). This call returns immediately.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session_id": { "type": ["integer", "string"], "minimum": 0 },
-                    "target": { "type": "string" },
+                    "target": { "type": "string", "description": "Tab number, UUID, whole name, short name in the caller's workspace, or folder (<workspace>:<folder>)." },
                     "caller_workspace": { "type": "string" }
                 },
                 "additionalProperties": false
@@ -1058,11 +1058,11 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "rusterm_send_message",
-            "description": "Immediately submit a labeled message as terminal input to a tab or '@all' in the workspace. Verify the target agent is ready first.",
+            "description": "Immediately submit a labeled message as terminal input to a tab (by number, tab id, whole name, short name in the caller's workspace, or folder) or '@all' in the workspace. Verify the target agent is ready first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "to": { "type": "string" },
+                    "to": { "type": "string", "description": "Tab number, UUID, whole name, short name in the caller's workspace, folder (<workspace>:<folder>), or '@all'." },
                     "message": { "type": "string" },
                     "from_session_id": { "type": "integer", "minimum": 0 },
                     "from_label": { "type": "string" },

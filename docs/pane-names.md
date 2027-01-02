@@ -59,7 +59,19 @@ At most 128 bytes, no control characters, no line or direction marks, no charact
 
 ## Finding a pane by its name
 
-`tab send`, `msg send` and the other commands that take a `<tab>` accept the whole name, also one with a `:` in it, and still accept `<workspace>:<folder>`. When two panes answer, the command stops, lists both with their `session_id` and types nothing. It never picks one.
+`tab …`, `msg send`, `ask --to`, and the corresponding MCP tools all look up a `<tab>` selector with one shared order (`src/find_tab.rs`), within the active profile only:
+
+1. **Tab number** (`session_id`, e.g. `19`). Never falls through if missing.
+2. **Tab UUID** (`tab_id`, in any letter case). Never falls through if missing; a tab being reopened is still found by `tab_id` via `reopening_target`.
+3. **Whole `session_name`** in any workspace of the profile (including names with a `:` inside, and legacy unprefixed names until step 2b prefixes all tabs).
+4. **Short name** in the caller's workspace: matches `<workspace>:<name>` (and `<name>`). When called from outside with no caller workspace, matches a short name after the first `:` across the profile when unique.
+5. **Folder**: `<folder>` in the caller's workspace (or across the profile from outside), or `<workspace>:<folder>` in the named workspace.
+
+The first step that matches decides. Letter case and invisible characters are ignored, and within a step an exact match wins over a folded match. If two or more panes match in the same step, the command stops with `ambiguous_target`, lists every match with its `<workspace>:<name>` and number (or `tab_id` when not started), and types or sends nothing.
+
+- **Never crosses workspaces for a short name or folder.** When a caller in a tab asks for a name that is not found in its own workspace, the error lists matching whole names in other workspaces with their numbers (for example `docs:reviewer (#7)`), and nothing is typed or sent.
+- **Caller workspace comes from the calling tab**, not from the name passed on the command line (including after a workspace rename). Without a known calling tab, the `caller_workspace` parameter counts as before.
+- **`ask --to`** uses the same lookup order across non-exited tabs in the profile (keeping its numeric and UUID checks first) and still accepts only the caller workspace's live console tab.
 
 A name that reads as a flag goes after `--` (options stand before it: all that follows is a word), in `msg send` and in every `tab` command that takes a `<tab>`: `rusterm msg send -- -x "text"`, `rusterm tab close -- -x`, `rusterm tab rename 3 -- -x`.
 

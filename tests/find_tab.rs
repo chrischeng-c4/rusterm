@@ -233,7 +233,14 @@ fn short_name_finds_prefixed_tab_in_own_workspace_and_never_crosses() {
 
     // `tab send` finds rusterm:reviewer.
     let sent = win.run_cli(
-        &["tab", "send", "reviewer", "ping-tab", "--no-enter", "--json"],
+        &[
+            "tab",
+            "send",
+            "reviewer",
+            "ping-tab",
+            "--no-enter",
+            "--json",
+        ],
         &envs,
     );
     assert_eq!(sent["session_id"], r_rev_sid);
@@ -242,16 +249,20 @@ fn short_name_finds_prefixed_tab_in_own_workspace_and_never_crosses() {
     let msg = win.run_cli(&["msg", "send", "reviewer", "hello", "--json"], &envs);
     assert_eq!(msg["deliveries"][0]["session_id"], r_rev_sid);
 
-    // MCP `rusterm_wait_tab` and `rusterm_send_msg` without `caller_workspace`
+    // MCP `rusterm_wait_session` and `rusterm_send_message` without `caller_workspace`
     // derive the workspace from `_caller` and find rusterm:reviewer.
-    let mcp_wait = win.mcp_call("rusterm_wait_tab", json!({ "target": "reviewer" }), &envs);
+    let mcp_wait = win.mcp_call(
+        "rusterm_wait_session",
+        json!({ "target": "reviewer" }),
+        &envs,
+    );
     assert_eq!(mcp_wait["isError"], false, "{mcp_wait}");
     let mcp_wait_body: Value =
         serde_json::from_str(mcp_wait["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(mcp_wait_body["session_id"], r_rev_sid);
 
     let mcp_msg = win.mcp_call(
-        "rusterm_send_msg",
+        "rusterm_send_message",
         json!({ "to": "reviewer", "message": "via-mcp" }),
         &envs,
     );
@@ -261,7 +272,11 @@ fn short_name_finds_prefixed_tab_in_own_workspace_and_never_crosses() {
     assert_eq!(mcp_msg_body["deliveries"][0]["session_id"], r_rev_sid);
 
     // Name only in `docs` must NOT match from `rusterm`, and error must name docs:only-docs (#id).
-    let err_only = win.run_cli_raw(&["msg", "send", "only-docs", "should-not-send"], &envs, None);
+    let err_only = win.run_cli_raw(
+        &["msg", "send", "only-docs", "should-not-send"],
+        &envs,
+        None,
+    );
     assert!(!err_only.status.success());
     let stderr_only = String::from_utf8_lossy(&err_only.stderr);
     assert!(
@@ -270,8 +285,11 @@ fn short_name_finds_prefixed_tab_in_own_workspace_and_never_crosses() {
     );
 
     // Folder only in `docs` must NOT match from `rusterm`, and error must name docs:only-folder (#id).
-    let err_folder =
-        win.run_cli_raw(&["tab", "send", "only-folder", "should-not-send"], &envs, None);
+    let err_folder = win.run_cli_raw(
+        &["tab", "send", "only-folder", "should-not-send"],
+        &envs,
+        None,
+    );
     assert!(!err_folder.status.success());
     let stderr_folder = String::from_utf8_lossy(&err_folder.stderr);
     assert!(
@@ -285,7 +303,10 @@ fn short_name_finds_prefixed_tab_in_own_workspace_and_never_crosses() {
     assert_eq!(explicit["session_id"], d_rev_sid);
 
     // `tab rename` and `tab close` use short name in caller's workspace.
-    let renamed = win.run_cli(&["tab", "rename", "reviewer", "rusterm:rev2", "--json"], &envs);
+    let renamed = win.run_cli(
+        &["tab", "rename", "reviewer", "rusterm:rev2", "--json"],
+        &envs,
+    );
     assert_eq!(renamed["session_id"], r_rev_sid);
     let closed = win.run_cli(&["tab", "close", "rev2", "--force", "--json"], &envs);
     assert_eq!(closed["session_id"], r_rev_sid);
@@ -298,7 +319,10 @@ fn renamed_workspace_caller_finds_short_name_in_current_workspace() {
     let f_b = dir.folder("dir-b");
     let mut win = ControlWin::open("ft-renamed", None);
 
-    win.rpc("workspace.create", json!({ "name": "alpha", "folder": f_a }));
+    win.rpc(
+        "workspace.create",
+        json!({ "name": "alpha", "folder": f_a }),
+    );
     let caller = open_tab(&mut win, "alpha", &f_a, Some("alpha:console"));
     let caller_sid = caller["session_id"].as_u64().unwrap();
     let beta_rev = open_tab(&mut win, "alpha", &f_a, Some("beta:reviewer"));
@@ -309,7 +333,10 @@ fn renamed_workspace_caller_finds_short_name_in_current_workspace() {
         "workspace.update",
         json!({ "workspace": "alpha", "name": "beta" }),
     );
-    win.rpc("workspace.create", json!({ "name": "alpha", "folder": f_b }));
+    win.rpc(
+        "workspace.create",
+        json!({ "name": "alpha", "folder": f_b }),
+    );
     let _alpha_rev = open_tab(&mut win, "alpha", &f_b, Some("alpha:reviewer"));
 
     // Caller still has stale RUSTERM_WORKSPACE=alpha in env.
@@ -320,7 +347,7 @@ fn renamed_workspace_caller_finds_short_name_in_current_workspace() {
 
     // Even if MCP explicitly passes stale `caller_workspace: "alpha"`, `_caller` wins.
     let mcp_wait = win.mcp_call(
-        "rusterm_wait_tab",
+        "rusterm_wait_session",
         json!({ "target": "reviewer", "caller_workspace": "alpha" }),
         &envs,
     );
@@ -374,7 +401,10 @@ fn ask_to_uses_shared_lookup_and_accepts_only_own_live_console() {
     let f_d = dir.folder("ask-d");
     let mut win = ControlWin::open("ft-ask-to", None);
 
-    win.rpc("workspace.create", json!({ "name": "rusterm", "folder": f_r }));
+    win.rpc(
+        "workspace.create",
+        json!({ "name": "rusterm", "folder": f_r }),
+    );
     let r_console = open_tab(&mut win, "rusterm", &f_r, Some("rusterm:console"));
     let r_console_sid = r_console["session_id"].as_u64().unwrap();
     let r_console_id = win.rpc("tab.status", json!({ "session_id": r_console_sid }))["tab_id"]
@@ -407,7 +437,11 @@ fn ask_to_uses_shared_lookup_and_accepts_only_own_live_console() {
         "docs:console".to_owned(),
         d_console_sid.to_string(),
     ] {
-        let out = win.run_cli_raw(&["ask", "--to", &bad, "--timeout", "1"], &envs, Some(q.as_bytes()));
+        let out = win.run_cli_raw(
+            &["ask", "--to", &bad, "--timeout", "1"],
+            &envs,
+            Some(q.as_bytes()),
+        );
         assert!(!out.status.success(), "expected --to {bad} to fail");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -423,8 +457,11 @@ fn ask_to_uses_shared_lookup_and_accepts_only_own_live_console() {
         r_console_sid.to_string(),
         r_console_id,
     ] {
-        let out =
-            win.run_cli_raw(&["ask", "--to", &good, "--timeout", "1"], &envs, Some(q.as_bytes()));
+        let out = win.run_cli_raw(
+            &["ask", "--to", &good, "--timeout", "1"],
+            &envs,
+            Some(q.as_bytes()),
+        );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !stderr.contains("not this workspace's live console")
@@ -450,13 +487,20 @@ fn not_started_tab_found_by_case_insensitive_short_name() {
             "workspaces": [{
                 "name": "rusterm",
                 "folder": folder,
-                "selected": 0,
-                "tabs": [{
-                    "tab_id": tab_uuid,
-                    "folder": folder,
-                    "session_name": "rusterm:Sleeping",
-                    "claude_session_id": "22222222-3333-4444-5555-666666666666"
-                }]
+                "selected": 1,
+                "tabs": [
+                    {
+                        "tab_id": tab_uuid,
+                        "folder": folder,
+                        "session_name": "rusterm:Sleeping",
+                        "claude_session_id": "22222222-3333-4444-5555-666666666666"
+                    },
+                    {
+                        "tab_id": "99999999-2222-3333-4444-555555555555",
+                        "folder": folder,
+                        "session_name": "rusterm:Active"
+                    }
+                ]
             }]
         }))
         .unwrap(),

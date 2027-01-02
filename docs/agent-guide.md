@@ -122,7 +122,7 @@ For deliberate terminal input, `rusterm tab send 12 'draft text' --paste --no-en
 
 `msg send` waits by default when the target agent is `Running` or `Waiting`: it returns `queued` with an `id` (exit `0`) and hands the message over via `src/deliver.rs` after the turn ends. Use `rusterm msg queue` (read-only) to list messages waiting for your own tab, `rusterm msg next` (removes the message, sets history to `taken`) to take the next one between tasks, and `rusterm msg withdraw <id>` (sets history to `withdrawn`) to cancel a message you sent that is still waiting. Recheck status at reasonable intervals with a deadline. Confirm the actual result before reporting success. In this version `tab wait` returns a snapshot and `--when-idle` stays valid as the default.
 
-Use `rusterm tab focus 12` or `rusterm ws select platform` only to bring the requested target forward. Closing a tab can end work. See `rusterm help tab` and `rusterm help ws` for management commands.
+Use `rusterm tab focus 12` or `rusterm ws select platform` only to bring the requested target forward. Closing a tab can end work. For how tab selectors (`<id>`, `<name>`, `<workspace>:<name>`, folder) are resolved, see [pane-names.md](pane-names.md#finding-a-pane-by-its-name). See `rusterm help tab` and `rusterm help ws` for management commands.
 
 ## Profiles and new tabs
 

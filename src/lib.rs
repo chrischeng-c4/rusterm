@@ -131,6 +131,7 @@ pub(crate) mod two_tabs;
 use profiles::{AuthSource, Binding, ProfileState};
 #[cfg(test)]
 mod claude_tab_ui_tests;
+mod find_tab;
 mod process_page;
 #[cfg(test)]
 mod process_page_tests;
@@ -8111,8 +8112,10 @@ fn resolve_request_workspace_index(
 }
 
 /// Resolves `caller_workspace`, preferring the tab's current workspace when
-/// `caller_workspace_from_env = true`. Without `_caller` or when the tab is no
-/// longer in this window, fails instead of falling back to the stale name.
+/// `caller_workspace_from_env = true` or when `_caller.session_id` names a tab
+/// in this window. Without `_caller` or when the tab is no longer in this
+/// window, `caller_workspace_from_env = true` fails; otherwise the explicit
+/// `caller_workspace` string counts as before.
 fn resolve_caller_workspace_name(
     rusterm: &Rusterm,
     params: &serde_json::Value,
@@ -8123,6 +8126,9 @@ fn resolve_caller_workspace_name(
         == Some(true)
     {
         let ws_idx = require_caller_workspace_index(rusterm, params, "caller_workspace_from_env")?;
+        return Ok(rusterm.workspaces.get(ws_idx).map(|w| w.name.clone()));
+    }
+    if let Some(ws_idx) = caller_session_workspace_index(rusterm, params) {
         return Ok(rusterm.workspaces.get(ws_idx).map(|w| w.name.clone()));
     }
     Ok(params
@@ -9017,47 +9023,32 @@ fn locate(
     if let Ok(id) = target.parse::<u64>() {
         return numbered(id);
     }
-    if let Some(found) = by_id(target) {
-        return Ok(found);
-    }
-    let (ws_filter, tab_name) = match target.split_once(':') {
-        Some((ws, tab)) => (Some(ws.to_owned()), tab),
-        None => (caller_ws, target),
-    };
-    let filter_key = ws_filter.as_deref().map(unique_names::compare_key);
-    let mut matches: Vec<(usize, usize, Option<SessionId>, String)> = Vec::new();
-    for (ws_idx, ws) in rusterm.workspaces.iter().enumerate() {
-        let in_scope = match (&ws_filter, &filter_key) {
-            (Some(filter), Some(fkey)) => {
-                ws.name == *filter || unique_names::compare_key(&ws.name) == *fkey
-            }
-            _ => true,
-        };
-        for (tab_idx, tab) in ws.sessions.iter().enumerate() {
-            // A whole name finds its pane in any workspace.
-            if tab.session_name.as_deref() == Some(target)
-                || in_scope && (tab.name() == tab_name || tab.display_name() == tab_name)
-            {
-                let name = format!("{}:{}", ws.name, tab.display_name());
-                let named = match tab.live {
-                    Some(id) => format!("{name} (#{id})"),
-                    None => format!("{name} ({})", tab.tab_id),
-                };
-                matches.push((ws_idx, tab_idx, tab.live, named));
-            }
-        }
-    }
-    match matches.len() {
-        0 => Err(format!("target '{target}' not found")),
-        1 => Ok((matches[0].0, matches[0].1, matches[0].2)),
-        _ => {
-            let list: Vec<&str> = matches.iter().map(|m| m.3.as_str()).collect();
-            Err(format!(
-                "ambiguous_target: '{target}' matched {}",
-                list.join(", ")
-            ))
-        }
-    }
+    let candidates: Vec<find_tab::Candidate<'_>> = rusterm
+        .workspaces
+        .iter()
+        .enumerate()
+        .flat_map(|(ws_idx, ws)| {
+            ws.sessions
+                .iter()
+                .enumerate()
+                .map(move |(tab_idx, tab)| find_tab::Candidate {
+                    ws_idx,
+                    tab_idx,
+                    session_id: tab.live,
+                    tab_id: &tab.tab_id,
+                    workspace: &ws.name,
+                    session_name: tab
+                        .session_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    folder: tab.name(),
+                })
+        })
+        .collect();
+    find_tab::find(&candidates, target, caller_ws.as_deref())
+        .map(|m| (m.ws_idx, m.tab_idx, m.session_id))
+        .map_err(|e| e.to_string())
 }
 
 /// As [`locate`], for what needs a running tab.
