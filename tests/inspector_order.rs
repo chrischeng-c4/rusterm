@@ -911,6 +911,347 @@ fn cmd_t_close_and_workspace_switch_before_first_move_end_gesture() {
     );
 }
 
+fn is_card_lifted(h: &Harness, id: &str) -> bool {
+    let dom = h.runtime().dom();
+    let Some(node) = dom.by_id(id) else {
+        return false;
+    };
+    let Ok(data) = dom.get(node) else {
+        return false;
+    };
+    data.style().border_width >= 2.
+}
+
+fn wait_for_initial_save(h: &mut Harness, file: &Path) {
+    let end = Instant::now() + LIMIT;
+    while !file.exists() {
+        assert!(Instant::now() < end, "initial workspaces.json missing");
+        h.take_wake(Duration::from_millis(20));
+        h.draw();
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    h.draw();
+}
+
+#[test]
+fn round_3_cmd_t_mid_drag_hides_old_drag_and_first_new_drag_works() {
+    let scratch = Scratch::new("r3-cmd-t");
+    let file = scratch.path().join("workspaces.json");
+    let mut h = open_window(
+        WIDE,
+        &format!("{AGENT_REPORT}; exec cat"),
+        Some(file.clone()),
+        None,
+    );
+    ensure_inspector_open(&mut h);
+    wait_for(&mut h, "processes section on tab A", |h| {
+        has(h, "inspector-section-processes")
+    });
+    press(&mut h, "inspector-section-overview");
+    wait_for_initial_save(&mut h, &file);
+
+    // Show the drop line and lifted card on tab A.
+    let (sx, sy) = center(bounds(&h, "inspector-grip-messages"));
+    let proc_b = bounds(&h, "inspector-card-processes");
+    pointer_event(&mut h, sx, sy, DragStep::Down);
+    pointer_event(&mut h, sx, proc_b.y + 4., DragStep::Move);
+    assert!(has(&h, "inspector-drop-line"));
+    assert!(is_card_lifted(&h, "inspector-card-messages"));
+
+    // Cmd+T while still dragging: on B there is no line, no lifted card, and
+    // releasing changes nothing and saves nothing.
+    let release_counter = FileWriteCounter::start(&file);
+    key(&mut h, Key::Character("t".into()), meta());
+    wait_for(&mut h, "tab B shown", |h| {
+        has(h, "session-1") && has(h, "inspector-section-processes")
+    });
+    assert!(!has(&h, "inspector-drop-line"), "line must be gone on B");
+    assert!(
+        !is_card_lifted(&h, "inspector-card-messages"),
+        "lifted card must be gone on B"
+    );
+    pointer_event(&mut h, sx, proc_b.y + 4., DragStep::Up);
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "questions", "messages"]
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    h.draw();
+    let release_writes = release_counter.finish();
+    // Note: Cmd+T itself may save the new tab list, so verify the saved order
+    // stayed default (never mutated by the release).
+    if let Ok(bytes) = std::fs::read(&file) {
+        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+            let saved_ids: Vec<&str> = val["inspector_sections"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e["id"].as_str())
+                .collect();
+            assert!(
+                saved_ids.is_empty()
+                    || saved_ids == vec!["overview", "processes", "questions", "messages"],
+                "release on B must not save a reordered list: {saved_ids:?} (writes={release_writes})"
+            );
+        }
+    }
+
+    // The FIRST new drag on B must show the line, move Messages, and save once.
+    let new_drag_counter = FileWriteCounter::start(&file);
+    let (sx2, sy2) = center(bounds(&h, "inspector-grip-messages"));
+    let proc_b2 = bounds(&h, "inspector-card-processes");
+    pointer_event(&mut h, sx2, sy2, DragStep::Down);
+    pointer_event(&mut h, sx2, proc_b2.y + 4., DragStep::Move);
+    assert!(
+        has(&h, "inspector-drop-line"),
+        "first new drag on B must show the drop line"
+    );
+    assert!(is_card_lifted(&h, "inspector-card-messages"));
+    pointer_event(&mut h, sx2, proc_b2.y + 4., DragStep::Up);
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "messages", "processes", "questions"]
+    );
+    wait_saved_order(&file, &["overview", "messages", "processes", "questions"]);
+    std::thread::sleep(Duration::from_millis(500));
+    h.draw();
+    assert_eq!(
+        new_drag_counter.finish(),
+        1,
+        "first new drag on B must save exactly once"
+    );
+}
+
+#[test]
+fn round_3_cmd_w_and_workspace_switch_mid_drag_and_first_new_drag_works() {
+    let scratch = Scratch::new("r3-w-ws");
+    let file = scratch.path().join("workspaces.json");
+    let sock = socket_path("r3-w-ws");
+    let ws2_dir = scratch.path().join("ws2");
+    std::fs::create_dir_all(&ws2_dir).unwrap();
+    let mut h = open_window(
+        WIDE,
+        &format!("{AGENT_REPORT}; exec cat"),
+        Some(file.clone()),
+        Some(sock.clone()),
+    );
+    ensure_inspector_open(&mut h);
+    wait_for(&mut h, "processes section", |h| {
+        has(h, "inspector-section-processes")
+    });
+    press(&mut h, "inspector-section-overview");
+
+    // 1. Cmd+W mid-drag: open tab 1, drag there, press Cmd+W -> release does
+    // nothing on tab 0; first new drag on tab 0 works and saves once.
+    key(&mut h, Key::Character("t".into()), meta());
+    wait_for(&mut h, "tab 1", |h| {
+        has(h, "session-1") && has(h, "inspector-section-processes")
+    });
+    let (sx, sy) = center(bounds(&h, "inspector-grip-messages"));
+    let proc_b = bounds(&h, "inspector-card-processes");
+    pointer_event(&mut h, sx, sy, DragStep::Down);
+    pointer_event(&mut h, sx, proc_b.y + 4., DragStep::Move);
+    assert!(has(&h, "inspector-drop-line"));
+    key(&mut h, Key::Character("w".into()), meta());
+    wait_for(&mut h, "back on tab 0 after Cmd+W", |h| {
+        !has(h, "session-1") && has(h, "inspector-section-processes")
+    });
+    assert!(!has(&h, "inspector-drop-line"));
+    assert!(!is_card_lifted(&h, "inspector-card-messages"));
+    pointer_event(&mut h, sx, proc_b.y + 4., DragStep::Up);
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "questions", "messages"]
+    );
+    wait_for_initial_save(&mut h, &file);
+
+    // First new drag on tab 0 after Cmd+W.
+    let counter1 = FileWriteCounter::start(&file);
+    let (sx1, sy1) = center(bounds(&h, "inspector-grip-messages"));
+    let proc_b1 = bounds(&h, "inspector-card-processes");
+    pointer_event(&mut h, sx1, sy1, DragStep::Down);
+    pointer_event(&mut h, sx1, proc_b1.y + 4., DragStep::Move);
+    assert!(has(&h, "inspector-drop-line"));
+    pointer_event(&mut h, sx1, proc_b1.y + 4., DragStep::Up);
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "messages", "processes", "questions"]
+    );
+    wait_saved_order(&file, &["overview", "messages", "processes", "questions"]);
+    std::thread::sleep(Duration::from_millis(500));
+    h.draw();
+    assert_eq!(counter1.finish(), 1, "first new drag after Cmd+W saves once");
+
+    // 2. Workspace switch mid-drag.
+    rpc(
+        &mut h,
+        &sock,
+        "workspace.create",
+        json!({ "name": "other", "folder": ws2_dir }),
+    );
+    wait_for(&mut h, "second workspace", |h| {
+        has(h, "inspector-section-processes")
+    });
+    let (sx2, sy2) = center(bounds(&h, "inspector-grip-messages"));
+    let ov_b2 = bounds(&h, "inspector-card-overview");
+    pointer_event(&mut h, sx2, sy2, DragStep::Down);
+    pointer_event(&mut h, sx2, ov_b2.y + 4., DragStep::Move);
+    assert!(has(&h, "inspector-drop-line"));
+    key(&mut h, Key::ArrowUp, meta());
+    wait_for(&mut h, "first workspace", |h| {
+        has(h, "inspector-section-processes")
+    });
+    assert!(!has(&h, "inspector-drop-line"));
+    assert!(!is_card_lifted(&h, "inspector-card-messages"));
+    pointer_event(&mut h, sx2, ov_b2.y + 4., DragStep::Up);
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "messages", "processes", "questions"]
+    );
+
+    // First new drag after workspace switch.
+    let counter2 = FileWriteCounter::start(&file);
+    let (sx3, sy3) = center(bounds(&h, "inspector-grip-messages"));
+    let proc_b3 = bounds(&h, "inspector-card-processes");
+    pointer_event(&mut h, sx3, sy3, DragStep::Down);
+    pointer_event(&mut h, sx3, proc_b3.y + proc_b3.height + 4., DragStep::Move);
+    assert!(has(&h, "inspector-drop-line"));
+    pointer_event(&mut h, sx3, proc_b3.y + proc_b3.height + 4., DragStep::Up);
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "messages", "questions"]
+    );
+    wait_saved_order(&file, &["overview", "processes", "messages", "questions"]);
+    std::thread::sleep(Duration::from_millis(500));
+    h.draw();
+    assert_eq!(
+        counter2.finish(),
+        1,
+        "first new drag after workspace switch saves once"
+    );
+}
+
+#[test]
+fn esc_after_cmd_t_mid_drag_reaches_new_tab_program() {
+    let scratch = Scratch::new("r3-esc-b");
+    let sock = socket_path("r3-esc-b");
+    let count_file = scratch.path().join("ready-count");
+    let esc_dir = scratch.path().join("escs");
+    std::fs::create_dir_all(&esc_dir).unwrap();
+    let script = format!(
+        "{AGENT_REPORT}; stty raw -echo; echo x >> '{}'; \
+         /usr/bin/perl -e 'while (sysread(STDIN, my $b, 1)) {{ \
+             if (ord($b) == 27) {{ open my $f, \">>\", $ARGV[0]; print $f \"ESC\\n\"; close $f; }} \
+         }}' '{}/'$$",
+        count_file.display(),
+        esc_dir.display()
+    );
+    let mut h = open_window(WIDE, &script, None, Some(sock.clone()));
+    ensure_inspector_open(&mut h);
+    wait_for(&mut h, "tab A ready", |h| {
+        has(h, "inspector-section-processes")
+            && std::fs::read_to_string(&count_file)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+                >= 1
+    });
+    press(&mut h, "inspector-section-overview");
+
+    // Drag on tab A until drop line shows, then Cmd+T while still holding.
+    let (sx, sy) = center(bounds(&h, "inspector-grip-messages"));
+    let proc_b = bounds(&h, "inspector-card-processes");
+    pointer_event(&mut h, sx, sy, DragStep::Down);
+    pointer_event(&mut h, sx, proc_b.y + 4., DragStep::Move);
+    assert!(has(&h, "inspector-drop-line"));
+
+    key(&mut h, Key::Character("t".into()), meta());
+    wait_for(&mut h, "tab B ready", |h| {
+        has(h, "session-1")
+            && has(h, "inspector-section-processes")
+            && std::fs::read_to_string(&count_file)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+                >= 2
+    });
+    let tabs = rpc(&mut h, &sock, "tab.list", json!({}));
+    let b_sid = tabs["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["active"] == true)
+        .and_then(|t| t["session_id"].as_u64())
+        .expect("active tab B session_id");
+    focus_node(&mut h, &format!("terminal-input-{b_sid}"));
+    key(&mut h, Key::Escape, Modifiers::default());
+    wait_for(&mut h, "Esc received by tab B program", |_| {
+        std::fs::read_dir(&esc_dir)
+            .ok()
+            .is_some_and(|mut it| it.next().is_some())
+    });
+    pointer_event(&mut h, sx, proc_b.y + 4., DragStep::Up);
+}
+
+#[test]
+fn round_3_cmd_t_and_back_to_a_while_held_ends_old_gesture() {
+    let scratch = Scratch::new("r3-back-a");
+    let file = scratch.path().join("workspaces.json");
+    let mut h = open_window(
+        WIDE,
+        &format!("{AGENT_REPORT}; exec cat"),
+        Some(file.clone()),
+        None,
+    );
+    ensure_inspector_open(&mut h);
+    wait_for(&mut h, "processes section on tab A", |h| {
+        has(h, "inspector-section-processes")
+    });
+    press(&mut h, "inspector-section-overview");
+
+    // Drag on tab A, Cmd+T, then Cmd+Left back to tab A while still held.
+    let (sx, sy) = center(bounds(&h, "inspector-grip-messages"));
+    let proc_b = bounds(&h, "inspector-card-processes");
+    pointer_event(&mut h, sx, sy, DragStep::Down);
+    pointer_event(&mut h, sx, proc_b.y + 4., DragStep::Move);
+    assert!(has(&h, "inspector-drop-line"));
+
+    key(&mut h, Key::Character("t".into()), meta());
+    wait_for(&mut h, "tab B", |h| {
+        has(h, "session-1") && has(h, "inspector-section-processes")
+    });
+    key(&mut h, Key::ArrowLeft, meta());
+    wait_for(&mut h, "back on tab A", |h| {
+        has(h, "inspector-section-processes")
+    });
+
+    // Move and release: must show no line and change/save nothing.
+    pointer_event(&mut h, sx, proc_b.y + 4., DragStep::Move);
+    assert!(!has(&h, "inspector-drop-line"));
+    assert!(!is_card_lifted(&h, "inspector-card-messages"));
+    pointer_event(&mut h, sx, proc_b.y + 4., DragStep::Up);
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "questions", "messages"]
+    );
+    wait_for_initial_save(&mut h, &file);
+
+    // Next drag on tab A works on the first try and saves once.
+    let counter = FileWriteCounter::start(&file);
+    let (sx2, sy2) = center(bounds(&h, "inspector-grip-messages"));
+    let proc_b2 = bounds(&h, "inspector-card-processes");
+    pointer_event(&mut h, sx2, sy2, DragStep::Down);
+    pointer_event(&mut h, sx2, proc_b2.y + 4., DragStep::Move);
+    assert!(has(&h, "inspector-drop-line"));
+    pointer_event(&mut h, sx2, proc_b2.y + 4., DragStep::Up);
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "messages", "processes", "questions"]
+    );
+    wait_saved_order(&file, &["overview", "messages", "processes", "questions"]);
+    std::thread::sleep(Duration::from_millis(500));
+    h.draw();
+    assert_eq!(counter.finish(), 1, "next drag on A must save once");
+}
+
 #[test]
 #[ignore = "writes pictures to RUSTERM_TEST_PICTURES"]
 fn inspector_order_pictures() {
