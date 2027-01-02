@@ -1216,7 +1216,7 @@ enum OnUnknown {
     Take,
 }
 
-enum Inner {
+pub(crate) enum Inner {
     Yes,
     No,
     /// Persistent unreadable ancestry (unreadable name, missing/cycle parent, bad file).
@@ -1249,7 +1249,7 @@ pub(crate) fn is_inner(
     }
 }
 
-fn classify_inner(
+pub(crate) fn classify_inner(
     shell: u32,
     pid: u32,
     children: &Children,
@@ -1663,6 +1663,22 @@ fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
 /// When this process started, in seconds since 1970.
 pub(crate) fn process_start(pid: u32) -> Option<i64> {
     bsd_info(pid).map(|bsd| bsd.pbi_start_tvsec as i64)
+}
+
+/// When this process started, in nanoseconds since 1970.
+pub(crate) fn process_start_ns(pid: u32) -> Option<u64> {
+    let bsd = bsd_info(pid)?;
+    let secs = bsd.pbi_start_tvsec;
+    let usecs = bsd.pbi_start_tvusec;
+    Some(
+        secs.saturating_mul(1_000_000_000)
+            .saturating_add(usecs.saturating_mul(1_000)),
+    )
+}
+
+/// Process group ID of `pid`.
+pub(crate) fn process_pgid(pid: u32) -> Option<u32> {
+    bsd_info(pid).map(|bsd| bsd.pbi_pgid)
 }
 
 /// The name of this process (`pbi_name`, falling back to `pbi_comm`).

@@ -1,0 +1,53 @@
+#!/bin/sh
+# Records when a turn starts or ends with only background work left
+# (docs/start-hook.md, docs/message-queue.md).
+# Usage: turn <start|stop> <claude|agy>
+event="$1"
+agent="$2"
+out() {
+    [ "$agent" = agy ] && printf '{}\n'
+    exit 0
+}
+if [ -z "$RUSTERM_SESSION_ID" ] || [ -z "$RUSTERM_SOCKET" ] ||
+    [ "$RUSTERM_AGENT_CONTEXT" = 0 ]; then
+    [ -t 0 ] || /bin/cat >/dev/null 2>&1
+    out
+fi
+case "$RUSTERM_SESSION_ID" in
+    ''|*[!0-9]*)
+        [ -t 0 ] || /bin/cat >/dev/null 2>&1
+        out
+        ;;
+esac
+case "$0" in
+    */*) base="${0%/*}" ;;
+    *) base="." ;;
+esac
+case "$event" in
+    start|stop) ;;
+    *) out ;;
+esac
+case "$agent" in
+    claude) dir="$base/../../turn-over" ;;
+    agy) dir="$base/../turn-over" ;;
+    *) out ;;
+esac
+over="$dir/$RUSTERM_SESSION_ID-$PPID.over"
+# On Claude Code start, clear .over immediately without reading input.
+if [ "$agent" = claude ] && [ "$event" = start ]; then
+    [ -d "$dir" ] && [ ! -L "$dir" ] && /bin/rm -f -- "$over" 2>/dev/null
+    if [ -x "$RUSTERM_ASK_HOOK" ]; then
+        "$RUSTERM_ASK_HOOK" turn-hook start claude "$dir" "$PPID" >/dev/null 2>&1
+    fi
+    exit 0
+fi
+if [ -x "$RUSTERM_ASK_HOOK" ]; then
+    if ! "$RUSTERM_ASK_HOOK" turn-hook "$event" "$agent" "$dir" "$PPID" >/dev/null 2>&1; then
+        [ -t 0 ] || /bin/cat >/dev/null 2>&1
+        [ -d "$dir" ] && [ ! -L "$dir" ] && /bin/rm -f -- "$over" 2>/dev/null
+    fi
+else
+    [ -t 0 ] || /bin/cat >/dev/null 2>&1
+    [ -d "$dir" ] && [ ! -L "$dir" ] && /bin/rm -f -- "$over" 2>/dev/null
+fi
+out

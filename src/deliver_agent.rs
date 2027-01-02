@@ -239,20 +239,43 @@ pub(super) fn has_box(agent: &Agent, now: &Now) -> bool {
 ///      `status.job` to exist and equal `front_job`;
 ///    - when not `strict` (normal `For::Anyone`), keep `main`'s behavior and
 ///      allow it as long as report and box are valid.
-pub(super) fn same_front_agent(agent: &Agent, tab: &mut dyn Tab, now: &Now, strict: bool) -> bool {
+///
+/// Distinguishes definitely ended / mismatched foreground processes (`Why::Ended`)
+/// from temporarily unreadable ones (`Why::Slow`, rule 1 / review 4 point 5).
+pub(super) fn check_front_agent(
+    agent: &Agent,
+    tab: &mut dyn Tab,
+    now: &Now,
+    strict: bool,
+) -> Result<(), Why> {
     if now.exit.is_some() || !agent.reports(now) || tab.at_prompt() {
-        return false;
+        return Err(Why::Ended);
     }
     let job = tab.front_job();
     let other = now.status.as_ref().and_then(|status| status.job);
     if other.is_some_and(|of| job.is_some_and(|job| job != of)) {
-        return false;
+        return Err(Why::Ended);
     }
     match tab.front() {
-        Front::Shell | Front::Unknown => false,
-        Front::Agent(program) => program == agent.program,
-        Front::Other => !strict || matches!((other, job), (Some(of), Some(front)) if of == front),
+        Front::Shell => Err(Why::Ended),
+        Front::Unknown => Err(Why::Slow),
+        Front::Agent(program) if program == agent.program => Ok(()),
+        Front::Agent(_) => Err(Why::Ended),
+        Front::Other => {
+            if !strict {
+                return Ok(());
+            }
+            match (other, job) {
+                (Some(of), Some(front)) if of == front => Ok(()),
+                (Some(_), None) => Err(Why::Slow),
+                _ => Err(Why::Ended),
+            }
+        }
     }
+}
+
+pub(super) fn same_front_agent(agent: &Agent, tab: &mut dyn Tab, now: &Now, strict: bool) -> bool {
+    check_front_agent(agent, tab, now, strict).is_ok()
 }
 
 /// The agent still runs, and it takes a text as a paste.
@@ -284,10 +307,13 @@ pub(super) fn attempt(
         return Ok(Err(why));
     }
     if first.screen.scroll_offset > 0 {
+        if message.guard.empty_only() {
+            return Ok(Err(Why::ScrolledUp));
+        }
         tab.to_bottom();
     }
     let strict = message.whom != For::Anyone;
-    let (now, found) = match rests(agent, tab, message, strict)? {
+    let (now, found) = match rests(agent, tab, message, strict, course)? {
         Ok(rests) => rests,
         Err(why) => return Ok(Err(why)),
     };
@@ -300,11 +326,21 @@ pub(super) fn attempt(
     if matches!((agent.hindrance)(&now.screen), Some(Why::MenuBehind)) {
         return Ok(Err(Why::Menu));
     }
+    if let Err(why) = check_front_agent(agent, tab, &now, strict) {
+        if now.exit.is_some() {
+            course.terminal_ended = true;
+        }
+        return Ok(Err(why));
+    }
+    // Re-check background-handover guard after rests() directly before the first byte.
+    if let Some(why) = message.guard.may_write(&now) {
+        if now.exit.is_some() {
+            course.terminal_ended = true;
+        }
+        return Ok(Err(why));
+    }
     if !message.call.begin() {
         return Ok(Err(Why::Gone));
-    }
-    if !same_front_agent(agent, tab, &now, strict) {
-        return Ok(Err(Why::Ended));
     }
     course.typed = true;
     let text = &(agent.pasted)(text);
@@ -343,6 +379,8 @@ pub(super) fn attempt(
         return Ok(Err(Why::Ended));
     }
     note_work(message, &now);
+    // Rule 3: stamp Enter immediately before handing it over.
+    message.guard.note_before_enter();
     if let Err(error) = tab.write(ENTER) {
         course.entered = error.kind() != io::ErrorKind::Interrupted || may_arrive(&error);
         return Err(error);
@@ -438,6 +476,7 @@ fn rests(
     tab: &mut dyn Tab,
     message: &Message,
     strict: bool,
+    course: &mut Course,
 ) -> io::Result<Result<(Now, Option<Content>), Why>> {
     let end = tab.now() + SHOWS;
     let keys = tab.last_keys();
@@ -445,8 +484,11 @@ fn rests(
     loop {
         tab.pause(QUIET)?;
         let (now, fresh) = look(tab)?;
-        if !same_front_agent(agent, tab, &now, strict) {
-            return Ok(Err(Why::Ended));
+        if let Err(why) = check_front_agent(agent, tab, &now, strict) {
+            if now.exit.is_some() {
+                course.terminal_ended = true;
+            }
+            return Ok(Err(why));
         }
         if asks(&now) {
             return Ok(Err(Why::Question));

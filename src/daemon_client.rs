@@ -1501,6 +1501,7 @@ pub struct DaemonSessionTransport {
     cached_pid: Mutex<Option<u32>>,
     searches: Arc<Mutex<Searches>>,
     user_keys: Arc<AtomicU64>,
+    turn_marks: crate::turn_over::TurnMarks,
 }
 
 /// The searches of one tab: one is on its way, and the newest of those that
@@ -1541,6 +1542,7 @@ impl DaemonSessionTransport {
             cached_pid: Mutex::new(initial_pid),
             searches: Arc::default(),
             user_keys: Arc::default(),
+            turn_marks: crate::turn_over::TurnMarks::new(),
         }
     }
 
@@ -1553,6 +1555,7 @@ impl DaemonSessionTransport {
             cached_pid: Mutex::new(pid),
             searches: Arc::default(),
             user_keys: Arc::default(),
+            turn_marks: crate::turn_over::TurnMarks::new(),
         }
     }
 
@@ -1577,6 +1580,9 @@ impl SessionTransport for DaemonSessionTransport {
     }
 
     fn write_user(&self, bytes: &[u8]) -> io::Result<()> {
+        if crate::turn_over::has_enter(bytes) {
+            self.turn_marks.note_enter(crate::turn_over::now_ns());
+        }
         let written = self.client.write_user(self.id, bytes);
         if written.is_ok() && !bytes.is_empty() {
             self.user_keys.fetch_add(1, Ordering::AcqRel);
@@ -1589,6 +1595,9 @@ impl SessionTransport for DaemonSessionTransport {
     }
 
     fn send_control_input(&self, text: &str, submit: bool) -> io::Result<()> {
+        if submit || crate::turn_over::has_enter(text.as_bytes()) {
+            self.turn_marks.note_enter(crate::turn_over::now_ns());
+        }
         self.client.send_control_input(self.id, text, submit)
     }
 
@@ -1675,6 +1684,10 @@ impl SessionTransport for DaemonSessionTransport {
 
     fn user_keys(&self) -> u64 {
         self.user_keys.load(Ordering::Acquire)
+    }
+
+    fn turn_marks(&self) -> crate::turn_over::TurnMarks {
+        self.turn_marks.clone()
     }
 
     fn note_user_key(&self) {
