@@ -179,3 +179,12 @@ From the help and the source of 0.180.0, not measured:
   ([agent-catalog.md](agent-catalog.md#codex-persistent-measurement)).
 - `codex queue` can add a message to a conversation from outside. It is not used
   here.
+
+## Background terminal and goals (measured with `codex` 0.180.0 on macOS, 2027-01-01, #567)
+
+Interactive runs used `codex-cli 0.180.0` with `--no-daemon --model gpt-6-luna -c model_reasoning_effort=low` in a pseudo-terminal (`120×36`) wrapped in `caffeinate -i`, with the same cleaned environment described in [agy.md](agy.md#background-work-and-the-end-of-a-turn-measured-with-agy-167-on-macos-2027-01-01-567) (no hooks needed). Follow-up messages used bracketed paste, a 0.6 s pause, and Enter. No run slept.
+
+| Item | Run | Result (`codex-cli 0.180.0`, `gpt-6-luna`, `low`, 2027-01-01) |
+| --- | --- | --- |
+| M7 (background terminal) | X1 | After starting a 50 s background script, Codex reports OSC 7501 `done` while showing `1 background terminal running · /ps to view · /stop to close`. A message sent 15 s later transitions `working` → `done` in ~1.2 s and renders `• PAPAYA` while the background terminal still runs. When the script ends, the status line disappears with no wake-up turn. |
+| M7 (active goal) | X2 (+ 1 retry) | **Not measured.** Although `codex features list` shows `goals` and `defer_goal_tools` enabled (`stable`, `true`), the model replied `NO_GOAL_TOOL` even after a revised prompt explicitly requesting its goals tool. No user settings were changed. |
