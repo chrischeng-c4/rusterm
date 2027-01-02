@@ -812,11 +812,16 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of, body_min: Opti
                     return Some(confirm_keys.does(Act::Noop));
                 }
                 match press.key {
-                    Key::Escape if unmodified(press) => Some(confirm_keys.act_and_focus(
-                        Act::CancelForwardConfirm,
-                        FocusAfter::FirstNode,
-                        None,
-                    )),
+                    Key::Escape if unmodified(press) => {
+                        if let Some(cancel) = cancels_section_drag(&confirm_keys, press) {
+                            return Some(cancel);
+                        }
+                        Some(confirm_keys.act_and_focus(
+                            Act::CancelForwardConfirm,
+                            FocusAfter::FirstNode,
+                            None,
+                        ))
+                    }
                     Key::Enter if unmodified(press) => {
                         Some(confirm_keys.does(Act::ForwardToConsole {
                             seq,
@@ -838,11 +843,16 @@ fn open(app: &Rusterm, session: &Session, one: &Waiting, of: &Of, body_min: Opti
                 return Some(cancel_keys.does(Act::Noop));
             }
             match press.key {
-                Key::Escape if unmodified(press) => Some(cancel_keys.act_and_focus(
-                    Act::CancelForwardConfirm,
-                    FocusAfter::FirstNode,
-                    None,
-                )),
+                Key::Escape if unmodified(press) => {
+                    if let Some(cancel) = cancels_section_drag(&cancel_keys, press) {
+                        return Some(cancel);
+                    }
+                    Some(cancel_keys.act_and_focus(
+                        Act::CancelForwardConfirm,
+                        FocusAfter::FirstNode,
+                        None,
+                    ))
+                }
                 _ => None,
             }
         });
@@ -1008,6 +1018,18 @@ fn shift_only(press: &KeyPress) -> bool {
         }
 }
 
+/// Consumes unmodified Escape while an Inspector section drag is running so
+/// cancelling the drag never moves focus or alters the question panel.
+fn cancels_section_drag(of: &Of, press: &KeyPress) -> Option<Action> {
+    (press.key == Key::Escape
+        && unmodified(press)
+        && of.shared.0.with(Rusterm::has_active_section_drag))
+    .then(|| {
+        let shared = of.shared;
+        action(move || shared.1.update(Rusterm::cancel_section_drag))
+    })
+}
+
 /// Escape returns focus to the terminal; held Enter repeats and modified
 /// Enter/Space are absorbed so they cannot fall through to default activation.
 fn panel_escape(of: &Of) -> impl Fn(&KeyPress) -> Option<Action> + 'static {
@@ -1017,13 +1039,16 @@ fn panel_escape(of: &Of) -> impl Fn(&KeyPress) -> Option<Action> + 'static {
         if matches!(press.key, Key::Enter | Key::Space) && (press.repeat || !unmodified(press)) {
             return Some(of.does(Act::Noop));
         }
+        if let Some(cancel) = cancels_section_drag(&of, press) {
+            return Some(cancel);
+        }
         (press.key == Key::Escape && unmodified(press)).then(|| of.to_terminal())
     }
 }
 
 /// Shared key handler for non-input controls in the question panel:
 /// - Absorbs held Enter repeats and modified Enter/Space (so Surface cannot Activate)
-/// - Escape returns focus to the terminal
+/// - Escape cancels a section drag first, else returns focus to the terminal
 /// - Left/Right switch questions (locked during review edit; Right stops on Review)
 /// - 1..=options focus (single) or toggle+focus (multi) while on a question step
 fn nav_key_action(of: &Of, ctx: NavCtx, press: &KeyPress) -> Option<Action> {
@@ -1038,7 +1063,7 @@ fn nav_key_action(of: &Of, ctx: NavCtx, press: &KeyPress) -> Option<Action> {
         return None;
     }
     match &press.key {
-        Key::Escape => Some(of.to_terminal()),
+        Key::Escape => Some(cancels_section_drag(of, press).unwrap_or_else(|| of.to_terminal())),
         Key::ArrowLeft => {
             if press.repeat {
                 Some(of.does(Act::Noop))
@@ -1427,11 +1452,16 @@ fn stop_confirm_bar(one: &Waiting, of: &Of) -> V {
             return None;
         }
         match press.key {
-            Key::Escape => Some(keep_keys.act_and_focus(
-                Act::CancelStopConfirm,
-                FocusAfter::AfterStopCancel,
-                None,
-            )),
+            Key::Escape => {
+                if let Some(cancel) = cancels_section_drag(&keep_keys, press) {
+                    return Some(cancel);
+                }
+                Some(keep_keys.act_and_focus(
+                    Act::CancelStopConfirm,
+                    FocusAfter::AfterStopCancel,
+                    None,
+                ))
+            }
             Key::Enter if !press.repeat => Some(keep_keys.act_and_focus(
                 Act::CancelStopConfirm,
                 FocusAfter::AfterStopCancel,
@@ -1454,11 +1484,16 @@ fn stop_confirm_bar(one: &Waiting, of: &Of) -> V {
             return None;
         }
         match press.key {
-            Key::Escape => Some(confirm_keys.act_and_focus(
-                Act::CancelStopConfirm,
-                FocusAfter::AfterStopCancel,
-                None,
-            )),
+            Key::Escape => {
+                if let Some(cancel) = cancels_section_drag(&confirm_keys, press) {
+                    return Some(cancel);
+                }
+                Some(confirm_keys.act_and_focus(
+                    Act::CancelStopConfirm,
+                    FocusAfter::AfterStopCancel,
+                    None,
+                ))
+            }
             Key::Enter if !press.repeat => Some(confirm_keys.does(Act::ConfirmStop {
                 seq,
                 key: Some(RepeatKey::Enter),
@@ -1545,6 +1580,9 @@ fn ask_back_view(one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
             }
             match press.key {
                 Key::Escape => {
+                    if let Some(cancel) = cancels_section_drag(&keys, press) {
+                        return Some(cancel);
+                    }
                     Some(keys.act_and_focus(Act::CancelAskBack, FocusAfter::AskFirstButton, None))
                 }
                 Key::Enter if ready => Some(keys.does(Act::SendAskBack {
@@ -1588,6 +1626,9 @@ fn ask_back_view(one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
         }
         match &press.key {
             Key::Escape => {
+                if let Some(cancel) = cancels_section_drag(&back_keys, press) {
+                    return Some(cancel);
+                }
                 Some(back_keys.act_and_focus(Act::CancelAskBack, FocusAfter::AskFirstButton, None))
             }
             Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight => {
@@ -1631,11 +1672,16 @@ fn ask_back_view(one: &Waiting, of: &Of) -> (Vec<V>, V, V) {
                         return None;
                     }
                     match &press.key {
-                        Key::Escape => Some(send_keys.act_and_focus(
-                            Act::CancelAskBack,
-                            FocusAfter::AskFirstButton,
-                            None,
-                        )),
+                        Key::Escape => {
+                            if let Some(cancel) = cancels_section_drag(&send_keys, press) {
+                                return Some(cancel);
+                            }
+                            Some(send_keys.act_and_focus(
+                                Act::CancelAskBack,
+                                FocusAfter::AskFirstButton,
+                                None,
+                            ))
+                        }
                         Key::Enter if !press.repeat => Some(send_keys.does(Act::SendAskBack {
                             seq,
                             key: Some(RepeatKey::Enter),
@@ -1771,6 +1817,9 @@ fn own_field(one: &Waiting, of: &Of, shift_tab_option: Option<usize>) -> V {
             }
             match press.key {
                 Key::Escape => {
+                    if let Some(cancel) = cancels_section_drag(&keys, press) {
+                        return Some(cancel);
+                    }
                     let keys = keys.clone();
                     Some(action(move || {
                         let narrow_target = keys.shared.0.with(|app| {
@@ -2264,6 +2313,9 @@ fn notice_escape(of: &Of) -> impl Fn(&KeyPress) -> Option<Action> + 'static {
             return Some(of.does(Act::Noop));
         }
         if press.key == Key::Escape && unmodified(press) {
+            if let Some(cancel) = cancels_section_drag(&of, press) {
+                return Some(cancel);
+            }
             let shared = of.shared;
             let id = of.id;
             let sessions = Rc::clone(&of.sessions);
@@ -2378,6 +2430,11 @@ fn left(
         .children([head, actions])
         .on_key(move |press| match press.key {
             Key::Escape if unmodified(press) => {
+                if esc_shared.0.with(Rusterm::has_active_section_drag) {
+                    return Some(action(move || {
+                        esc_shared.1.update(Rusterm::cancel_section_drag);
+                    }));
+                }
                 esc_shared.1.update(|app| {
                     app.asks.notice_locked.remove(&esc_id);
                     if !app.inspector_fits() {

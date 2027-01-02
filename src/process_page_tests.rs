@@ -695,18 +695,27 @@ fn move_visible_by_handles_every_section_ends_and_round_trips() {
     assert!(sections.move_visible_by(Messages, &all, -1));
     let o1 = sections.order();
     assert_eq!(o1, vec![Overview, Processes, Messages, Questions]);
-    assert_eq!(InspectorSections::from_saved(&sections.to_saved()).order(), o1);
+    assert_eq!(
+        InspectorSections::from_saved(&sections.to_saved()).order(),
+        o1
+    );
 
     assert!(sections.move_visible_by(Messages, &o1, -1));
     let o2 = sections.order();
     assert_eq!(o2, vec![Overview, Messages, Processes, Questions]);
-    assert_eq!(InspectorSections::from_saved(&sections.to_saved()).order(), o2);
+    assert_eq!(
+        InspectorSections::from_saved(&sections.to_saved()).order(),
+        o2
+    );
 
     // Move Overview down past Messages: [Messages, Overview, Processes, Questions].
     assert!(sections.move_visible_by(Overview, &o2, 1));
     let o3 = sections.order();
     assert_eq!(o3, vec![Messages, Overview, Processes, Questions]);
-    assert_eq!(InspectorSections::from_saved(&sections.to_saved()).order(), o3);
+    assert_eq!(
+        InspectorSections::from_saved(&sections.to_saved()).order(),
+        o3
+    );
 
     // Moving back to default makes to_saved() empty again.
     assert!(sections.move_visible_by(Messages, &o3, 1));
@@ -728,7 +737,10 @@ fn move_visible_skips_hidden_sections_and_keeps_their_relative_order() {
         vec![Messages, Processes, Questions, Overview]
     );
     let round = InspectorSections::from_saved(&sections.to_saved());
-    assert_eq!(round.order(), vec![Messages, Processes, Questions, Overview]);
+    assert_eq!(
+        round.order(),
+        vec![Messages, Processes, Questions, Overview]
+    );
 
     // Moving Overview back up past Messages restores the default order.
     assert!(sections.move_visible_by(Overview, &[Messages, Overview], -1));
@@ -830,9 +842,9 @@ fn insertion_slot_uses_card_vertical_midpoints() {
     use surface::Rect;
     use InspectorSection::{Messages, Overview, Processes};
     let cards = [
-        (Overview, Rect::new(0., 100., 300., 40.)),   // mid 120
-        (Processes, Rect::new(0., 146., 300., 40.)),  // mid 166
-        (Messages, Rect::new(0., 192., 300., 40.)),   // mid 212
+        (Overview, Rect::new(0., 100., 300., 40.)),  // mid 120
+        (Processes, Rect::new(0., 146., 300., 40.)), // mid 166
+        (Messages, Rect::new(0., 192., 300., 40.)),  // mid 212
     ];
     assert_eq!(crate::process_page::insertion_slot(90., &cards), 0);
     assert_eq!(crate::process_page::insertion_slot(119., &cards), 0);

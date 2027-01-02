@@ -238,12 +238,13 @@ impl InspectorSections {
             return false;
         }
         let target = visible_order[target_pos as usize];
-        self.move_known_relative(section, target, delta > 0)
+        self.move_movable_relative(section, visible_order, target, delta > 0)
     }
 
     /// Moves `section` to insertion slot `slot` (`0..=movable.len()`) relative
     /// to `movable`. Dropping at `pos` or `pos + 1` is a no-op and returns
-    /// `false`. Unknown entries keep their exact positions in `entries`.
+    /// `false`. Unknown entries, hidden sections, and pinned `Questions` keep
+    /// their exact saved positions in `entries`.
     pub(crate) fn move_section_to_slot(
         &mut self,
         section: InspectorSection,
@@ -261,42 +262,47 @@ impl InspectorSections {
         } else {
             (movable[slot - 1], true)
         };
-        self.move_known_relative(section, target, after)
+        self.move_movable_relative(section, movable, target, after)
     }
 
     /// Moves `section` immediately before (`after == false`) or after
-    /// (`after == true`) `target` among built-in entries while leaving every
-    /// unknown entry at its exact original index in `entries`.
-    fn move_known_relative(
+    /// (`after == true`) `target` among `movable` entries while leaving every
+    /// unknown entry, hidden section, and excluded (pinned) section at its
+    /// exact saved index in `entries`.
+    fn move_movable_relative(
         &mut self,
         section: InspectorSection,
+        movable: &[InspectorSection],
         target: InspectorSection,
         after: bool,
     ) -> bool {
         if section == target {
             return false;
         }
-        let known_indices: Vec<usize> = self
+        let movable_indices: Vec<usize> = self
             .entries
             .iter()
             .enumerate()
-            .filter_map(|(i, e)| InspectorSection::parse(&e.id).map(|_| i))
+            .filter_map(|(i, e)| {
+                let sec = InspectorSection::parse(&e.id)?;
+                movable.contains(&sec).then_some(i)
+            })
             .collect();
-        let mut known: Vec<SavedInspectorSection> = known_indices
+        let mut items: Vec<SavedInspectorSection> = movable_indices
             .iter()
             .map(|&i| self.entries[i].clone())
             .collect();
-        let Some(from) = known.iter().position(|e| e.id == section.id()) else {
+        let Some(from) = items.iter().position(|e| e.id == section.id()) else {
             return false;
         };
-        let moved = known.remove(from);
-        let Some(to) = known.iter().position(|e| e.id == target.id()) else {
+        let moved = items.remove(from);
+        let Some(to) = items.iter().position(|e| e.id == target.id()) else {
             return false;
         };
         let insert_at = if after { to + 1 } else { to };
-        known.insert(insert_at, moved);
+        items.insert(insert_at, moved);
         let mut changed = false;
-        for (slot, entry) in known_indices.into_iter().zip(known) {
+        for (slot, entry) in movable_indices.into_iter().zip(items) {
             if self.entries[slot] != entry {
                 self.entries[slot] = entry;
                 changed = true;
@@ -781,12 +787,11 @@ impl Rusterm {
             .is_some_and(|session| self.active_section_drag(session).is_some())
     }
 
-    /// Cancels any active drag and replaces the drag session so Surface drops
-    /// remaining events from the cancelled gesture.
+    /// Cancels any active or pending drag and replaces the drag session so
+    /// Surface drops remaining events even if the gesture has not moved yet.
     pub(crate) fn cancel_section_drag(&mut self) {
-        if self.inspector_section_drag.take().is_some() {
-            self.section_drag_session = PointDragSession::new();
-        }
+        self.inspector_section_drag = None;
+        self.section_drag_session = PointDragSession::new();
     }
 
     /// Cancels the active drag if the shown tab or its pin state changed.
@@ -1252,7 +1257,10 @@ pub(crate) fn section_card(
         state,
         ui,
     );
-    let mut style = Style::column().radius(12.).background(SURFACE).clip(true);
+    let mut style = Style::column()
+        .radius(12.)
+        .background(if dragging { SURFACE_HIGH } else { SURFACE })
+        .clip(true);
     if dragging {
         style = style.border(CARD_DRAG_BORDER, PRIMARY);
     } else if section == InspectorSection::Questions && pinned {

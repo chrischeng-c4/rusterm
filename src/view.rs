@@ -1101,7 +1101,11 @@ fn terminal_search_bar(app: &Rusterm, state: Shared, ui: &Ui) -> [V; 2] {
             Some(step_search(state, &key_ui, false))
         }
         (Key::Escape, modifiers) if modifiers == Modifiers::default() => {
-            Some(close_search(state, &key_ui))
+            if state.0.with(Rusterm::has_active_section_drag) {
+                Some(action(move || state.1.update(Rusterm::cancel_section_drag)))
+            } else {
+                Some(close_search(state, &key_ui))
+            }
         }
         _ => None,
     })
@@ -1245,9 +1249,19 @@ fn terminal_area(index: usize, session: &Session, state: Shared, ui: &Ui) -> Vec
                     .or_else(|| crate::two_tabs::view(rusterm, session, state, ui))
             });
             parts.extend(notice.into_iter().flatten());
-            let body = Live::view(&live, session.tty_parent.is_none(), move || {
-                state.0.with(|rusterm| rusterm.filter_focused.set(false));
-            });
+            let body = Live::view_with_escape(
+                &live,
+                session.tty_parent.is_none(),
+                move || {
+                    state.0.with(|rusterm| rusterm.filter_focused.set(false));
+                },
+                move || {
+                    state
+                        .0
+                        .with(Rusterm::has_active_section_drag)
+                        .then(|| action(move || state.1.update(Rusterm::cancel_section_drag)))
+                },
+            );
             parts.extend(pane(body));
             if let Some(sessions) = ui.as_ref().filter(|_| live.has_start_field()) {
                 parts.push(crate::typed_ahead::field_view(sessions, &session.tab_id));
