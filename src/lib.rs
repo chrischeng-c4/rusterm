@@ -6997,11 +6997,11 @@ fn next_waiting(state: Shared, ui: &Ui) -> Action {
             });
         }
         if let Some(sessions) = &ui {
-            if jumped_to_ask {
-                sessions.scroll_to_child_top("inspector-scroll", "inspector-section-questions");
-            }
             if let Some(node) = state.0.with(ask::window::first_node) {
                 sessions.focus_node(&node);
+                sessions.reveal_node_in_all(&node);
+            } else if jumped_to_ask {
+                sessions.scroll_to_child_top("inspector-scroll", "inspector-section-questions");
             }
         }
     })

@@ -2180,10 +2180,11 @@ fn forwarded_strip(app: &Rusterm, fwd: &Waiting, of: &Of) -> V {
                     }
                 }
             });
-            go_sessions.scroll_to_child_top("inspector-scroll", "inspector-section-questions");
             if let Some(n) = node {
                 go_sessions.focus_node(&n);
+                go_sessions.reveal_node_in_all(&n);
             } else {
+                go_sessions.scroll_to_child_top("inspector-scroll", "inspector-section-questions");
                 go_sessions.focus(Some(dest_id));
             }
         }),
