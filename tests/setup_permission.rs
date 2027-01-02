@@ -2433,32 +2433,58 @@ fn command_decision_table_578_covers_40_plus_commands_for_all_three_agents() {
     let codex_home = root.join("codex");
     fs::create_dir_all(&codex_home).unwrap();
 
-    for &(cmd, _exp_claude, _exp_agy, exp_codex, note) in cases {
-        // Skip compound/redirect rows for single-command execpolicy check;
-        // verify plain split segments where appropriate.
-        if cmd.contains("&&") || cmd.contains('>') {
-            continue;
-        }
-        let argv: Vec<&str> = cmd.split_whitespace().collect();
+    let codex_exec = |argv: &[&str]| -> &'static str {
         let out = Command::new(&codex_bin)
             .alone()
             .env("CODEX_HOME", &codex_home)
             .args(["execpolicy", "check", "--rules"])
             .arg(&rules_file)
             .arg("--")
-            .args(&argv)
+            .args(argv)
             .output()
             .unwrap();
-        assert!(out.status.success(), "execpolicy failed for {cmd:?}");
+        assert!(out.status.success(), "execpolicy failed for {argv:?}");
         let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
-        let got = match parsed["decision"].as_str() {
+        match parsed["decision"].as_str() {
             Some("allow") => "allow",
             Some("prompt") => "ask",
             _ => "none",
+        }
+    };
+
+    for &(cmd, _exp_claude, _exp_agy, exp_codex, note) in cases {
+        let got = if cmd.contains("&&") || cmd.contains('>') {
+            // Compound/redirect rows: documented splitter model (redirect matches no rule;
+            // plain `&&` segments are each evaluated by real `codex execpolicy check`).
+            match split_simple_compound(cmd) {
+                None => "none",
+                Some(segs) => {
+                    let mut all_allow = true;
+                    let mut any_ask = false;
+                    for seg in &segs {
+                        let argv: Vec<&str> = seg.split_whitespace().collect();
+                        match codex_exec(&argv) {
+                            "ask" => any_ask = true,
+                            "allow" => {}
+                            _ => all_allow = false,
+                        }
+                    }
+                    if any_ask {
+                        "ask"
+                    } else if all_allow {
+                        "allow"
+                    } else {
+                        "none"
+                    }
+                }
+            }
+        } else {
+            let argv: Vec<&str> = cmd.split_whitespace().collect();
+            codex_exec(&argv)
         };
         assert_eq!(
             got, exp_codex,
-            "Codex execpolicy mismatch for {cmd:?} ({note}): got {got}, expected {exp_codex}; raw={parsed}"
+            "Codex execpolicy mismatch for {cmd:?} ({note}): got {got}, expected {exp_codex}"
         );
     }
 }
@@ -2834,4 +2860,301 @@ fn upgrade_with_two_codex_homes_upgrades_and_undoes_both() {
     assert!(!codex_a.join("rules/rusterm.rules").exists());
     assert!(!codex_b.join("rules/rusterm.rules").exists());
     assert!(!manifest_path.exists());
+}
+
+// --- Review 1 regressions (#584) ---
+
+#[test]
+fn review_p1_corrupt_manifest_fails_check_and_manifest_change_during_confirm_stops_apply() {
+    // 1. Complete files + corrupt manifest -> --check must exit 1 and write nothing.
+    let root = fresh_root("rev1-p1-corrupt-manifest");
+    let env = make_env(&root, &["claude", "agy", "codex"]);
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+
+    let manifest_path = env.home.join(".rusterm/setup-permission.json");
+    let bad_manifest = "{not valid json";
+    fs::write(&manifest_path, bad_manifest).unwrap();
+
+    let check = Options {
+        agent: None,
+        mode: Mode::Check,
+        dry_run: false,
+        json: false,
+        verbose: false,
+    };
+    let (code, _out, err) = run_cmd(&check, &env, "");
+    assert_eq!(code, 1, "corrupt manifest must fail --check: err={err}");
+    assert_eq!(fs::read_to_string(&manifest_path).unwrap(), bad_manifest);
+
+    // 2. Manifest changed while waiting for confirmation -> apply must exit 1,
+    //    leave settings untouched, and preserve the concurrent manifest edit.
+    let root2 = fresh_root("rev1-p1-manifest-race");
+    let env2 = load_546_home(&root2);
+    let claude_before = fs::read_to_string(claude_path(&env2)).unwrap();
+    let manifest_path2 = env2.home.join(".rusterm/setup-permission.json");
+    let mut edited_manifest = read_json(&manifest_path2);
+    edited_manifest["entries"]["claude"]["added_allow"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|v| v.as_str() != Some("Bash(rusterm *)"));
+    let edited_bytes = serde_json::to_string_pretty(&edited_manifest).unwrap();
+
+    let target = manifest_path2.clone();
+    let mut input = MutatingInput {
+        answer: Cursor::new(b"y\n".to_vec()),
+        hook: Some(|| {
+            fs::write(&target, &edited_bytes).unwrap();
+        }),
+    };
+    let (mut out, mut err2) = (Vec::new(), Vec::new());
+    let code2 = run(&apply_opts(), &env2, &mut input, &mut out, &mut err2);
+    assert_eq!(
+        code2,
+        1,
+        "manifest change during confirm must fail apply: err={}",
+        String::from_utf8_lossy(&err2)
+    );
+    assert_eq!(
+        fs::read_to_string(claude_path(&env2)).unwrap(),
+        claude_before,
+        "settings file must not be changed when manifest changed during confirm"
+    );
+    assert_eq!(
+        fs::read_to_string(&manifest_path2).unwrap(),
+        edited_bytes,
+        "concurrent manifest change must not be overwritten"
+    );
+}
+
+#[test]
+fn review_p2_upgrade_removes_only_recorded_count_of_duplicate_rules() {
+    let root = fresh_root("rev1-p2-dup-count");
+    let env = load_546_home(&root);
+
+    // Claude: #546 recorded 1 copy of `Bash(rusterm *)`; user adds a 2nd copy.
+    let mut claude = read_json(&claude_path(&env));
+    claude["permissions"]["allow"]
+        .as_array_mut()
+        .unwrap()
+        .push(Value::String("Bash(rusterm *)".to_owned()));
+    fs::write(
+        claude_path(&env),
+        serde_json::to_string_pretty(&claude).unwrap(),
+    )
+    .unwrap();
+
+    // Codex: #546 recorded 1 copy of `prefix_rule(pattern = ["git"], decision = "allow")`;
+    // user adds a 2nd identical copy.
+    let mut codex = fs::read_to_string(codex_path(&env)).unwrap();
+    codex.push_str("prefix_rule(pattern = [\"git\"], decision = \"allow\")\n");
+    fs::write(codex_path(&env), codex).unwrap();
+
+    let (code, out, err) = run_cmd(&apply_opts(), &env, "y\n");
+    assert_eq!(code, 0, "out={out}\nerr={err}");
+
+    let claude_after = strs(&read_json(&claude_path(&env))["permissions"]["allow"]);
+    let rusterm_count = claude_after
+        .iter()
+        .filter(|r| r.as_str() == "Bash(rusterm *)")
+        .count();
+    assert_eq!(
+        rusterm_count, 1,
+        "upgrade must remove only the 1 recorded copy of Bash(rusterm *), keeping user's duplicate"
+    );
+
+    let codex_after = fs::read_to_string(codex_path(&env)).unwrap();
+    let git_count = codex_after
+        .lines()
+        .filter(|l| l.trim() == "prefix_rule(pattern = [\"git\"], decision = \"allow\")")
+        .count();
+    assert_eq!(
+        git_count, 1,
+        "upgrade must remove only the 1 recorded copy of git allow rule, keeping user's duplicate"
+    );
+
+    // Subsequent undo must also keep the user's duplicate copies.
+    let undo = Options {
+        agent: None,
+        mode: Mode::Undo,
+        dry_run: false,
+        json: false,
+        verbose: false,
+    };
+    let (ucode, uout, uerr) = run_cmd(&undo, &env, "y\n");
+    assert_eq!(ucode, 0, "out={uout}\nerr={uerr}");
+    let claude_undone = strs(&read_json(&claude_path(&env))["permissions"]["allow"]);
+    assert_eq!(
+        claude_undone
+            .iter()
+            .filter(|r| r.as_str() == "Bash(rusterm *)")
+            .count(),
+        1
+    );
+    let codex_undone = fs::read_to_string(codex_path(&env)).unwrap();
+    assert_eq!(
+        codex_undone
+            .lines()
+            .filter(|l| l.trim() == "prefix_rule(pattern = [\"git\"], decision = \"allow\")")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn review_p2_apply_cleans_dropped_old_manifest_entry_without_touching_matching_settings() {
+    let root = fresh_root("rev1-p2-clean-record");
+    let env = make_env(&root, &["claude"]);
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+
+    // Settings already match #578 completely, but manifest still holds a stale
+    // old #546 rule (`Bash(rusterm *)`) that the user removed earlier.
+    let manifest_path = env.home.join(".rusterm/setup-permission.json");
+    let mut manifest = read_json(&manifest_path);
+    manifest["version"] = serde_json::json!(1);
+    manifest["entries"]["claude"]["added_allow"]
+        .as_array_mut()
+        .unwrap()
+        .push(Value::String("Bash(rusterm *)".to_owned()));
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let settings_before = fs::read_to_string(claude_path(&env)).unwrap();
+    let (code, out, err) = run_cmd(&apply_opts(), &env, "y\n");
+    assert_eq!(code, 0, "out={out}\nerr={err}");
+
+    // Settings file untouched (no backup created either).
+    assert_eq!(
+        fs::read_to_string(claude_path(&env)).unwrap(),
+        settings_before
+    );
+    let backups: Vec<_> = fs::read_dir(claude_path(&env).parent().unwrap())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains("bak"))
+        .collect();
+    assert!(backups.is_empty(), "record-only cleanup must not create a backup");
+
+    // Stale old rule is gone from manifest.
+    let manifest_after = read_json(&manifest_path);
+    assert!(
+        !manifest_after["entries"]["claude"]["added_allow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("Bash(rusterm *)")),
+        "dropped old rule must be cleaned from manifest: {manifest_after}"
+    );
+    assert_eq!(manifest_after["version"], 2);
+
+    // User later adds `Bash(rusterm *)` themselves -> next apply and undo keep it!
+    let mut claude = read_json(&claude_path(&env));
+    claude["permissions"]["allow"]
+        .as_array_mut()
+        .unwrap()
+        .push(Value::String("Bash(rusterm *)".to_owned()));
+    fs::write(
+        claude_path(&env),
+        serde_json::to_string_pretty(&claude).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(run_cmd(&apply_opts(), &env, "n\n").0, 0);
+    let after_recheck = strs(&read_json(&claude_path(&env))["permissions"]["allow"]);
+    assert!(after_recheck.contains(&"Bash(rusterm *)".to_owned()));
+}
+
+#[test]
+fn review_p2_check_counts_explicitly_left_out_commands_as_wider_without_changing_exit_code() {
+    let root = fresh_root("rev1-p2-left-out");
+    let env = make_env(&root, &["agy"]);
+    assert_eq!(run_cmd(&apply_opts(), &env, "y\n").0, 0);
+
+    let mut agy = read_json(&agy_path(&env));
+    agy["permissions"]["allow"]
+        .as_array_mut()
+        .unwrap()
+        .push(Value::String("command(git switch)".to_owned()));
+    let before = serde_json::to_string_pretty(&agy).unwrap();
+    fs::write(agy_path(&env), &before).unwrap();
+
+    let check = Options {
+        agent: Some(Agent::Agy),
+        mode: Mode::Check,
+        dry_run: false,
+        json: false,
+        verbose: false,
+    };
+    let (code, out, err) = run_cmd(&check, &env, "");
+    assert_eq!(code, 0, "out={out}\nerr={err}");
+    assert!(
+        out.contains("own rules that allow more: 1"),
+        "expected left-out command(git switch) to be counted: {out}"
+    );
+    assert!(
+        !out.contains("command(git switch)"),
+        "non-verbose --check must hide raw rule text: {out}"
+    );
+
+    let check_v = Options {
+        verbose: true,
+        ..check.clone()
+    };
+    let (cv, ov, _) = run_cmd(&check_v, &env, "");
+    assert_eq!(cv, 0);
+    assert!(ov.contains("command(git switch)"), "verbose={ov}");
+
+    let check_j = Options {
+        json: true,
+        ..check
+    };
+    let (cj, oj, _) = run_cmd(&check_j, &env, "");
+    assert_eq!(cj, 0);
+    let parsed: Value = serde_json::from_str(&oj).unwrap();
+    let agy_entry = &parsed["agents"][0];
+    assert_eq!(agy_entry["wider_count"], 1);
+    assert_eq!(
+        agy_entry["wider_rules"][0].as_str(),
+        Some("command(git switch)")
+    );
+    assert_eq!(fs::read_to_string(agy_path(&env)).unwrap(), before);
+}
+
+#[test]
+fn review_p2_upgrade_keeps_existing_codex_update_and_upgrade_lines_unchanged() {
+    let root = fresh_root("rev1-p2-codex-lines");
+    let env = load_546_home(&root);
+
+    let (code, out, err) = run_cmd(&apply_opts(), &env, "y\n");
+    assert_eq!(code, 0, "out={out}\nerr={err}");
+    // In #546 fixtures with complete reasons, rusterm update/upgrade must NOT
+    // be removed and re-added during upgrade.
+    let dry_root = fresh_root("rev1-p2-codex-lines-dry");
+    let dry_env = load_546_home(&dry_root);
+    let dry_opts = Options {
+        agent: Some(Agent::Codex),
+        mode: Mode::Apply,
+        dry_run: true,
+        json: true,
+        verbose: false,
+    };
+    let (dc, do_out, de) = run_cmd(&dry_opts, &dry_env, "");
+    assert_eq!(dc, 0, "err={de}");
+    let parsed: Value = serde_json::from_str(&do_out).unwrap();
+    let codex_entry = &parsed["agents"][0];
+    let removed = codex_entry["removed_rules"].as_array().unwrap();
+    let added = codex_entry["added_rules"].as_array().unwrap();
+    assert!(
+        !removed
+            .iter()
+            .any(|v| v.as_str().unwrap().contains("\"rusterm\", \"update\"")),
+        "rusterm update must not be needlessly removed: {removed:?}"
+    );
+    assert!(
+        !added
+            .iter()
+            .any(|v| v.as_str().unwrap().contains("\"rusterm\", \"upgrade\"")),
+        "rusterm upgrade must not be needlessly re-added: {added:?}"
+    );
 }
