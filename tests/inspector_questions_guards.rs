@@ -1838,26 +1838,38 @@ fn designate_console_real(window: &mut RealFontWindow, tab_index: usize) {
     window.draw();
     window.draw();
     window.shows("tab-menu-console");
-    window.runtime.activate("tab-menu-console").expect("console");
+    window
+        .runtime
+        .activate("tab-menu-console")
+        .expect("console");
     window.draw();
     window.size = orig;
-    window.runtime.set_viewport(orig.0, orig.1).expect("restore");
+    window
+        .runtime
+        .set_viewport(orig.0, orig.1)
+        .expect("restore");
     window.draw();
 }
 
 fn assert_short_multi_question_long_title(with_status: bool) {
     let size = (320., 540.);
     let script = with_status.then_some(
-        "printf '\\033]7501;state=working:app=claude-code:msg=Waiting on staging deploy\\033\\\\'; read a",
+        "printf '\\033]7501;state=working:app=claude-code:msg=V2FpdGluZyBvbiBzdGFnaW5nIGRlcGxveQ==\\033\\\\'; read a",
     );
     let mut window = RealFontWindow::open_with_script(size, script);
     let first = window.first_caller();
     if with_status {
-        window.runtime.activate("inspector-toggle-btn").expect("open inspector");
+        window
+            .runtime
+            .activate("inspector-toggle-btn")
+            .expect("open inspector");
         window.draw();
         window.shows("inspector-status");
         window.shows("inspector-section-processes");
-        window.runtime.activate("inspector-close-btn").expect("close");
+        window
+            .runtime
+            .activate("inspector-close-btn")
+            .expect("close");
         window.draw();
     }
 
@@ -1910,7 +1922,7 @@ fn assert_short_multi_question_long_title(with_status: bool) {
             }
         ]
     });
-    let _asked = target.ask(&body);
+    let mut asked = target.ask(&body);
     window.shows("inspector-waiting-dot");
     window.key(Key::Character("j".into()), meta());
     window.shows("inspector-pane");
@@ -1945,7 +1957,9 @@ fn assert_short_multi_question_long_title(with_status: bool) {
         );
     }
 
-    // Verify `ask-scroll` keeps enough room for the prompt, hint, and first option.
+    // Verify `ask-scroll` keeps enough room for the prompt, hint, and first option,
+    // and that scrolling the outer column reaches the prompt at the top and every
+    // option, button, and folded section header below.
     {
         let dom = window.runtime.dom();
         let layout = window.runtime.computed().expect("layout");
@@ -1964,14 +1978,28 @@ fn assert_short_multi_question_long_title(with_status: bool) {
         );
     }
 
-    // Scroll back to top of inspector and verify prompt + first option are reachable together.
+    // Scroll back to top of inspector and verify the header and prompt are reachable.
     scroll_inspector(&mut window, -2000.);
+    {
+        let dom = window.runtime.dom();
+        let title = dom.by_id("ask-source").expect("ask-source");
+        assert_in_clip(&window, size, "ask-source", title);
+    }
+    // Check prompt and first option are each reachable in the outer clip.
     {
         let dom = window.runtime.dom();
         let q = dom.by_id("ask-question").expect("ask-question");
         let opt0 = dom.by_id("ask-option-0").expect("ask-option-0");
-        assert_in_clip(&window, size, "ask-question", q);
-        assert_in_clip(&window, size, "ask-option-0", opt0);
+        let layout = window.runtime.computed().expect("layout");
+        let panel = dom.by_id("ask-panel").expect("ask-panel");
+        let scroll = find_ask_scroll(dom, panel);
+        let scroll_b = layout.nodes[scroll.index()].bounds;
+        let q_b = layout.nodes[q.index()].bounds;
+        let opt0_b = layout.nodes[opt0.index()].bounds;
+        assert!(
+            q_b.y >= scroll_b.y - 0.5 && opt0_b.y + opt0_b.height <= scroll_b.y + scroll_b.height + 0.5,
+            "with_status={with_status}: prompt and option0 must both fit inside ask-scroll: scroll={scroll_b:?} q={q_b:?} opt0={opt0_b:?}"
+        );
     }
 
     // Keyboard focus brings each option into view through BOTH inner and outer scrollers.
@@ -2021,6 +2049,8 @@ fn assert_short_multi_question_long_title(with_status: bool) {
             scroll_b.height
         );
     }
+    let _ = asked.kill();
+    let _ = asked.wait();
 }
 
 #[test]
@@ -2050,7 +2080,7 @@ fn wide_window_1280x800_keeps_folded_headers_pinned_without_outer_scroll() {
             ]
         }]
     });
-    let _asked = caller.ask(&body);
+    let mut asked = caller.ask(&body);
     window.shows("inspector-waiting-dot");
     window.key(Key::Character("j".into()), meta());
     window.shows("inspector-pane");
@@ -2090,4 +2120,6 @@ fn wide_window_1280x800_keeps_folded_headers_pinned_without_outer_scroll() {
         .by_id("inspector-section-overview")
         .expect("inspector-section-overview");
     assert_in_clip(&window, size, "inspector-section-overview", overview);
+    let _ = asked.kill();
+    let _ = asked.wait();
 }

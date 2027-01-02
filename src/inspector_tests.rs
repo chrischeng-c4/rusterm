@@ -720,3 +720,64 @@ fn next_tick_follows_messages_section_and_not_overview() {
     rusterm.inspector_open = false;
     assert_eq!(rusterm.next_tick(), None);
 }
+
+#[test]
+fn pinned_card_layout_reserves_card_before_folded_headings() {
+    use crate::inspector::{compute_pinned_card_layout, PinnedCardLayout};
+    use crate::process_page::FOLDED_SLOT_HEIGHT;
+
+    let min_card = 360.;
+    let min_body = 124.;
+    let pad = 8.;
+
+    // Wide/tall window: card grows above all folded headings (0, 1, 2, 3 below).
+    for below in 0..=3 {
+        let scroll_h = pad + min_card + below as f32 * FOLDED_SLOT_HEIGHT + 80.;
+        assert_eq!(
+            compute_pinned_card_layout(scroll_h, min_card, min_body, below, false),
+            PinnedCardLayout::Grow {
+                min_card_h: min_card,
+                min_body_h: min_body,
+            },
+            "below={below}"
+        );
+    }
+
+    // Tight window: only 1 of 3 folded headings fits -> reserve exactly 1, outer scrolls for the rest.
+    let one_fits = pad + min_card + FOLDED_SLOT_HEIGHT + 10.;
+    assert_eq!(
+        compute_pinned_card_layout(one_fits, min_card, min_body, 3, false),
+        PinnedCardLayout::Fixed {
+            card_h: min_card + 10.,
+            min_body_h: min_body,
+        }
+    );
+
+    // Same tight window with only 1 section below -> grows cleanly because all fit.
+    assert_eq!(
+        compute_pinned_card_layout(one_fits, min_card, min_body, 1, false),
+        PinnedCardLayout::Grow {
+            min_card_h: min_card,
+            min_body_h: min_body,
+        }
+    );
+
+    // Very short window (even smaller than min_card): card keeps its full min_card; zero headings reserved.
+    let tiny = 220.;
+    assert_eq!(
+        compute_pinned_card_layout(tiny, min_card, min_body, 3, false),
+        PinnedCardLayout::Fixed {
+            card_h: min_card,
+            min_body_h: min_body,
+        }
+    );
+
+    // Another section unfolded alongside Questions: card keeps min_card without squeezing body.
+    assert_eq!(
+        compute_pinned_card_layout(700., min_card, min_body, 3, true),
+        PinnedCardLayout::Fixed {
+            card_h: min_card,
+            min_body_h: min_body,
+        }
+    );
+}

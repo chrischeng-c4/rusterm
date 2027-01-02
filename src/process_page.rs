@@ -36,6 +36,12 @@ const COMMAND_COLUMN: f32 = 7.2;
 const TAG_COLUMN: f32 = 6.2;
 /// Height of a section header button in the design (`inspector-539.html`).
 pub(crate) const HEADER_HEIGHT: f32 = 38.;
+/// Top padding inside a section card body.
+pub(crate) const CARD_BODY_TOP: f32 = 2.;
+/// Bottom padding inside a section card body.
+pub(crate) const CARD_BODY_BOTTOM: f32 = 11.;
+/// Border width around a pinned `Questions` card.
+pub(crate) const CARD_PINNED_BORDER: f32 = 1.;
 /// Folded section card height plus the gap to the next card.
 pub(crate) const FOLDED_SLOT_HEIGHT: f32 = HEADER_HEIGHT + 6.;
 
@@ -859,6 +865,7 @@ pub(crate) struct CardState<'a> {
     pub waiting: bool,
     pub pinned: bool,
     pub grow: bool,
+    pub min_height: f32,
     pub explicit_height: Option<f32>,
     pub body: Option<V>,
     pub tab: Option<&'a TabProcesses>,
@@ -878,6 +885,7 @@ pub(crate) fn section_card(
         waiting,
         pinned,
         grow,
+        min_height,
         explicit_height,
         body,
         tab,
@@ -886,27 +894,29 @@ pub(crate) fn section_card(
     let header = section_header(section, open, summary, state, ui);
     let mut style = Style::column().radius(12.).background(SURFACE).clip(true);
     if section == InspectorSection::Questions && pinned {
-        style = style.border(1., WAITING);
+        style = style.border(CARD_PINNED_BORDER, WAITING);
     }
     if grow {
         style = style.grow(1.);
+        style.min_height = min_height;
     } else if let Some(h) = explicit_height {
         style = style.height(Length::Px(h)).shrink(0.);
     } else {
         style = style.shrink(0.);
     }
+    let bounded = grow || explicit_height.is_some();
     let mut children = vec![header];
     if let Some(body_view) = body {
         let mut body_style = Style::column()
             .padding_edges(Edges {
                 left: 10.,
                 right: 10.,
-                top: 2.,
-                bottom: 11.,
+                top: CARD_BODY_TOP,
+                bottom: CARD_BODY_BOTTOM,
             })
             .gap(9.)
             .clip(true);
-        body_style = if grow || explicit_height.is_some() {
+        body_style = if bounded {
             body_style.grow(1.)
         } else {
             body_style.shrink(0.)
@@ -914,7 +924,7 @@ pub(crate) fn section_card(
         let node = Node::new(Role::Group, "")
             .styled(body_style)
             .shrink_to_fit_width();
-        let node = if grow || explicit_height.is_some() {
+        let node = if bounded {
             node.shrink_to_fit_height()
         } else {
             node
@@ -925,7 +935,7 @@ pub(crate) fn section_card(
         .id(format!("inspector-card-{}", section.id()))
         .styled(style)
         .shrink_to_fit_width();
-    let card_node = if grow || explicit_height.is_some() {
+    let card_node = if grow {
         card_node.shrink_to_fit_height()
     } else {
         card_node

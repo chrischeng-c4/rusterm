@@ -1618,6 +1618,8 @@ pub struct Rusterm {
     moves: u64,
     /// Active `(left, right)` edge fades on `#tabs`, derived from Surface geometry.
     strip_fade: (bool, bool),
+    /// Measured layout heights for the pinned `Questions` card inside the Inspector.
+    ask_layout: inspector::AskLayoutMetrics,
     /// Controller connecting `#tabs` scroll requests and Surface geometry reports.
     strip_ctl: StripController,
     /// The list of all tabs is open.
@@ -1751,6 +1753,7 @@ impl Rusterm {
             window: WINDOW,
             moves: 0,
             strip_fade: (false, false),
+            ask_layout: inspector::AskLayoutMetrics::default(),
             strip_ctl: StripController::default(),
             tab_list: false,
             tab_menu: None,
@@ -4601,18 +4604,34 @@ fn view_of(
         *attached_queue.borrow_mut() = Some(queue);
     });
     let geo_strip = strip.clone();
-    cx.node_geometry_changed(["tabs", "selected-tab-bounds"], move |id, geo| {
-        let (workspace, moves, current_fade) =
-            state.with(|rusterm| (rusterm.selected, rusterm.moves, rusterm.strip_fade));
-        let Some(fade) = geo_strip.geometry_changed(id, geo, workspace, moves) else {
-            return false;
-        };
-        if fade != current_fade {
-            set_state.update(|rusterm| rusterm.strip_fade = fade);
-            return true;
-        }
-        false
-    });
+    cx.node_geometry_changed(
+        [
+            "tabs",
+            "selected-tab-bounds",
+            "inspector-scroll",
+            "ask-panel-top",
+            "ask-panel-bottom",
+            "ask-extras",
+            "ask-question-head",
+            "ask-option-0",
+            "ask-row-0",
+        ],
+        move |id, geo| {
+            if let Some(changed) = inspector::geometry_changed((state, set_state), id, geo) {
+                return changed;
+            }
+            let (workspace, moves, current_fade) =
+                state.with(|rusterm| (rusterm.selected, rusterm.moves, rusterm.strip_fade));
+            let Some(fade) = geo_strip.geometry_changed(id, geo, workspace, moves) else {
+                return false;
+            };
+            if fade != current_fade {
+                set_state.update(|rusterm| rusterm.strip_fade = fade);
+                return true;
+            }
+            false
+        },
+    );
     let sized = ui.clone();
     cx.viewport_changed(move |width, height| {
         if let Some(sessions) = &sized {
