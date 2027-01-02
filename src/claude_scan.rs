@@ -1124,6 +1124,10 @@ mod cost_tests;
 mod ended_tests;
 
 #[cfg(test)]
+#[path = "claude_scan_inner_tests.rs"]
+mod inner_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::terminal::ExitStatus;
@@ -2222,7 +2226,8 @@ mod tests {
             let daemon_status = status(vec![session(1, 100, "/p")], Some(layout(&[("/p", 1)])));
             assert_eq!(save_ids(&daemon_status, &file, &dir, table), Ok(Vec::new()));
             let tab = &tabs(&file)[0];
-            assert_eq!(tab["claude_session_id"], "sess-inner");
+            // #558: outer conversation id is kept while inner claude runs.
+            assert_eq!(tab["claude_session_id"], "sess-outer");
             assert_eq!(tab["session_name"], "rusterm:worker");
             assert_eq!(
                 tab["claude_name"],
@@ -2600,7 +2605,8 @@ mod tests {
                 save_ids(&daemon_status, &file, &dir, Arc::clone(&inner_table)),
                 Ok(Vec::new())
             );
-            assert_eq!(tabs(&file)[0]["claude_session_id"], "inner");
+            // #558: outer conversation id is kept while inner claude runs.
+            assert_eq!(tabs(&file)[0]["claude_session_id"], "outer");
             assert_eq!(tabs(&file)[0]["session_name"], "mine-by-rename");
 
             // Inner ends; outer momentarily reports no name.
@@ -2667,7 +2673,8 @@ mod tests {
                 save_ids(&daemon_status, &file, &dir, Arc::clone(&inner_table)),
                 Ok(Vec::new())
             );
-            assert_eq!(tabs(&file)[0]["claude_session_id"], "inner");
+            // #558: outer conversation id is kept while inner claude runs.
+            assert_eq!(tabs(&file)[0]["claude_session_id"], "outer");
             assert_eq!(tabs(&file)[0]["session_name"], "Auto 1");
 
             fs::remove_file(dir.join("102.json")).unwrap();
@@ -2877,7 +2884,8 @@ mod tests {
                 save_ids(&daemon_status, &file, &dir, Arc::clone(&inner_table)),
                 Ok(Vec::new())
             );
-            assert_eq!(tabs(&file)[0]["claude_session_id"], "inner");
+            // #558: outer conversation id is kept while inner claude runs.
+            assert_eq!(tabs(&file)[0]["claude_session_id"], "a");
             assert_eq!(tabs(&file)[0]["session_name"], "name-a");
             assert_eq!(
                 tabs(&file)[0]["claude_name"],

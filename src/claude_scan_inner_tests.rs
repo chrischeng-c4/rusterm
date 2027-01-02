@@ -1,0 +1,785 @@
+//! Step 1 confirmation and Step 2 acceptance tests for #558:
+//! an inner interactive `claude` started inside a Claude Code, `agy`, or Codex tab.
+
+use super::*;
+use crate::claude_session::{self, Folder, Processes, Transcripts};
+use crate::daemon::DaemonStatus;
+use crate::other_agent::AgentSession;
+use crate::profiles::Binding;
+use crate::resume_guard::Places;
+use crate::{Program, Rusterm, Session, Status, Workspace};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+struct FakeProcesses(Vec<(u32, u32)>);
+
+impl Processes for FakeProcesses {
+    fn table(&self) -> Vec<(u32, u32)> {
+        self.0.clone()
+    }
+    fn args(&self, _pid: u32) -> Vec<String> {
+        Vec::new()
+    }
+    fn cwd(&self, _pid: u32) -> Option<PathBuf> {
+        None
+    }
+    fn start(&self, _pid: u32) -> Option<i64> {
+        Some(1_800_000_000)
+    }
+}
+
+fn scratch(label: &str) -> PathBuf {
+    let dir = PathBuf::from(format!(
+        "/tmp/rusterm-558-{}-{label}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join(".claude/sessions")).unwrap();
+    fs::create_dir_all(dir.join(".claude/projects/-p")).unwrap();
+    fs::create_dir_all(dir.join(".gemini/antigravity-cli/conversations")).unwrap();
+    dir
+}
+
+fn write_transcript(home: &Path, id: &str, age_secs: u64) {
+    let path = home
+        .join(".claude/projects/-p")
+        .join(format!("{id}.jsonl"));
+    fs::write(&path, r#"{"type":"user","message":{"content":"hi"}}"#).unwrap();
+    let f = fs::File::options().write(true).open(&path).unwrap();
+    f.set_modified(SystemTime::now() - Duration::from_secs(age_secs))
+        .unwrap();
+}
+
+fn write_agy_db(home: &Path, id: &str, age_secs: u64) {
+    let path = home
+        .join(".gemini/antigravity-cli/conversations")
+        .join(format!("{id}.db"));
+    fs::write(&path, b"db").unwrap();
+    let f = fs::File::options().write(true).open(&path).unwrap();
+    f.set_modified(SystemTime::now() - Duration::from_secs(age_secs))
+        .unwrap();
+}
+
+fn daemon_status(pid: u32, app: Option<&str>) -> DaemonStatus {
+    let status_json = app.map(|a| {
+        json!({
+            "app": a,
+            "state": "Idle",
+            "title": "",
+            "message": "",
+            "progress": null,
+            "subtasks": 0
+        })
+    });
+    serde_json::from_value(json!({
+        "protocol_version": 2,
+        "daemon_pid": 1,
+        "uptime_secs": 1,
+        "sessions": [{
+            "id": 1,
+            "tab_id": "t1",
+            "workspace": "ws",
+            "folder": "/p",
+            "branch": null,
+            "fallback": null,
+            "pid": pid,
+            "exit": null,
+            "status": status_json,
+            "user_input_seq": 0
+        }],
+        "layout": {
+            "selected": 0,
+            "workspaces": [{
+                "name": "ws",
+                "folder": null,
+                "selected": 0,
+                "tabs": [{ "tab_id": "t1", "folder": "/p", "live": 1 }]
+            }]
+        }
+    }))
+    .unwrap()
+}
+
+fn places(home: &Path) -> Places {
+    Places {
+        sessions: Some(home.join(".claude/sessions")),
+        home: Some(home.to_owned()),
+        processes: Arc::new(FakeProcesses(vec![(1, 1)])),
+    }
+}
+
+fn what_starts_next(home: &Path, saved_tab: &Value, daemon_alive: bool) -> String {
+    if daemon_alive {
+        return "reattach live shell (no resume typed)".to_owned();
+    }
+    let parsed: crate::SavedTab = serde_json::from_value(saved_tab.clone()).unwrap();
+    let tab = crate::saved_tab_session(&parsed, "/p".to_owned());
+    let mut guards = HashMap::new();
+    let p = places(home);
+    let binding = Binding::default();
+    if tab.waiting_agy().is_some()
+        && crate::resume_once::agy_first(&tab, (&p, &binding), None, &mut guards)
+    {
+        return format!("agy --conversation {}", tab.waiting_agy().unwrap());
+    }
+    if let Some(id) = &tab.claude_session_id {
+        return format!("claude --resume {id}");
+    }
+    if let Some(id) = tab.waiting_agy() {
+        return format!("agy --conversation {id}");
+    }
+    "plain shell".to_owned()
+}
+
+fn detect_with(
+    sessions_dir: &Path,
+    shell: u32,
+    edges: Vec<(u32, u32)>,
+    names: &[(u32, &str)],
+) -> Detection {
+    let folder = Folder::load(sessions_dir);
+    let name_of = |pid: u32| {
+        names
+            .iter()
+            .find(|(p, _)| *p == pid)
+            .map(|(_, n)| n.as_bytes().to_vec())
+    };
+    claude_session::detect_trees_with_names(
+        &[shell],
+        &folder,
+        || edges,
+        |_| Vec::new(),
+        name_of,
+        &mut Transcripts::default(),
+    )
+    .and_then(|mut v| v.pop())
+    .unwrap()
+}
+
+fn report_of(app: Option<&str>) -> Option<crate::terminal::ProgramStatus> {
+    app.map(|a| crate::terminal::ProgramStatus {
+        state: crate::terminal::State::Idle,
+        app: Some(a.to_owned()),
+        kind: None,
+        title: None,
+        message: None,
+        progress: None,
+        subtasks: 0,
+        job: None,
+    })
+}
+
+fn run_window_path(
+    app: Option<&str>,
+    initial_claude: Option<&str>,
+    initial_waiting: Option<&str>,
+    initial_agy: Option<&str>,
+    sessions_dir: &Path,
+    while_edges: Vec<(u32, u32)>,
+    after_edges: Vec<(u32, u32)>,
+    names: &[(u32, &str)],
+    after_ended: bool,
+) -> Value {
+    let program = match app {
+        Some("claude-code") => Program::Claude,
+        Some("agy") => Program::Agy,
+        Some("codex") => Program::Codex,
+        _ => Program::Shell,
+    };
+    let mut s = Session::new("/p", None, program, Status::Idle);
+    s.live = Some(1);
+    s.tab_id = "t1".to_owned();
+    s.claude_session_id = initial_claude.map(str::to_owned);
+    s.waiting_claude_session_id = initial_waiting.map(str::to_owned);
+    s.other_agent = initial_agy.map(AgentSession::agy);
+    let mut win = Rusterm::new(vec![Workspace::new("ws", vec![s])]);
+    let report = report_of(app);
+    let apply = |win: &mut Rusterm, det: Detection| match Says::from(det) {
+        Says::Has(claude) => {
+            win.session_changed(1, None, report.as_ref(), claude.as_ref(), false);
+        }
+        Says::NotNow | Says::Nothing => {}
+    };
+    let det_while = detect_with(sessions_dir, 100, while_edges, names);
+    apply(&mut win, det_while);
+    if after_ended {
+        let det_after = detect_with(sessions_dir, 100, after_edges, names);
+        apply(&mut win, det_after);
+    }
+    let saved = serde_json::to_value(win.saved()).unwrap();
+    saved["workspaces"][0]["tabs"][0].clone()
+}
+
+fn run_save_ids_path(
+    home: &Path,
+    app: Option<&str>,
+    initial_tab: Value,
+    while_edges: Vec<(u32, u32)>,
+    after_edges: Vec<(u32, u32)>,
+    after_ended: bool,
+) -> (Value, Result<Vec<String>, String>) {
+    let sessions_dir = home.join(".claude/sessions");
+    let file = home.join("workspaces.json");
+    let initial = json!({
+        "version": 2,
+        "selected": 0,
+        "workspaces": [{
+            "name": "ws",
+            "folder": null,
+            "selected": 0,
+            "tabs": [initial_tab]
+        }]
+    });
+    fs::write(&file, serde_json::to_vec_pretty(&initial).unwrap()).unwrap();
+    let status = daemon_status(100, app);
+    let mut last_res = save_ids_at(
+        &status,
+        &file,
+        &|desks| places_for_test(&status, desks),
+        &|_| Some(sessions_dir.clone()),
+        Arc::new(move || while_edges.clone()),
+        &|_| Vec::new(),
+        Arc::new(|_| Some(0)),
+    );
+    if after_ended {
+        last_res = save_ids_at(
+            &status,
+            &file,
+            &|desks| places_for_test(&status, desks),
+            &|_| Some(sessions_dir.clone()),
+            Arc::new(move || after_edges.clone()),
+            &|_| Vec::new(),
+            Arc::new(|_| Some(0)),
+        );
+    }
+    let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    (saved["workspaces"][0]["tabs"][0].clone(), last_res)
+}
+
+fn places_for_test(status: &DaemonStatus, desks: &[&Value]) -> HashMap<SessionId, Place> {
+    places_impl(status, desks)
+}
+
+fn places_impl(status: &DaemonStatus, desks: &[&Value]) -> HashMap<SessionId, Place> {
+    super::places(status, desks)
+}
+
+fn reachable(tab: &Value, expected_claude: Option<&str>, expected_agy: Option<&str>) -> bool {
+    if let Some(id) = expected_claude {
+        return ids_of(tab).any(|x| x == id);
+    }
+    if let Some(id) = expected_agy {
+        return tab["other_agent"]["kind"] == "agy" && tab["other_agent"]["session_id"] == id;
+    }
+    true
+}
+
+/// Step 1 confirmation matrix & Step 2 acceptance test:
+/// Runs all 3 tab kinds × 3 end events × 2 timings (while inner runs / after inner ends),
+/// prints the observed table, and asserts #558's rule.
+#[test]
+fn inner_claude_matrix_preserves_own_conversation_and_start() {
+    #[derive(Clone, Copy)]
+    struct Case {
+        label: &'static str,
+        app: Option<&'static str>,
+        initial_claude: Option<&'static str>,
+        initial_agy: Option<&'static str>,
+        names: &'static [(u32, &'static str)],
+        while_edges: &'static [(u32, u32)],
+        after_edges: &'static [(u32, u32)],
+        inner_pid: u32,
+        inner_file: &'static str,
+        outer_file: Option<(u32, &'static str)>,
+        expected_next: &'static str,
+    }
+
+    let cases = [
+        Case {
+            label: "claude",
+            app: Some("claude-code"),
+            initial_claude: Some("sess-outer"),
+            initial_agy: None,
+            names: &[],
+            while_edges: &[(100, 1), (101, 100), (102, 101)],
+            after_edges: &[(100, 1), (101, 100)],
+            inner_pid: 102,
+            inner_file: r#"{"sessionId":"sess-inner","name":"inner-name","startedAt":200}"#,
+            outer_file: Some((
+                101,
+                r#"{"sessionId":"sess-outer","name":"outer-name","startedAt":100}"#,
+            )),
+            expected_next: "claude --resume sess-outer",
+        },
+        Case {
+            label: "agy",
+            app: Some("agy"),
+            initial_claude: None,
+            initial_agy: Some("agy-1"),
+            names: &[(101, "agy"), (102, "zsh")],
+            while_edges: &[(100, 1), (101, 100), (102, 101), (103, 102)],
+            after_edges: &[(100, 1), (101, 100), (102, 101)],
+            inner_pid: 103,
+            inner_file: r#"{"sessionId":"sess-inner","name":"inner-name","startedAt":200}"#,
+            outer_file: None,
+            expected_next: "agy --conversation agy-1",
+        },
+        Case {
+            label: "codex",
+            app: Some("codex"),
+            initial_claude: None,
+            initial_agy: None,
+            names: &[(101, "codex")],
+            while_edges: &[(100, 1), (101, 100), (102, 101)],
+            after_edges: &[(100, 1), (101, 100)],
+            inner_pid: 102,
+            inner_file: r#"{"sessionId":"sess-inner","name":"inner-name","startedAt":200}"#,
+            outer_file: None,
+            expected_next: "plain shell",
+        },
+    ];
+
+    println!("| Tab | What ends | Timing | Saved claude_session_id | Saved other_agent | Started next | Own reachable |");
+    println!("| --- | --- | --- | --- | --- | --- | --- |");
+
+    for case in cases {
+        for after_ended in [false, true] {
+            let home = scratch(&format!("step1-{}-{}", case.label, after_ended));
+            let sessions_dir = home.join(".claude/sessions");
+            if let Some((pid, body)) = case.outer_file {
+                fs::write(sessions_dir.join(format!("{pid}.json")), body).unwrap();
+                write_transcript(&home, "sess-outer", 120);
+            }
+            if case.initial_agy.is_some() {
+                write_agy_db(&home, "agy-1", 60);
+            }
+            write_transcript(&home, "sess-inner", 5);
+            fs::write(
+                sessions_dir.join(format!("{}.json", case.inner_pid)),
+                case.inner_file,
+            )
+            .unwrap();
+
+            let initial_tab = {
+                let mut t = json!({ "tab_id": "t1", "folder": "/p" });
+                if let Some(id) = case.initial_claude {
+                    t["claude_session_id"] = id.into();
+                }
+                if let Some(id) = case.initial_agy {
+                    t["other_agent"] = json!({ "kind": "agy", "session_id": id });
+                }
+                t
+            };
+
+            let timing = if after_ended { "after" } else { "while" };
+
+            // Window path (covers "window ends" and "both end" from window's saved()).
+            let win_saved = if after_ended {
+                let first_dir = sessions_dir.clone();
+                let mut s = Session::new(
+                    "/p",
+                    None,
+                    match case.app {
+                        Some("claude-code") => Program::Claude,
+                        Some("agy") => Program::Agy,
+                        Some("codex") => Program::Codex,
+                        _ => Program::Shell,
+                    },
+                    Status::Idle,
+                );
+                s.live = Some(1);
+                s.tab_id = "t1".to_owned();
+                s.claude_session_id = case.initial_claude.map(str::to_owned);
+                s.other_agent = case.initial_agy.map(AgentSession::agy);
+                let mut win = Rusterm::new(vec![Workspace::new("ws", vec![s])]);
+                let report = report_of(case.app);
+                let det1 =
+                    detect_with(&first_dir, 100, case.while_edges.to_vec(), case.names);
+                if let Says::Has(c) = Says::from(det1) {
+                    win.session_changed(1, None, report.as_ref(), c.as_ref(), false);
+                }
+                fs::remove_file(first_dir.join(format!("{}.json", case.inner_pid))).unwrap();
+                let det2 =
+                    detect_with(&first_dir, 100, case.after_edges.to_vec(), case.names);
+                if let Says::Has(c) = Says::from(det2) {
+                    win.session_changed(1, None, report.as_ref(), c.as_ref(), false);
+                }
+                let saved = serde_json::to_value(win.saved()).unwrap();
+                saved["workspaces"][0]["tabs"][0].clone()
+            } else {
+                run_window_path(
+                    case.app,
+                    case.initial_claude,
+                    None,
+                    case.initial_agy,
+                    &sessions_dir,
+                    case.while_edges.to_vec(),
+                    case.after_edges.to_vec(),
+                    case.names,
+                    false,
+                )
+            };
+
+            // Reset inner file for save_ids path.
+            fs::write(
+                sessions_dir.join(format!("{}.json", case.inner_pid)),
+                case.inner_file,
+            )
+            .unwrap();
+            let (save_saved, save_res) = if after_ended {
+                let file = home.join("workspaces.json");
+                let initial = json!({
+                    "version": 2,
+                    "selected": 0,
+                    "workspaces": [{ "name": "ws", "folder": null, "selected": 0, "tabs": [initial_tab.clone()] }]
+                });
+                fs::write(&file, serde_json::to_vec_pretty(&initial).unwrap()).unwrap();
+                let status = daemon_status(100, case.app);
+                let _ = save_ids_at(
+                    &status,
+                    &file,
+                    &|desks| places_for_test(&status, desks),
+                    &|_| Some(sessions_dir.clone()),
+                    Arc::new(move || case.while_edges.to_vec()),
+                    &|_| Vec::new(),
+                    Arc::new(|_| Some(0)),
+                );
+                fs::remove_file(sessions_dir.join(format!("{}.json", case.inner_pid))).unwrap();
+                let r = save_ids_at(
+                    &status,
+                    &file,
+                    &|desks| places_for_test(&status, desks),
+                    &|_| Some(sessions_dir.clone()),
+                    Arc::new(move || case.after_edges.to_vec()),
+                    &|_| Vec::new(),
+                    Arc::new(|_| Some(0)),
+                );
+                let v: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                (v["workspaces"][0]["tabs"][0].clone(), r)
+            } else {
+                run_save_ids_path(
+                    &home,
+                    case.app,
+                    initial_tab.clone(),
+                    case.while_edges.to_vec(),
+                    case.after_edges.to_vec(),
+                    false,
+                )
+            };
+
+            let fmt_opt = |v: &Value| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "none".to_owned())
+            };
+            let fmt_agy = |v: &Value| {
+                v["session_id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "none".to_owned())
+            };
+
+            for (what_ends, tab, daemon_alive) in [
+                ("window ends", &win_saved, true),
+                ("rustermd ends", &save_saved, false),
+                ("both end", &win_saved, false),
+            ] {
+                let next = what_starts_next(&home, tab, daemon_alive);
+                let ok = reachable(tab, case.initial_claude, case.initial_agy);
+                println!(
+                    "| {} | {} | {} | {} | {} | {} | {} |",
+                    case.label,
+                    what_ends,
+                    timing,
+                    fmt_opt(&tab["claude_session_id"]),
+                    fmt_agy(&tab["other_agent"]),
+                    next,
+                    if ok { "yes" } else { "no" }
+                );
+                assert_eq!(
+                    tab.get("claude_session_id").and_then(Value::as_str),
+                    case.initial_claude,
+                    "{} / {what_ends} / {timing}: claude_session_id",
+                    case.label
+                );
+                assert_eq!(
+                    tab["other_agent"]["session_id"].as_str(),
+                    case.initial_agy,
+                    "{} / {what_ends} / {timing}: other_agent",
+                    case.label
+                );
+                let expected = if daemon_alive {
+                    "reattach live shell (no resume typed)"
+                } else {
+                    case.expected_next
+                };
+                assert_eq!(
+                    next, expected,
+                    "{} / {what_ends} / {timing}: started next",
+                    case.label
+                );
+                assert!(ok, "{} / {what_ends} / {timing}: own reachable", case.label);
+            }
+            assert_eq!(
+                save_res,
+                Ok(Vec::new()),
+                "{} / {timing}: must not list tab as missing",
+                case.label
+            );
+
+            let _ = fs::remove_dir_all(&home);
+        }
+    }
+}
+
+#[test]
+fn outer_claude_rename_counts_immediately_while_inner_runs() {
+    let home = scratch("outer-rename-while-inner");
+    let sessions_dir = home.join(".claude/sessions");
+    fs::write(
+        sessions_dir.join("101.json"),
+        r#"{"sessionId":"sess-outer","name":"outer-new","startedAt":100}"#,
+    )
+    .unwrap();
+    fs::write(
+        sessions_dir.join("102.json"),
+        r#"{"sessionId":"sess-inner","name":"inner-name","startedAt":200}"#,
+    )
+    .unwrap();
+    let edges = vec![(100, 1), (101, 100), (102, 101)];
+
+    // Window path.
+    let mut s = Session::new("/p", None, Program::Claude, Status::Idle);
+    s.live = Some(1);
+    s.claude_session_id = Some("sess-outer".to_owned());
+    s.session_name = Some("outer-old".to_owned());
+    s.claude_name = Some(crate::pane_name::ClaudeName {
+        conversation: "sess-outer".to_owned(),
+        name: Some("outer-old".to_owned()),
+        source: claude_session::NameSource::Given,
+    });
+    let mut win = Rusterm::new(vec![Workspace::new("ws", vec![s])]);
+    let det = detect_with(&sessions_dir, 100, edges.clone(), &[]);
+    let Says::Has(Some(found)) = Says::from(det) else {
+        panic!("expected outer session while inner runs");
+    };
+    win.session_changed(1, None, report_of(Some("claude-code")).as_ref(), Some(&found), false);
+    let wtab = &win.workspaces[0].sessions[0];
+    assert_eq!(wtab.claude_session_id.as_deref(), Some("sess-outer"));
+    assert_eq!(wtab.session_name.as_deref(), Some("outer-new"));
+
+    // Saving outside the window.
+    let (tab, res) = run_save_ids_path(
+        &home,
+        Some("claude-code"),
+        json!({
+            "tab_id": "t1",
+            "folder": "/p",
+            "claude_session_id": "sess-outer",
+            "session_name": "outer-old",
+            "claude_name": { "conversation": "sess-outer", "name": "outer-old" }
+        }),
+        edges,
+        vec![],
+        false,
+    );
+    assert_eq!(res, Ok(Vec::new()));
+    assert_eq!(tab["claude_session_id"], "sess-outer");
+    assert_eq!(tab["session_name"], "outer-new");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn waiting_conversations_are_unchanged_by_inner_claude() {
+    let home = scratch("waiting-unchanged");
+    let sessions_dir = home.join(".claude/sessions");
+    fs::write(
+        sessions_dir.join("101.json"),
+        r#"{"sessionId":"sess-outer","startedAt":100}"#,
+    )
+    .unwrap();
+    fs::write(
+        sessions_dir.join("102.json"),
+        r#"{"sessionId":"sess-inner","startedAt":200}"#,
+    )
+    .unwrap();
+    let while_edges = vec![(100, 1), (101, 100), (102, 101)];
+    let after_edges = vec![(100, 1), (101, 100)];
+
+    for (flag, val) in [("resume_pending", true), ("own_waits", true)] {
+        let mut s = Session::new("/p", None, Program::Claude, Status::Idle);
+        s.live = Some(1);
+        s.claude_session_id = Some("sess-outer".to_owned());
+        s.waiting_claude_session_id = Some("sess-waiting".to_owned());
+        s.further_waiting_session_ids = vec!["sess-further".to_owned()];
+        if flag == "resume_pending" {
+            s.resume_pending = val;
+        } else {
+            s.own_waits = val;
+        }
+        let mut win = Rusterm::new(vec![Workspace::new("ws", vec![s])]);
+        let det = detect_with(&sessions_dir, 100, while_edges.clone(), &[]);
+        let Says::Has(c) = Says::from(det) else {
+            panic!("expected Has");
+        };
+        win.session_changed(1, None, report_of(Some("claude-code")).as_ref(), c.as_ref(), false);
+        let wtab = &win.workspaces[0].sessions[0];
+        assert_eq!(wtab.claude_session_id.as_deref(), Some("sess-outer"), "{flag}");
+        assert_eq!(wtab.waiting_claude_session_id.as_deref(), Some("sess-waiting"), "{flag}");
+        assert_eq!(wtab.further_waiting_session_ids, vec!["sess-further"], "{flag}");
+
+        let initial_tab = json!({
+            "tab_id": "t1",
+            "folder": "/p",
+            "claude_session_id": "sess-outer",
+            "waiting_claude_session_id": "sess-waiting",
+            "further_waiting_session_ids": ["sess-further"],
+            flag: val,
+        });
+        let (tab, res) = run_save_ids_path(
+            &home,
+            Some("claude-code"),
+            initial_tab,
+            while_edges.clone(),
+            after_edges.clone(),
+            false,
+        );
+        assert_eq!(res, Ok(Vec::new()), "{flag}");
+        assert_eq!(tab["claude_session_id"], "sess-outer", "{flag}");
+        assert_eq!(tab["waiting_claude_session_id"], "sess-waiting", "{flag}");
+        assert_eq!(tab["further_waiting_session_ids"], json!(["sess-further"]), "{flag}");
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn inner_claude_under_agy_and_codex_is_not_in_stop_check_missing_list() {
+    let home = scratch("stop-check-missing");
+    let sessions_dir = home.join(".claude/sessions");
+    fs::write(
+        sessions_dir.join("103.json"),
+        r#"{"sessionId":"sess-inner","startedAt":200}"#,
+    )
+    .unwrap();
+    for (app, names) in [
+        ("agy", &[(101, "agy"), (102, "zsh")][..]),
+        ("codex", &[(101, "codex"), (102, "sh")][..]),
+    ] {
+        let det = detect_with(
+            &sessions_dir,
+            100,
+            vec![(100, 1), (101, 100), (102, 101), (103, 102)],
+            names,
+        );
+        assert_eq!(det, Detection::Gone, "{app}");
+        assert!(matches!(Says::from(det), Says::Has(None)), "{app}");
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn unknown_ancestry_keeps_previous_conversation_without_guessing() {
+    let home = scratch("unknown-ancestry");
+    let sessions_dir = home.join(".claude/sessions");
+    fs::write(
+        sessions_dir.join("102.json"),
+        r#"{"sessionId":"sess-maybe-inner","startedAt":200}"#,
+    )
+    .unwrap();
+    // Process 101 has no known name.
+    let det = detect_with(&sessions_dir, 100, vec![(100, 1), (101, 100), (102, 101)], &[]);
+    assert_eq!(det, Detection::Unknown);
+    assert!(matches!(Says::from(det), Says::NotNow));
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn inner_claude_attach_is_ignored_while_outer_attach_still_works() {
+    let home = scratch("inner-attach");
+    let sessions_dir = home.join(".claude/sessions");
+    fs::write(
+        sessions_dir.join("111.json"),
+        r#"{"sessionId":"bg-a","kind":"bg","jobId":"aaaa","startedAt":9}"#,
+    )
+    .unwrap();
+    fs::write(home.join(".claude/projects/-p/bg-a.jsonl"), "{}").unwrap();
+    let folder = Folder::load(&sessions_dir);
+    let args = |pid: u32| {
+        if pid == 303 {
+            vec!["claude".to_owned(), "attach".to_owned(), "aaaa".to_owned()]
+        } else {
+            Vec::new()
+        }
+    };
+    let inner_names = |pid: u32| match pid {
+        301 => Some(b"agy".to_vec()),
+        302 => Some(b"zsh".to_vec()),
+        _ => None,
+    };
+    let det_inner = claude_session::detect_trees_with_names(
+        &[300],
+        &folder,
+        || vec![(300, 1), (301, 300), (302, 301), (303, 302), (111, 1)],
+        args,
+        inner_names,
+        &mut Transcripts::default(),
+    )
+    .and_then(|mut v| v.pop())
+    .unwrap();
+    assert_eq!(det_inner, Detection::Gone);
+
+    let det_direct = claude_session::detect_trees_with_names(
+        &[300],
+        &folder,
+        || vec![(300, 1), (303, 300), (111, 1)],
+        args,
+        |_| None,
+        &mut Transcripts::default(),
+    )
+    .and_then(|mut v| v.pop())
+    .unwrap();
+    assert!(matches!(det_direct, Detection::Found(ref i) if i.id == "bg-a"));
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn already_saved_inner_id_is_not_deleted_and_own_claude_recovers_it() {
+    let home = scratch("already-saved-inner");
+    let sessions_dir = home.join(".claude/sessions");
+    // Only inner runs under agy, and an older version already saved `sess-inner`.
+    fs::write(
+        sessions_dir.join("102.json"),
+        r#"{"sessionId":"sess-inner","startedAt":200}"#,
+    )
+    .unwrap();
+    let (tab, res) = run_save_ids_path(
+        &home,
+        Some("agy"),
+        json!({ "tab_id": "t1", "folder": "/p", "claude_session_id": "sess-inner" }),
+        vec![(100, 1), (101, 100), (102, 101)],
+        vec![],
+        false,
+    );
+    assert_eq!(res, Ok(Vec::new()));
+    assert_eq!(tab["claude_session_id"], "sess-inner");
+
+    // When the tab's own Claude Code is seen again, its id comes back.
+    fs::write(
+        sessions_dir.join("101.json"),
+        r#"{"sessionId":"sess-outer","startedAt":100}"#,
+    )
+    .unwrap();
+    let (tab, res) = run_save_ids_path(
+        &home,
+        Some("claude-code"),
+        json!({ "tab_id": "t1", "folder": "/p", "claude_session_id": "sess-inner" }),
+        vec![(100, 1), (101, 100), (102, 101)],
+        vec![],
+        false,
+    );
+    assert_eq!(res, Ok(Vec::new()));
+    assert_eq!(tab["claude_session_id"], "sess-outer");
+    let _ = fs::remove_dir_all(&home);
+}

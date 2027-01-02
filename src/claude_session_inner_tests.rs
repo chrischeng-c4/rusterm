@@ -120,9 +120,9 @@ fn inner_claude_under_claude_code_agy_and_codex() {
         ],
     );
     let found = detect_one(&dir, 100, vec![(100, 1), (101, 100), (102, 101)], &[], &[]);
-    // Rule 6: conversation id stays what detect_if picks today ("inner").
-    assert_eq!(found_id(&found), "inner");
-    assert!(is_inner_flag(&found), "interactive claude parent");
+    // #558: outer Claude Code is found even while an inner one runs.
+    assert_eq!(found_id(&found), "outer");
+    assert!(!is_inner_flag(&found), "outer claude kept while inner runs");
     fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 
     // 2. `claude -p` (headless) -> bash -> interactive Claude Code.
@@ -146,8 +146,8 @@ fn inner_claude_under_claude_code_agy_and_codex() {
         &[(102, "bash")],
         &[],
     );
-    assert_eq!(found_id(&found), "inner");
-    assert!(is_inner_flag(&found), "claude -p parent");
+    // #558: inner claude under `claude -p` is skipped; only the helper remains.
+    assert_eq!(found, Detection::Helpers(vec!["helper".to_owned()]));
     fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 
     // 3. Background job (`kind: "bg"`) -> interactive Claude Code.
@@ -165,8 +165,8 @@ fn inner_claude_under_claude_code_agy_and_codex() {
         ],
     );
     let found = detect_one(&dir, 100, vec![(100, 1), (101, 100), (102, 101)], &[], &[]);
-    assert_eq!(found_id(&found), "inner");
-    assert!(is_inner_flag(&found), "bg job parent");
+    // #558: inner claude under a background job is skipped; a job belongs to no tab.
+    assert_eq!(found, Detection::Gone);
     fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 
     // 4. agy (direct and via bash) and antigravity.
@@ -185,8 +185,8 @@ fn inner_claude_under_claude_code_agy_and_codex() {
             &[(101, agent_name), (102, "zsh")],
             &[],
         );
-        assert_eq!(found_id(&found), "inner");
-        assert!(is_inner_flag(&found), "{agent_name} via zsh");
+        // #558: inner claude under agy/antigravity is none of the tab.
+        assert_eq!(found, Detection::Gone, "{agent_name} via zsh");
     }
     fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 
@@ -205,8 +205,8 @@ fn inner_claude_under_claude_code_agy_and_codex() {
         &[(101, "codex")],
         &[],
     );
-    assert_eq!(found_id(&direct), "inner");
-    assert!(is_inner_flag(&direct), "direct codex parent");
+    // #558: inner claude under codex is none of the tab.
+    assert_eq!(direct, Detection::Gone, "direct codex parent");
 
     let below_node = detect_one(
         &dir,
@@ -215,8 +215,7 @@ fn inner_claude_under_claude_code_agy_and_codex() {
         &[(101, "node"), (102, "codex"), (103, "sh")],
         &[],
     );
-    assert_eq!(found_id(&below_node), "inner");
-    assert!(is_inner_flag(&below_node), "codex below node");
+    assert_eq!(below_node, Detection::Gone, "codex below node");
     fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }
 
@@ -301,8 +300,8 @@ fn unreadable_way_up_keeps_name_unchanged_rule_8() {
         &[], // 101 returns None
         &[],
     );
-    assert_eq!(found_id(&found), "inner");
-    assert!(is_inner_flag(&found), "unreadable ancestor name");
+    // #558: when ancestry cannot be read, what was known before stays (Unknown).
+    assert_eq!(found, Detection::Unknown, "unreadable ancestor name");
 
     // Parent link missing or cycle before shell: `is_inner` returns `None`.
     let folder = Folder::load(&dir);
@@ -335,7 +334,8 @@ fn unreadable_way_up_keeps_name_unchanged_rule_8() {
         &[(101, "bash")],
         &[],
     );
-    assert!(is_inner_flag(&found), "unreadable ancestor session file");
+    // #558: unreadable ancestor session file yields Unknown.
+    assert_eq!(found, Detection::Unknown, "unreadable ancestor session file");
     fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 
     // Ancestor Claude session file whose writer start cannot be asked.
@@ -356,7 +356,8 @@ fn unreadable_way_up_keeps_name_unchanged_rule_8() {
         &[(300_201, "bash")],
         &[],
     );
-    assert!(is_inner_flag(&found), "unknown start on ancestor");
+    // #558: unknown start on ancestor yields Unknown.
+    assert_eq!(found, Detection::Unknown, "unknown start on ancestor");
 
     // Stale Claude session file on an ancestor (another process reused the pid,
     // and that process is `bash`): NOT inner!
