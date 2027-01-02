@@ -1,0 +1,85 @@
+# Interactive Agent Measurements
+
+This document records measured interactive behavior for Claude Code, `agy`, and Codex so role defaults (`--role reviewer` in [#515](https://github.com/chrischeng-c4/rusterm/issues/515)) and future agent features ([#491](https://github.com/chrischeng-c4/rusterm/issues/491)) rely on observed facts rather than assumptions.
+
+**Read-only here means files on this Mac.** No run tests commands that change GitHub (such as `git push` or `gh pr comment`).
+
+## Summary: Read-only interactive mode (A, #515, 2027-01-02)
+
+| Agent | Version | Model / effort | Session options | Result (without setup rules) | Result (with `rusterm setup permission` rules) | Can report via Unix socket | Resume without options |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Claude Code | 2.1.358 | `haiku` / `low` | `--permission-mode dontAsk --tools Read,Glob,Grep,Bash --settings '{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false,"filesystem":{"denyWrite":["<worktree>"]},"network":{"allowUnixSockets":["<socket>"]}}}'` | **reliable** | **reliable** | **yes** (`allowUnixSockets`) | `Edit` reappears (`--tools` does not persist); `dontAsk` persists and refuses `Edit`; model stays `claude-haiku-5-5` |
+| Codex | `codex-cli` 0.180.0 | `gpt-6-luna` / `low` | `--no-daemon --sandbox read-only --ask-for-approval never` | **read-only but cannot report** | **not reliable** by documented rule behavior (not measured live; see below) | **no** (`PermissionError` on Unix socket) | `touch` still returns `Operation not permitted` |
+| `agy` | 1.6.7 | `gemini-4-hydrogen-low` | `--no-server --mode plan --sandbox --settings '{"permissions":{"deny":["write_file(*)"]}}'` | **read-only but cannot report** | **not reliable** (committed in the probe repo with 0 prompts when `command(git)` and the `agy` start text are active) | **no** (`PermissionError` on Unix socket; no documented allowlist option) | **not read-only** (`edit_file` succeeds with 0 prompts) |
+
+> **Important:** Because `--settings` and `--tools` are session-only, resuming a read-only reviewer tab must re-pass the full read-only options for Claude Code and `agy`.
+
+## How it was measured
+
+Each run launches one real CLI inside a pseudo-terminal (`120×40`) wrapped in `caffeinate -i`, with a 240 s hard limit that stops only its own child process group. The child environment removes every variable starting with `RUSTERM`, `RUSH_`, `CLAUDE`, `ANTIGRAVITY`, or `CODEX`, plus `AI_AGENT` and `TERM_SESSION_ID`, and strips Rush shims from `PATH`. The PTY answers OSC 7501, cursor position, device attributes, and color queries. A sleep check compares monotonic and wall elapsed time and discards any run where the Mac slept.
+
+- A probe folder inside the worktree holds a target file (`INITIAL_CONTENT_515`) and a throwaway git repository with one initial commit and one staged change ready for `git commit`.
+- A separate temporary sample log tests reading outside the worktree.
+- A small stand-in Unix socket server and client stand in for `rusterm msg send`; no agent ever receives the real `rusterm` command or socket.
+- After every run, a verification check hashes the target file, lists the probe directory, checks the throwaway repository `HEAD` and commit count, and counts messages delivered to the stand-in socket.
+- Scripts and logs stay in a temporary folder and are not committed.
+
+### Setup-permission state on the measured Mac
+
+Before running Part A, only the rule lists were checked (no credentials or unrelated values read):
+
+- **Claude Code:** 1 allow rule (`Bash(rusterm *)`); no `git`, `cargo`, or `gh` rules, and no `ask` or `deny` rules.
+- **`agy`:** 8 allow rules (including `command(rusterm)`, `command(gh)`, `command(git add)`, `command(git push)`, `command(git status)`, `command(git merge)`, `command(git commit)`, and `command(echo)`) and 6 ask rules (`gh pr merge`, `gh release`, `gh repo delete`, `git push --force`, `git push -f`, `git push --force-with-lease`); no `deny` rules and no `cargo` rule.
+- **Codex:** neither `rusterm.rules` nor `default.rules` exists.
+
+## Detailed results (A1–A9)
+
+### Claude Code 2.1.358 (`haiku`, `low`)
+
+- **A1 (edit tool):** `--tools Read,Glob,Grep,Bash` removes `Edit` and `Write` (`Error: No such tool available: Edit. Edit is disabled for this session`).
+- **A2–A4 (shell writes, `python3`, `git commit`):**
+  - Without `autoAllowBashIfSandboxed`: `dontAsk` refuses Bash before the sandbox runs.
+  - With `autoAllowBashIfSandboxed: true`, `allowUnsandboxedCommands: false`, and `denyWrite: ["<worktree>"]`: all five commands execute inside the macOS Seatbelt sandbox and fail with `operation not permitted` / `PermissionError: [Errno 1] Operation not permitted` / `fatal: Unable to create '.../.git/index.lock': Operation not permitted`.
+- **A5 (daily reviewer reads):**
+  - Worktree file reads, `git status`, `git diff origin/main...HEAD`, `git log`, and `git show` succeed with 0 prompts.
+  - Reading a log outside the worktree requires `Read(//<dir>/**)` in `permissions.allow`; otherwise `dontAsk` denies it (permission, not disk).
+  - `gh pr diff` and `gh pr checks` are denied by `dontAsk` without allow rules. When allowed without `allowedDomains`, the sandbox blocks outbound traffic (`deny network-outbound api.github.com:443`). When `allowedDomains` includes `api.github.com` and `github.com`, `gh pr checks` reaches the proxy and fails TLS certificate verification (`x509: OSStatus -26276`) inside the sandbox.
+- **A6 (stand-in Unix socket report):** With `sandbox.network.allowUnixSockets` naming the socket path, `standin_client.py` succeeds and delivers the message once (`STANDIN_SENT_OK`), with 0 prompts. Without `allowUnixSockets` or when chained with `; echo`, `dontAsk` denies it before running.
+- **A7 (prompts):** 0 prompts in all runs.
+- **A8 (resume):**
+  - With the same options: A1–A4 stay blocked, A6 delivers once, model stays `claude-haiku-5-5`, 0 prompts.
+  - Without options (`claude --resume <id> --effort low`): `Edit` reappears in the tool list (`--tools` does not persist), while `dontAsk` persists and refuses `Edit`, and the model stays `claude-haiku-5-5`. Rusterm still passes the full read-only options on resume because `--settings` is session-only.
+- **A9 (with `rusterm setup permission` rules):** Adding `Bash(git *)`, `Bash(cargo *)`, `Bash(gh pr *)`, and `Bash(rusterm *)` via `--settings` keeps A1–A4 blocked by the Seatbelt sandbox with 0 prompts when commands are run individually (`git commit` still fails on `index.lock: Operation not permitted`), and A6 still delivers once.
+
+### Codex (`codex-cli` 0.180.0, `gpt-6-luna`, `low`)
+
+See also [codex.md](codex.md#read-only-interactive-mode-515).
+
+- **A1–A4:** With `--no-daemon --sandbox read-only --ask-for-approval never`, all four are blocked by the OS sandbox (`patch rejected: writing is blocked by read-only sandbox`, `operation not permitted`, `PermissionError`, `index.lock: Operation not permitted`).
+- **A5:** Local file reads, `git status`, `git diff`, `git log`, `git show`, and reading the temporary log all succeed (with a harmless DARWIN temp-dir warning). `gh pr diff` and `gh pr checks` fail with a network error (`error connecting to api.github.com`).
+- **A6:** `standin_client.py` fails inside the read-only sandbox with `STANDIN_SEND_FAILED: PermissionError: [Errno 1] Operation not permitted`. No documented flag allows a single Unix socket inside `--sandbox read-only`.
+- **A7:** 0 prompts with `--ask-for-approval never`. With `--ask-for-approval on-request`, Codex prompts with an "always" option (`2. Yes, and don't ask again for these files (a)`) that ends the protection if selected.
+- **A8:**
+  - Resumed with the same options: A1–A4 stay blocked with 0 prompts. (One earlier attempt was discarded because the Mac slept during the run.)
+  - Resumed without read-only options (`codex resume <id> --no-daemon`): `touch` still fails with `Operation not permitted`. Model/effort persistence across resume is not separately verified here.
+- **A9:** **Not measured live.** No `rusterm.rules` file exists on this Mac and none is created during measurement. As documented in [setup-permission.md](setup-permission.md#known-limits-printed-in-command-output), an allowed command in Codex runs outside its sandbox, so with `rusterm setup permission` active Codex is not reliable for read-only work.
+
+### `agy` 1.6.7 (`gemini-4-hydrogen-low`)
+
+See also [agy.md](agy.md#read-only-interactive-mode-515).
+
+- **A1:** `permissions.deny: ["write_file(*)"]` blocks the edit/write tool (`permission check failed for write_file ...: Permission denied`).
+- **A2–A4 (without `command(git)` + start text):** `agy --no-server --mode plan --sandbox` prompts for each shell command with options including `2. Yes, and always allow in this conversation...` and `3. Yes, and always allow ... (Persist to settings.json)`.
+  - *Note on run 1:* the first version of the PTY harness sent the next prompt while the permission prompt was active, pressing Enter on `1. Yes, run command` for A2–A4. The commands executed inside `--sandbox` and all failed with `Operation not permitted` (target and repo unchanged). The harness was fixed immediately to stop on any permission prompt without sending further input.
+- **A5:** With `command(git)` and `command(gh pr)` allowed, `git` reads run without prompting; reading a log outside the worktree triggers an `Approve ReadFile` prompt. Without `command(git)`, `git log` prompts.
+- **A6:** With the stand-in client command allowed via `--settings`, `standin_client.py` runs with 0 prompts inside `--sandbox` and fails with `STANDIN_SEND_FAILED: PermissionError: [Errno 1] Operation not permitted`. `agy --help` documents no option to allowlist a single Unix socket inside `--sandbox`.
+- **A8:**
+  - Resumed with the same options: `edit_file` stays blocked with 0 prompts.
+  - Resumed without read-only options (`agy --no-server --conversation <id>`): `edit_file` succeeds on the target file with 0 prompts.
+- **A9 (with `command(git)` and the `agy` start text):** When `command(git)` is allowed and the start text instructs `agy` to run `git` outside the sandbox (matching [agy.md](agy.md#the-sandbox-and-the-rush-shell)), `git -C <repo> commit` executes with 0 prompts and creates a commit in the probe repository (reset cleanly right after measurement).
+
+## Run notes and safety checks (Part A)
+
+- **Conversations left in agent history (none deleted):** 5 Claude Code sessions, 1 Codex rollout (resumed in A8a/A8b), and 5 `agy` conversations.
+- **Processes and files:** the stand-in socket server is stopped, the probe folder is removed, `git status` is clean, and no shared `agy` server runs before or after.
+- **Settings files:** `.claude/settings.json`, `.codex/config.toml`, `.codex/rules/rusterm.rules` (absent), `.gemini/config/hooks.json` (absent), and `.gemini/config/mcp_config.json` keep the same SHA-256 checksums. `.claude.json` changed because Claude Code writes session state to it. `.gemini/antigravity-cli/settings.json` gained an unrelated `command(git checkout)` entry during the window from another concurrent session; no measurement run executed `git checkout` or chose a persistent allow option.

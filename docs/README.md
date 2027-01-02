@@ -75,6 +75,7 @@ Not written yet (listed without links to avoid broken references):
 
 ### Agents, terminal, and UI
 
+- [agents.md](agents.md) — `active` — Measured interactive agent capabilities, including read-only reviewer launch (#515).
 - [agy.md](agy.md) — `active` — Antigravity CLI (`agy`) tab integration design and measurements.
 - [codex.md](codex.md) — `active` — Codex CLI (`codex`) tab integration design and measurements.
 - [context-usage.md](context-usage.md) — `active` — Claude Code context usage via `statusline-tap`.

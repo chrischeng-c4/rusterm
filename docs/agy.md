@@ -372,3 +372,11 @@ All runs finished without macOS sleep. Every hook line came from the run's own `
 **Limits of the measurement:** tested with `gemini-4-hydrogen-low` only; one A2 run (`A2_3`) started the script as a daemon rather than a non-daemon task (closed by `B2`).
 
 **Line below the box as a second check:** It is useful as a weak check for normal tasks and timers, but not reliable alone: daemons display the identical `1 task(s) · /tasks` footer while reporting `fullyIdle: true` and `done`, and subagents display `1 subagent · /agents` instead of `N task(s)`.
+
+## Read-only interactive mode (#515)
+
+Measured with `agy` 1.6.7 (`gemini-4-hydrogen-low`) on 2027-01-02; full table and method are in [agents.md](agents.md).
+
+- `--no-server --mode plan --sandbox --settings '{"permissions":{"deny":["write_file(*)"]}}'` blocks `write_file`/`edit_file`, prompts on shell commands with persistent allow options (`2.` for the conversation and `3.` saved to `settings.json`), and blocks Unix socket connections inside `--sandbox` (`PermissionError`) with no documented allowlist option.
+- With `command(git)` allowed and the start text instructing `agy` to run `git` outside the sandbox ([above](#the-sandbox-and-the-rush-shell)), `git commit` executes with 0 prompts and modifies the repository.
+- Resuming with `agy --no-server --conversation <id>` without `--settings` drops the `write_file(*)` deny rule, so `edit_file` succeeds with 0 prompts.

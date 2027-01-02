@@ -188,3 +188,11 @@ Interactive runs used `codex-cli 0.180.0` with `--no-daemon --model gpt-6-luna -
 | --- | --- | --- |
 | M7 (background terminal) | X1 | After starting a 50 s background script, Codex reports OSC 7501 `done` while showing `1 background terminal running · /ps to view · /stop to close`. A message sent 15 s later transitions `working` → `done` in ~1.2 s and renders `• PAPAYA` while the background terminal still runs. When the script ends, the status line disappears with no wake-up turn. |
 | M7 (active goal) | X2 (+ 1 retry) | **Not measured.** Although `codex features list` shows `goals` and `defer_goal_tools` enabled (`stable`, `true`), the model replied `NO_GOAL_TOOL` even after a revised prompt explicitly requesting its goals tool. No user settings were changed. |
+
+## Read-only interactive mode (#515)
+
+Measured with `codex-cli` 0.180.0 (`gpt-6-luna`, `low`) on 2027-01-02; full table and method are in [agents.md](agents.md).
+
+- `--no-daemon --sandbox read-only --ask-for-approval never` blocks edits, shell writes, `python3` writes, and `git commit` with 0 prompts, and allows local file and `git` inspection. It blocks outbound network (`gh pr diff`/`checks`) and Unix socket connections (`PermissionError`), so it cannot report through a Unix socket.
+- `--ask-for-approval on-request` adds a prompt with an "always allow" choice (`2. Yes, and don't ask again for these files (a)`) that ends read-only protection if chosen.
+- Allowed rules in `rusterm.rules` run outside the sandbox ([setup-permission.md](setup-permission.md#known-limits-printed-in-command-output)), so Codex is not reliable for read-only work when `rusterm setup permission` is active (not measured live here because no rules file exists on the measured Mac).
