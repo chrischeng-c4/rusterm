@@ -46,6 +46,14 @@ Folio：程式庫 **Rusterm Design 2027**，asset `design-rusterm-tab-strip-561`
 2. **提示沒有 ✕，要按過 `Done` 才消失**。清單只有一份，直接關掉就看不到改了哪些名稱。
 3. **撞名時只說明，不提供「改用 `reviewer-2`」的按鈕**。你自己取的名稱由你決定，畫面也比較簡單。
 
+### 補充（2027-01-02）
+
+三項都照建議核准。頁面和圖片沒有畫出這些，以這裡的文字為準：
+
+1. **工作區名稱超過 64 位元組**：顯示 `This workspace name is too long.`，位置和外觀同其他不能用的工作區名稱。
+2. **改名清單多兩種原因**：前綴是別的工作區時，寫 `“docs” is another workspace.`；分頁的工作區自己改了名稱時，寫 `The workspace is now called “api-2”.`
+3. **Inspector 的 Start Claude**：自己輸入的名稱已被使用時就拒絕，按鈕不能按，並顯示和改名欄位相同的說明。欄位仍是完整名稱。
+
 ## 狀態
 
 `compare`、`strip`、`edit`、`taken`、`other`、`settings`、`settings-taken`、`list`、`goto`、`workspace`、`workspace-taken`、`notice`、`names`
