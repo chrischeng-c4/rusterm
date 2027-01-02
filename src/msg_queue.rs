@@ -971,6 +971,11 @@ struct TabQueue {
     /// across `Retry -> BoxChecked(Empty) -> Saving -> HandingOver -> Delivered`
     /// so backoff grows even when the box check disagrees with delivery (#560).
     retry_backoff: Option<(u64, Duration)>,
+    /// Whether the tab transitioned to a busy state (`!may_send`) while the
+    /// head message was in `Phase::HandingOver`, so a fast `Running -> Idle`
+    /// turn finishing before `StepEvent::Delivered` arrives skips the 30 s
+    /// `AwaitStart` gap.
+    saw_busy_during_handover: bool,
 }
 
 impl Default for TabQueue {
@@ -979,6 +984,7 @@ impl Default for TabQueue {
             messages: VecDeque::new(),
             phase: Phase::Ready,
             retry_backoff: None,
+            saw_busy_during_handover: false,
         }
     }
 }
@@ -1679,7 +1685,25 @@ impl MsgQueue {
             .filter(|(id, _)| active_msg_id == Some(*id))
             .map(|(_, delay)| delay);
         let is_delivered_event = matches!(event, StepEvent::Delivered { .. });
+        let saw_busy_now =
+            matches!(prev, Phase::HandingOver(_)) && is_busy(state.status) && !may_send(state);
+        if saw_busy_now {
+            q.saw_busy_during_handover = true;
+        }
         let (mut next, effects) = step(prev, event, front.as_ref(), state, now);
+        if is_delivered_event
+            && matches!(next, Phase::AwaitStart { .. })
+            && q.saw_busy_during_handover
+        {
+            if is_idle(state.status) {
+                next = Phase::Ready;
+            } else if is_busy(state.status) {
+                next = Phase::Working;
+            }
+        }
+        if !matches!(next, Phase::HandingOver(_)) {
+            q.saw_busy_during_handover = false;
+        }
         // Keep retry backoff across Retry -> BoxChecked(Empty) -> Saving ->
         // HandingOver -> Delivered(retryable) so the delay grows even when the
         // box check disagrees with delivery (#560).
@@ -2074,7 +2098,12 @@ impl Rusterm {
         let now = Instant::now();
         for (tab_id, q) in &self.msg_queue.tabs {
             let state = self.queue_tab_state(tab_id, sessions);
-            if phase_is_due(&q.phase, q.messages.front(), state, now) {
+            if (matches!(q.phase, Phase::HandingOver(_))
+                && !q.saw_busy_during_handover
+                && is_busy(state.status)
+                && !may_send(state))
+                || phase_is_due(&q.phase, q.messages.front(), state, now)
+            {
                 return true;
             }
         }
@@ -2496,6 +2525,14 @@ impl Rusterm {
         for tab_id in tab_ids {
             for _ in 0..3 {
                 let state = self.queue_tab_state(&tab_id, sessions);
+                if let Some(q) = self.msg_queue.tabs.get_mut(&tab_id) {
+                    if matches!(q.phase, Phase::HandingOver(_))
+                        && is_busy(state.status)
+                        && !may_send(state)
+                    {
+                        q.saw_busy_during_handover = true;
+                    }
+                }
                 let due = self
                     .msg_queue
                     .tabs
