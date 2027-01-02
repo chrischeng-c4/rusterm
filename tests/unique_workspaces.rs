@@ -1727,3 +1727,179 @@ fn wt_new_checks_caller_identity_before_git_check_ref_format() {
         "git check-ref-format must not run before caller identity is checked"
     );
 }
+
+#[test]
+fn caller_workspace_from_env_without_caller_is_refused_for_msg_and_tabs() {
+    let dir = Scratch::new("caller-ws-env-no-caller");
+    let folder_api = dir.folder("api-dir");
+    let folder_other = dir.folder("other-dir");
+    let mut win = ControlWin::open("caller-ws-env-no-caller", None);
+
+    win.rpc(
+        "workspace.create",
+        json!({ "name": "api", "folder": folder_api }),
+    );
+    win.rpc(
+        "workspace.update",
+        json!({ "workspace": "api", "name": "service" }),
+    );
+    let created = win.rpc(
+        "workspace.create",
+        json!({ "name": "API", "folder": folder_other }),
+    );
+    let api_sid = created["session_id"].as_u64().unwrap();
+    let api_tab_id = win.rpc("tab.status", json!({ "session_id": api_sid }))["tab_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    win.rpc(
+        "tab.rename",
+        json!({ "session_id": api_sid, "session_name": "worker" }),
+    );
+
+    // msg.send to @all with caller_workspace 'api' and caller_workspace_from_env=true
+    // but no _caller must be refused before anything is sent (case-insensitive match
+    // would otherwise hit workspace `API`).
+    let err_all = win
+        .rpc_raw(
+            "msg.send",
+            json!({
+                "to": "@all",
+                "message": "should not arrive",
+                "caller_workspace": "api",
+                "caller_workspace_from_env": true
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        err_all.contains("_caller") || err_all.contains("caller"),
+        "expected missing caller error on msg.send @all, got: {err_all}"
+    );
+    let history = win.rpc("msg.history", json!({ "session_id": api_sid }));
+    assert_eq!(
+        history["messages"].as_array().unwrap().len(),
+        0,
+        "API tab must not receive any message: {history}"
+    );
+
+    // Bare name in msg.send, tab.status, tab.wait, tab.auto_nudge, and direct tab_id
+    // must all refuse caller_workspace_from_env without _caller.
+    for (method, params) in [
+        (
+            "msg.send",
+            json!({
+                "to": "worker",
+                "message": "nope",
+                "caller_workspace": "api",
+                "caller_workspace_from_env": true
+            }),
+        ),
+        (
+            "tab.status",
+            json!({
+                "target": "worker",
+                "caller_workspace": "api",
+                "caller_workspace_from_env": true
+            }),
+        ),
+        (
+            "tab.wait",
+            json!({
+                "target": "worker",
+                "caller_workspace": "api",
+                "caller_workspace_from_env": true
+            }),
+        ),
+        (
+            "tab.auto_nudge",
+            json!({
+                "target": "worker",
+                "mode": "on",
+                "caller_workspace": "api",
+                "caller_workspace_from_env": true
+            }),
+        ),
+        (
+            "tab.auto_nudge",
+            json!({
+                "session_id": api_tab_id,
+                "mode": "on",
+                "caller_workspace": "api",
+                "caller_workspace_from_env": true
+            }),
+        ),
+        (
+            "msg.send",
+            json!({
+                "to": "@all",
+                "message": "nope",
+                "caller_workspace": "api",
+                "caller_workspace_from_env": true,
+                "_caller": { "session_id": 999999 }
+            }),
+        ),
+    ] {
+        let err = win.rpc_raw(method, params).unwrap_err();
+        assert!(
+            err.contains("caller") || err.contains("calling tab"),
+            "expected missing/unknown caller error on {method}, got: {err}"
+        );
+    }
+
+    let status = win.rpc("tab.status", json!({ "session_id": api_sid }));
+    assert_eq!(
+        status["auto_nudge"], "inherit",
+        "API tab auto_nudge must remain untouched"
+    );
+}
+
+#[test]
+fn wt_new_with_explicit_workspace_checks_caller_identity_before_git() {
+    let dir = Scratch::new("wt-explicit-ws-caller-before-git");
+    let bin_dir = dir.0.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let marker = dir.0.join("git-ran");
+    let git_stub = bin_dir.join("git");
+    fs::write(
+        &git_stub,
+        format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&git_stub, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let ctl_sock = dir.0.join("ctl.sock");
+    let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+    let out = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .alone()
+        .args([
+            "wt",
+            "new",
+            "feat-check",
+            "--agent",
+            "claude",
+            "--workspace",
+            "api",
+        ])
+        .env("PATH", &path_env)
+        .env("HOME", &dir.0)
+        .env("RUSTERM_SOCKET", &ctl_sock)
+        .env("RUSTERM_TAB_SOCKET", &ctl_sock)
+        .env("RUSTERM_WORKSPACE", "old")
+        .env("RUSTERM_SESSION_ID", "42")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("RUSTERM_PROFILE_ID"),
+        "expected missing RUSTERM_PROFILE_ID error, got: {stderr}"
+    );
+    assert!(
+        !marker.exists(),
+        "git check-ref-format must not run before caller identity is checked"
+    );
+}
