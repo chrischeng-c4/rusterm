@@ -267,7 +267,7 @@ fn pid_of_session_in_table(
         args,
         &mut Transcripts::default(),
         &wrote,
-        Some((shell_pid, children, names)),
+        Some((shell_pid, children, names, OnUnknown::Keep)),
     );
     match (detection, pid) {
         (Detection::Found(info), Some(pid)) if info.id == id => Some(pid),
@@ -287,6 +287,7 @@ fn shown_under(folder: &Folder, shell_pid: u32, table: &[(u32, u32)]) -> Option<
         &tree,
         &process_args,
         &process_name,
+        OnUnknown::Keep,
         &mut Transcripts::default(),
     )
     .0
@@ -400,6 +401,29 @@ pub(crate) fn detect_trees(
     )
 }
 
+/// Like [`detect_trees`], for the one-shot move from the old app: when
+/// nothing says a `claude` was started by another agent (unreadable ancestry
+/// or arguments), takes the conversation it finds instead of returning
+/// `Detection::Unknown`; only a `claude` that is surely inner is skipped.
+pub(crate) fn detect_trees_for_move(
+    shell_pids: &[u32],
+    folder: &Folder,
+    children: &Children,
+    args: impl Fn(u32) -> Vec<String>,
+    transcripts: &mut Transcripts,
+) -> Option<Vec<Detection>> {
+    detect_trees_with_lookup_scan(
+        shell_pids,
+        folder,
+        children,
+        args,
+        process_name,
+        OnUnknown::Take,
+        transcripts,
+    )
+    .map(|found| found.into_iter().map(|(det, _)| det).collect())
+}
+
 /// Like [`detect_trees`], also reporting whether an `Unknown` result comes
 /// from unreadable ancestry (stable until a process, file, or output changes)
 /// rather than a transient pass failure.
@@ -417,6 +441,7 @@ pub(crate) fn detect_trees_for_scan(
         children,
         args,
         process_name,
+        OnUnknown::Keep,
         transcripts,
     )
 }
@@ -430,7 +455,15 @@ pub(crate) fn detect_trees_for_scan_with_names(
     names: impl Fn(u32) -> Option<Vec<u8>>,
     transcripts: &mut Transcripts,
 ) -> Option<Vec<(Detection, bool)>> {
-    detect_trees_with_lookup_scan(shell_pids, folder, children, args, names, transcripts)
+    detect_trees_with_lookup_scan(
+        shell_pids,
+        folder,
+        children,
+        args,
+        names,
+        OnUnknown::Keep,
+        transcripts,
+    )
 }
 
 fn detect_trees_with_lookup(
@@ -441,8 +474,16 @@ fn detect_trees_with_lookup(
     names: impl Fn(u32) -> Option<Vec<u8>>,
     transcripts: &mut Transcripts,
 ) -> Option<Vec<Detection>> {
-    detect_trees_with_lookup_scan(shell_pids, folder, children, args, names, transcripts)
-        .map(|found| found.into_iter().map(|(det, _)| det).collect())
+    detect_trees_with_lookup_scan(
+        shell_pids,
+        folder,
+        children,
+        args,
+        names,
+        OnUnknown::Keep,
+        transcripts,
+    )
+    .map(|found| found.into_iter().map(|(det, _)| det).collect())
 }
 
 fn detect_trees_with_lookup_scan(
@@ -451,6 +492,7 @@ fn detect_trees_with_lookup_scan(
     children: &Children,
     args: impl Fn(u32) -> Vec<String>,
     names: impl Fn(u32) -> Option<Vec<u8>>,
+    on_unknown: OnUnknown,
     transcripts: &mut Transcripts,
 ) -> Option<Vec<(Detection, bool)>> {
     let nothing = folder.is_empty();
@@ -473,6 +515,7 @@ fn detect_trees_with_lookup_scan(
                         &children.under(shell),
                         &args,
                         &names,
+                        on_unknown,
                         transcripts,
                     )
                 }
@@ -1151,6 +1194,15 @@ impl Transcripts {
     }
 }
 
+#[derive(Clone, Copy)]
+enum OnUnknown {
+    /// Return `Detection::Unknown` so the caller keeps what it already has.
+    Keep,
+    /// Treat unknown ancestry as not inner (used by the one-shot move from the
+    /// old app, which has no second try after stopping the old app).
+    Take,
+}
+
 enum Inner {
     Yes,
     No,
@@ -1248,6 +1300,7 @@ fn detect(
 /// As [`detect`], for a tree from the process table. The table and the session
 /// files are not of one moment, so the process whose file is taken is asked
 /// again.
+#[allow(clippy::too_many_arguments)]
 fn detect_in_table(
     folder: &Folder,
     shell: u32,
@@ -1255,6 +1308,7 @@ fn detect_in_table(
     tree: &[u32],
     args: &dyn Fn(u32) -> Vec<String>,
     names: &dyn Fn(u32) -> Option<Vec<u8>>,
+    on_unknown: OnUnknown,
     transcripts: &mut Transcripts,
 ) -> (Detection, bool) {
     let wrote = |pid, file: &SessionFile| folder.wrote(pid, file);
@@ -1264,12 +1318,17 @@ fn detect_in_table(
         args,
         transcripts,
         &wrote,
-        Some((shell, children, names)),
+        Some((shell, children, names, on_unknown)),
     );
     (detection, stable_unknown)
 }
 
-type Ancestry<'a> = Option<(u32, &'a Children, &'a dyn Fn(u32) -> Option<Vec<u8>>)>;
+type Ancestry<'a> = Option<(
+    u32,
+    &'a Children,
+    &'a dyn Fn(u32) -> Option<Vec<u8>>,
+    OnUnknown,
+)>;
 
 /// As [`detect`]. Nothing is known when `wrote` does not hold for the process
 /// whose file is taken. An inner `claude` started by another agent is never
@@ -1318,12 +1377,18 @@ fn detect_if_with_pid(
         if !wrote(pid, file) {
             return (Detection::Unknown, None, false);
         }
-        if let Some((shell, children, names)) = ancestry {
-            match classify_inner(shell, pid, children, folder, args, names) {
-                Inner::Yes => continue,
-                Inner::No => {}
-                Inner::UnknownStable => return (Detection::Unknown, None, true),
-                Inner::UnknownTransient => return (Detection::Unknown, None, false),
+        if let Some((shell, children, names, on_unknown)) = ancestry {
+            match (
+                classify_inner(shell, pid, children, folder, args, names),
+                on_unknown,
+            ) {
+                (Inner::Yes, _) => continue,
+                (Inner::No, _)
+                | (Inner::UnknownStable | Inner::UnknownTransient, OnUnknown::Take) => {}
+                (Inner::UnknownStable, OnUnknown::Keep) => return (Detection::Unknown, None, true),
+                (Inner::UnknownTransient, OnUnknown::Keep) => {
+                    return (Detection::Unknown, None, false);
+                }
             }
         }
         own = Some((pid, file, resumed));
@@ -1369,12 +1434,20 @@ fn detect_if_with_pid(
     let mut attached: Option<(u32, Target)> = None;
     for &pid in tree.iter().filter(|pid| !folder.files.contains_key(pid)) {
         if let Some(target) = attached_to(&args(pid)) {
-            if let Some((shell, children, names)) = ancestry {
-                match classify_inner(shell, pid, children, folder, args, names) {
-                    Inner::Yes => continue,
-                    Inner::No => {}
-                    Inner::UnknownStable => return (Detection::Unknown, None, true),
-                    Inner::UnknownTransient => return (Detection::Unknown, None, false),
+            if let Some((shell, children, names, on_unknown)) = ancestry {
+                match (
+                    classify_inner(shell, pid, children, folder, args, names),
+                    on_unknown,
+                ) {
+                    (Inner::Yes, _) => continue,
+                    (Inner::No, _)
+                    | (Inner::UnknownStable | Inner::UnknownTransient, OnUnknown::Take) => {}
+                    (Inner::UnknownStable, OnUnknown::Keep) => {
+                        return (Detection::Unknown, None, true);
+                    }
+                    (Inner::UnknownTransient, OnUnknown::Keep) => {
+                        return (Detection::Unknown, None, false);
+                    }
                 }
             }
             attached = Some((pid, target));

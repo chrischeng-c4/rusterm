@@ -4020,7 +4020,10 @@ mod tests {
             },
             Arc::new(|_| Some(0)),
         );
-        assert_eq!(res, Ok(Vec::new()));
+        // `102` is recognized as `claude attach aaaa`, so inner `101` is skipped;
+        // without a matching job file/transcript for `aaaa`, detection reports `Unsure(None)`
+        // (reported in `missing`) and keeps `old-conv` instead of taking `newest-conv`.
+        assert_eq!(res, Ok(vec!["p".to_owned()]));
         let after: serde_json::Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
         assert_eq!(
             after["workspaces"][0]["tabs"][0]["claude_session_id"], "old-conv",

@@ -79,7 +79,7 @@ fn found_before(
                 args,
                 &mut Transcripts::default(),
                 &|_, _| true,
-                Some((shell, &children, &process_name)),
+                Some((shell, &children, &process_name, OnUnknown::Keep)),
             )
         }
     };

@@ -901,6 +901,7 @@ fn save_ids(
         &claude_session::process_args,
         claude_session::starts(),
         false,
+        false,
     )
 }
 
@@ -918,12 +919,23 @@ pub(crate) fn save_ids_at(
     args: &dyn Fn(u32) -> Vec<String>,
     starts: Starts,
 ) -> Result<Vec<String>, String> {
-    save_ids_keeping(status, file, at, sessions_dir, table, args, starts, false)
+    save_ids_keeping(
+        status,
+        file,
+        at,
+        sessions_dir,
+        table,
+        args,
+        starts,
+        false,
+        false,
+    )
 }
 
 /// As [`save_ids_at`], keeping any existing `session_name` when `follow`
-/// returns `None` (used by `move_in`, which never drops a name from the old
-/// app's file).
+/// returns `None` and taking a found conversation when ancestry is unknown
+/// (used by `move_in`, which never drops a name from the old app's file and
+/// has no second try after stopping the old app).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn save_ids_at_keeping_names(
     status: &DaemonStatus,
@@ -934,7 +946,17 @@ pub(crate) fn save_ids_at_keeping_names(
     args: &dyn Fn(u32) -> Vec<String>,
     starts: Starts,
 ) -> Result<Vec<String>, String> {
-    save_ids_keeping(status, file, at, sessions_dir, table, args, starts, true)
+    save_ids_keeping(
+        status,
+        file,
+        at,
+        sessions_dir,
+        table,
+        args,
+        starts,
+        true,
+        true,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -947,6 +969,7 @@ fn save_ids_keeping(
     args: &dyn Fn(u32) -> Vec<String>,
     starts: Starts,
     keep_existing_name: bool,
+    accept_unknown_ancestry: bool,
 ) -> Result<Vec<String>, String> {
     let failed = |e: &dyn std::fmt::Display| format!("cannot use {}: {e}", file.display());
     // Through a link, so that the link stays one.
@@ -974,10 +997,12 @@ fn save_ids_keeping(
         let folder = folders
             .entry(dir)
             .or_insert_with_key(|dir| Folder::load(dir).asking(&starts));
-        let Some(detection) =
+        let detected = if accept_unknown_ancestry {
+            claude_session::detect_trees_for_move(&[pid], folder, &children, args, &mut transcripts)
+        } else {
             claude_session::detect_trees(&[pid], folder, &children, args, &mut transcripts)
-                .and_then(|mut found| found.pop())
-        else {
+        };
+        let Some(detection) = detected.and_then(|mut found| found.pop()) else {
             continue;
         };
         let place = places.get(&info.id);
