@@ -828,6 +828,22 @@ fn writable_is_refused_without_reviewer_role() {
     );
     assert_eq!(resp["result"]["isError"], true, "{resp}");
     assert!(app.methods().is_empty(), "must refuse before any RPC");
+
+    // Missing role altogether with writable: true must also be refused before any RPC.
+    let resp_no_role = w.mcp(
+        &app.socket,
+        "rusterm_open_tab",
+        json!({
+            "cwd": w.plain,
+            "writable": true
+        }),
+    );
+    assert_eq!(resp_no_role["result"]["isError"], true, "{resp_no_role}");
+    assert!(
+        app.methods().is_empty(),
+        "writable without role must refuse before any RPC: {:?}",
+        app.methods()
+    );
 }
 
 #[test]
@@ -1832,6 +1848,156 @@ fn read_only_version_check_accepts_same_major_and_refuses_older_other_major_or_u
         .unwrap()
         .join("old-codex-rev")
         .exists());
+}
+
+#[test]
+fn tab_open_codex_relative_cwd_checks_target_workspace_rules() {
+    let w = World::new();
+    let ws_dir = w.dir.join("target-ws");
+    let sub = ws_dir.join("sub");
+    fs::create_dir_all(ws_dir.join(".codex/rules")).unwrap();
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(
+        ws_dir.join(".codex/rules/local.rules"),
+        "prefix_rule(pattern = [\"git\", \"diff\"], decision = \"allow\")\n",
+    )
+    .unwrap();
+    let app = MockApp::start(
+        &w.dir,
+        json!({"profile_id": "default", "name": "Default", "auth_source": "native"}),
+        &ws_dir,
+        "codex",
+    );
+    let out = w.cli(
+        &app.socket,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            "sub",
+            "--role",
+            "reviewer",
+        ],
+    );
+    assert_ne!(out.status.code(), Some(0), "must refuse relative cwd in workspace with disallowed rules");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("local.rules"), "{stderr}");
+    assert!(!app.methods().iter().any(|m| m == "tab.open"));
+}
+
+#[test]
+fn wt_new_codex_checks_target_repo_rules_not_caller_cwd() {
+    let w = World::new();
+    let caller_dir = w.dir.join("clean-caller");
+    fs::create_dir_all(&caller_dir).unwrap();
+    fs::create_dir_all(w.repo.join(".codex/rules")).unwrap();
+    fs::write(
+        w.repo.join(".codex/rules/repo.rules"),
+        "prefix_rule(pattern = [\"git\", \"diff\"], decision = \"allow\")\n",
+    )
+    .unwrap();
+    let app = MockApp::start(
+        &w.dir,
+        json!({"profile_id": "default", "name": "Default", "auth_source": "native"}),
+        &w.repo,
+        "codex",
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .alone()
+        .args([
+            "wt",
+            "new",
+            "target-repo-blocked",
+            "--base",
+            "main",
+            "--role",
+            "reviewer",
+        ])
+        .current_dir(&caller_dir)
+        .env("HOME", &w.home)
+        .env("CODEX_HOME", w.dir.join("empty-codex-home"))
+        .env("PATH", w.path_env())
+        .env("RUSTERM_SOCKET", &app.socket)
+        .env("OUT", &w.out)
+        .env("RUSTERM_AGENT_CONTEXT", "0")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(0), "must check target repo rules, not caller cwd");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("repo.rules"), "{stderr}");
+    assert!(!app.methods().iter().any(|m| m == "tab.open"));
+    assert!(!w.repo.parent().unwrap().join("target-repo-blocked").exists());
+}
+
+#[test]
+fn wt_exec_checks_actual_program_version_and_read_only_metadata() {
+    let w = World::new();
+    // Stand-in claude whose --version is too old.
+    script(
+        &w.dir.join("bin/claude"),
+        "if [ \"${1-}\" = \"--version\" ]; then echo '2.1.357 (Claude Code)'; exit 0; fi\necho RAN > \"$OUT/ran\"\n",
+    );
+    let launch_dir = w.dir.join("exec-ro-old");
+    fs::create_dir_all(&launch_dir).unwrap();
+    fs::write(launch_dir.join("agent"), "claude").unwrap();
+    fs::write(
+        launch_dir.join("read_only"),
+        json!({"socket": w.dir.join("ctl.sock"), "cwd": w.plain}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        launch_dir.join("launch.json"),
+        json!(["--permission-mode", "dontAsk"]).to_string(),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .alone()
+        .args(["wt", "exec", launch_dir.to_str().unwrap()])
+        .env("HOME", &w.home)
+        .env("PATH", w.path_env())
+        .env("OUT", &w.out)
+        .env("RUSTERM_AGENT_CONTEXT", "0")
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(0), "must refuse outdated agent in wt exec");
+    assert!(!w.out.join("ran").exists(), "must not execute outdated agent");
+
+    // Corrupted read_only file must fail closed instead of starting writable.
+    let bad_dir = w.dir.join("exec-ro-bad");
+    fs::create_dir_all(&bad_dir).unwrap();
+    fs::write(bad_dir.join("agent"), "claude").unwrap();
+    fs::write(bad_dir.join("read_only"), "not-json").unwrap();
+    fs::write(bad_dir.join("launch.json"), "[]").unwrap();
+    let out_bad = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .alone()
+        .args(["wt", "exec", bad_dir.to_str().unwrap()])
+        .env("HOME", &w.home)
+        .env("PATH", w.path_env())
+        .env("OUT", &w.out)
+        .env("RUSTERM_AGENT_CONTEXT", "0")
+        .output()
+        .unwrap();
+    assert_ne!(out_bad.status.code(), Some(0));
+    assert!(!w.out.join("ran").exists());
+}
+
+#[test]
+fn help_tab_main_and_worktree_stay_synced_with_read_only_reviewer() {
+    use rusterm::cli::{help_text, HelpTopic};
+    for (name, text) in [
+        ("Main", help_text(HelpTopic::Main)),
+        ("Tab", help_text(HelpTopic::Tab)),
+        ("Worktree", help_text(HelpTopic::Worktree)),
+    ] {
+        assert!(text.contains("--writable"), "{name} help missing --writable");
+    }
+    let wt = help_text(HelpTopic::Worktree);
+    assert!(
+        !wt.contains("until #515"),
+        "Worktree help still says until #515: {wt}"
+    );
 }
 
 #[test]

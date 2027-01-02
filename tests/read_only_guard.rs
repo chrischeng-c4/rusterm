@@ -179,7 +179,151 @@ fn old_saved_tab_shape_ignores_read_only_field() {
         #[serde(default)]
         pinned: bool,
     }
-    let with_ro = json!({"pinned": true, "read_only": true});
+    let with_ro = json!({"pinned": true, "read_only": true, "read_only_sessions": ["abc"]});
     let old: OldSavedTab = serde_json::from_value(with_ro).expect("old shape loads");
     assert!(old.pinned);
+}
+
+#[test]
+fn live_window_refuses_mutating_calls_from_read_only_tab_and_keeps_guard_after_restart() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use rusterm::terminal::SpawnOptions;
+    use rusterm::Launch;
+    use surface_platform::Clipboard;
+    use weave_desktop::testing::Harness;
+
+    let dir = PathBuf::from(format!("/tmp/rt-ro-win-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let store_file = dir.join("workspaces.json");
+    let socket = dir.join("ctl.sock");
+
+    let start_win = |store_file: PathBuf, socket: PathBuf| {
+        let sock_for_app = socket.clone();
+        let harness = Harness::open(900., 600., move |wake| {
+            rusterm::live_app_with_control(
+                move || wake.wake(),
+                || {
+                    let mut opts = SpawnOptions::new("/bin/sh", "/tmp");
+                    opts.args = vec!["-c".into(), "exec /bin/cat".into()];
+                    Ok(Launch {
+                        options: opts,
+                        fallback: false,
+                    })
+                },
+                Clipboard::memory(),
+                Some(store_file.clone()),
+                sock_for_app,
+            )
+        });
+        harness
+    };
+
+    let rpc = |harness: &mut Harness, socket: &PathBuf, method: &str, params: Value| -> Value {
+        let sock = socket.clone();
+        let req = json!({"id": 1, "method": method, "params": params});
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut stream = UnixStream::connect(&sock).expect("connect ctl");
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            writeln!(stream, "{req}").unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            let _ = tx.send(serde_json::from_str::<Value>(&line).expect("valid reply"));
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(val) = rx.try_recv() {
+                return val;
+            }
+            assert!(Instant::now() < deadline, "rpc {method} timed out");
+            harness.take_wake(Duration::from_millis(10));
+            harness.draw();
+        }
+    };
+
+    let mut harness = start_win(store_file.clone(), socket.clone());
+    harness.draw();
+
+    // Open a read-only tab via tab.open.
+    let opened = rpc(
+        &mut harness,
+        &socket,
+        "tab.open",
+        json!({"cwd": &dir, "read_only": true, "session_name": "ro-rev"}),
+    );
+    assert!(opened["error"].is_null(), "{opened}");
+    let ro_sid = opened["result"]["session_id"].as_u64().unwrap();
+    let profile_id = rpc(&mut harness, &socket, "profile.current", json!({}))["result"]
+        ["profile_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let caller = json!({"session_id": ro_sid, "profile_id": profile_id});
+
+    // Allowed calls succeed.
+    let list_ok = rpc(&mut harness, &socket, "tab.list", json!({"_caller": caller}));
+    assert!(list_ok["error"].is_null(), "{list_ok}");
+    let hist_ok = rpc(
+        &mut harness,
+        &socket,
+        "msg.history",
+        json!({"_caller": caller}),
+    );
+    assert!(hist_ok["error"].is_null(), "{hist_ok}");
+
+    // Refused calls fail and change nothing.
+    let tabs_before = list_ok["result"]["tabs"].clone();
+    for (method, mut params) in [
+        ("tab.open", json!({"cwd": &dir})),
+        ("tab.rename", json!({"session_id": ro_sid, "session_name": "hijacked"})),
+        ("tab.send", json!({"session_id": ro_sid, "text": "echo bad"})),
+        ("workspace.create", json!({"folder": &dir, "name": "evil"})),
+    ] {
+        params["_caller"] = caller.clone();
+        let resp = rpc(&mut harness, &socket, method, params);
+        assert!(
+            resp["error"].as_str().is_some_and(|e| e.contains("read-only")),
+            "{method} must be refused for read-only tab: {resp}"
+        );
+    }
+    let tabs_after = rpc(&mut harness, &socket, "tab.list", json!({}))["result"]["tabs"].clone();
+    assert_eq!(tabs_before, tabs_after, "refused calls must change nothing");
+
+    // Shut down and restart from the saved file; guard must persist.
+    drop(harness);
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = fs::remove_file(&socket);
+    let mut harness2 = start_win(store_file.clone(), socket.clone());
+    harness2.draw();
+    let list2 = rpc(&mut harness2, &socket, "tab.list", json!({}));
+    let restored_sid = list2["result"]["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["session_name"] == "ro-rev")
+        .expect("ro-rev restored")["session_id"]
+        .as_u64()
+        .unwrap();
+    let profile2 = rpc(&mut harness2, &socket, "profile.current", json!({}))["result"]
+        ["profile_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let caller2 = json!({"session_id": restored_sid, "profile_id": profile2});
+    let refused2 = rpc(
+        &mut harness2,
+        &socket,
+        "tab.rename",
+        json!({"session_id": restored_sid, "session_name": "after-restart", "_caller": caller2}),
+    );
+    assert!(
+        refused2["error"].as_str().is_some_and(|e| e.contains("read-only")),
+        "guard must persist after restart: {refused2}"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }
