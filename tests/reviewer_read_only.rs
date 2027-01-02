@@ -277,6 +277,28 @@ impl World {
         format!("{}:/usr/bin:/bin", self.bin.display())
     }
 
+    fn cli_with_codex_home(
+        &self,
+        socket: &Path,
+        codex_home: &Path,
+        args: &[&str],
+    ) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_rusterm"))
+            .args(args)
+            .alone()
+            .current_dir(&self.repo)
+            .env("HOME", &self.home)
+            .env("CODEX_HOME", codex_home)
+            .env("PATH", self.path_env())
+            .env("RUSTERM_SOCKET", socket)
+            .env("OUT", &self.out)
+            .env("RUSTERM_AGENT_CONTEXT", "0")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("rusterm runs")
+    }
+
     fn cli(&self, socket: &Path, args: &[&str]) -> std::process::Output {
         Command::new(env!("CARGO_BIN_EXE_rusterm"))
             .args(args)
@@ -981,37 +1003,62 @@ fn assert_codex_read_only_args(args: &[String], expected_socket: &Path) {
         .map(|pair| pair[1].as_str())
         .collect();
     let has = |needle: &str| configs.iter().any(|c| c.contains(needle));
-    assert!(has("mcp_servers.rusterm.command="), "{configs:?}");
-    assert!(has(r#"mcp_servers.rusterm.args=["mcp"]"#), "{configs:?}");
+    // Must use a dedicated server name so single-key `-c` overrides do not
+    // merge with a user's `[mcp_servers.rusterm]` in config.toml.
     assert!(
-        has("mcp_servers.rusterm.env={RUSTERM_SOCKET="),
-        "{configs:?}"
+        !configs
+            .iter()
+            .any(|c| c.starts_with("mcp_servers.rusterm.")),
+        "must not reuse mcp_servers.rusterm: {configs:?}"
     );
+    let srv = "mcp_servers.rusterm_reviewer";
+    assert!(has(&format!("{srv}.command=")), "{configs:?}");
+    assert!(has(&format!(r#"{srv}.args=["mcp"]"#)), "{configs:?}");
+    assert!(has(&format!("{srv}.env={{RUSTERM_SOCKET=")), "{configs:?}");
     assert!(
         configs.iter().any(|c| c.contains("RUSTERM_SOCKET=")
             && c.contains(&expected_socket.to_string_lossy().into_owned())),
         "{configs:?}"
     );
-    assert!(
-        has(r#"mcp_servers.rusterm.enabled_tools=["rusterm_send_message","rusterm_ask_user"]"#)
-            || has(
-                r#"mcp_servers.rusterm.enabled_tools=["rusterm_send_message", "rusterm_ask_user"]"#
-            ),
-        "{configs:?}"
-    );
-    assert!(
-        has(r#"mcp_servers.rusterm.tools.rusterm_send_message.approval_mode="approve""#),
-        "{configs:?}"
-    );
-    assert!(
-        has(r#"mcp_servers.rusterm.tools.rusterm_ask_user.approval_mode="approve""#),
-        "{configs:?}"
-    );
+    let tools = [
+        "rusterm_send_message",
+        "rusterm_message_history",
+        "rusterm_ask_user",
+        "rusterm_list_tabs",
+        "rusterm_tab_status",
+        "rusterm_read_screen",
+    ];
+    let enabled_line = configs
+        .iter()
+        .find(|c| c.starts_with(&format!("{srv}.enabled_tools=")))
+        .unwrap_or_else(|| panic!("missing enabled_tools in {configs:?}"));
+    let parsed: toml_edit::DocumentMut = enabled_line.parse().expect("valid enabled_tools TOML");
+    let listed: Vec<&str> = parsed["mcp_servers"]["rusterm_reviewer"]["enabled_tools"]
+        .as_array()
+        .expect("enabled_tools array")
+        .iter()
+        .map(|v| v.as_str().expect("tool string"))
+        .collect();
+    assert_eq!(listed, tools, "{configs:?}");
+    for tool in tools {
+        assert!(
+            has(&format!(r#"{srv}.tools.{tool}.approval_mode="approve""#)),
+            "missing approve for {tool} in {configs:?}"
+        );
+    }
     for forbidden in [
         "rusterm_open_tab",
         "rusterm_new_worktree",
         "rusterm_send_input",
         "rusterm_close_tab",
+        "rusterm_focus_tab",
+        "rusterm_rename_tab",
+        "rusterm_move_tab",
+        "rusterm_pin_tab",
+        "rusterm_reopen_tab",
+        "rusterm_create_workspace",
+        "rusterm_update_workspace",
+        "rusterm_select_workspace",
     ] {
         assert!(
             !configs.iter().any(|c| c.contains(forbidden)),
@@ -1134,12 +1181,20 @@ fn codex_reviewer_refused_when_rules_allow_writable_commands() {
     assert_ne!(
         out.status.code(),
         Some(0),
-        "must refuse codex with writable allow rules"
+        "must refuse codex with disallowed allow rule"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("rules") && stderr.contains("--writable") && stderr.contains("claude"),
+        stderr.contains("rusterm.rules")
+            && stderr.contains("1 rule")
+            && stderr.contains("rusterm setup permission")
+            && stderr.contains("--writable")
+            && stderr.contains("claude"),
         "{stderr}"
+    );
+    assert!(
+        !stderr.contains("commit") && !stderr.contains("pattern ="),
+        "must not leak rule text: {stderr}"
     );
     assert!(
         !app.methods().iter().any(|m| m == "tab.open"),
@@ -1174,15 +1229,19 @@ fn codex_reviewer_refused_when_rules_allow_writable_commands() {
 #[test]
 fn codex_reviewer_allowed_with_only_prompt_or_read_only_rules() {
     let w = World::new();
-    let rules_dir = w.home.join(".codex/rules");
+    let codex_home = w.dir.join("codex-home");
+    let rules_dir = codex_home.join("rules");
     fs::create_dir_all(&rules_dir).unwrap();
     fs::write(
         rules_dir.join("rusterm.rules"),
-        "# comment\n\
-         prefix_rule(pattern = [\"git\", \"push\"], decision = \"prompt\")\n\
+        "# comment\n\n\
+         prefix_rule(pattern = [\"git\", \"push\"], decision = \"prompt\", justification = \"ask\")\n\
          prefix_rule(pattern = [\"rm\"], decision = \"forbidden\")\n\
-         prefix_rule(pattern = [\"git\", \"diff\"], decision = \"allow\")\n\
-         prefix_rule(pattern = [\"gh\", \"pr\", \"view\"], decision = \"allow\")\n",
+         prefix_rule(pattern = [\"gh\", \"pr\", \"view\"], decision = \"allow\")\n\
+         prefix_rule(pattern = [\"gh\", \"pr\", \"diff\"])\n\
+         prefix_rule(pattern = [\"rusterm\", \"msg\", \"send\"], decision = \"allow\")\n\
+         prefix_rule(pattern = [\"rusterm\", \"ask\"], decision = \"allow\")\n\
+         prefix_rule(pattern = [\"rusterm\", \"tab\", \"read\"], decision = \"allow\")\n",
     )
     .unwrap();
     let app = MockApp::start(
@@ -1191,8 +1250,9 @@ fn codex_reviewer_allowed_with_only_prompt_or_read_only_rules() {
         &w.repo,
         "codex",
     );
-    let out = w.cli(
+    let out = w.cli_with_codex_home(
         &app.socket,
+        &codex_home,
         &[
             "tab",
             "open",
@@ -1215,11 +1275,249 @@ fn codex_reviewer_allowed_with_only_prompt_or_read_only_rules() {
 }
 
 #[test]
+fn codex_rules_allow_missing_or_empty_codex_home() {
+    let w = World::new();
+    let missing = w.dir.join("missing-codex-home");
+    assert_eq!(rusterm::roles::codex_rules_refusal(&missing), None);
+
+    let empty = w.dir.join("empty-codex-home");
+    fs::create_dir_all(empty.join("rules")).unwrap();
+    assert_eq!(rusterm::roles::codex_rules_refusal(&empty), None);
+}
+
+#[test]
+fn codex_rules_refuse_every_disallowed_shape_and_hide_rule_text() {
+    let cases = [
+        (
+            "git commit",
+            "prefix_rule(pattern = [\"git\", \"commit\"], decision = \"allow\")\n",
+            &["commit"][..],
+        ),
+        (
+            "git diff",
+            "prefix_rule(pattern = [\"git\", \"diff\"], decision = \"allow\")\n",
+            &["diff"],
+        ),
+        (
+            "whole git",
+            "prefix_rule(pattern = [\"git\"], decision = \"allow\")\n",
+            &["\"git\""],
+        ),
+        (
+            "no decision defaults to allow",
+            "prefix_rule(pattern = [\"cargo\", \"check\"])\n",
+            &["cargo", "check"],
+        ),
+        (
+            "loop computes rules",
+            "for cmd in [\"git\", \"cargo\"]:\n    prefix_rule(pattern = [cmd], decision = \"allow\")\n",
+            &["cargo"],
+        ),
+        (
+            "variable hides decision",
+            "mode = \"allow\"\nprefix_rule(pattern = [\"gh\", \"pr\", \"view\"], decision = mode)\n",
+            &["mode ="],
+        ),
+    ];
+
+    for (label, content, secrets) in cases {
+        let w = World::new();
+        let codex_home = w.dir.join("codex-home");
+        let rules_dir = codex_home.join("rules");
+        fs::create_dir_all(&rules_dir).unwrap();
+        let rule_file = rules_dir.join("custom.rules");
+        fs::write(&rule_file, content).unwrap();
+
+        let app = MockApp::start(
+            &w.dir,
+            json!({"profile_id": "default", "name": "Default", "auth_source": "native"}),
+            &w.repo,
+            "codex",
+        );
+        let before_branches = String::from_utf8(
+            Command::new("git")
+                .args(["branch", "--list"])
+                .current_dir(&w.repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let out = w.cli_with_codex_home(
+            &app.socket,
+            &codex_home,
+            &[
+                "wt",
+                "new",
+                "blocked-codex-rev",
+                "--base",
+                "main",
+                "--role",
+                "reviewer",
+            ],
+        );
+        assert_ne!(out.status.code(), Some(0), "case {label} must be refused");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("custom.rules")
+                && stderr.contains("rule")
+                && stderr.contains("--writable")
+                && stderr.contains("claude"),
+            "case {label}: {stderr}"
+        );
+        for secret in secrets {
+            assert!(
+                !stderr.contains(secret),
+                "case {label} leaked {secret:?}: {stderr}"
+            );
+        }
+        assert!(
+            !app.methods().iter().any(|m| m == "tab.open"),
+            "case {label} opened a tab: {:?}",
+            app.methods()
+        );
+        let after_branches = String::from_utf8(
+            Command::new("git")
+                .args(["branch", "--list"])
+                .current_dir(&w.repo)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(before_branches, after_branches, "case {label} created a branch");
+        assert!(
+            !w.repo.parent().unwrap().join("blocked-codex-rev").exists(),
+            "case {label} created a worktree"
+        );
+    }
+}
+
+#[test]
+fn codex_rules_refuse_list_of_546_and_symlinks_and_unreadable_file() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
+
+    // #546 list (generated by setup_permission::codex_rules_text).
+    let w546 = World::new();
+    let ch546 = w546.dir.join("codex-home");
+    fs::create_dir_all(ch546.join("rules")).unwrap();
+    fs::write(
+        ch546.join("rules/rusterm.rules"),
+        rusterm::setup_permission::codex_rules_text(),
+    )
+    .unwrap();
+    let reason = rusterm::roles::codex_rules_refusal(&ch546).expect("#546 list must be refused");
+    assert!(
+        reason.contains("rusterm.rules")
+            && reason.contains("rusterm setup permission")
+            && reason.contains("rules")
+            && reason.contains("--writable"),
+        "{reason}"
+    );
+    assert!(
+        !reason.contains("cargo") && !reason.contains("ci-gate"),
+        "must not leak #546 rule text: {reason}"
+    );
+
+    // Symlink to a .rules file.
+    let wlink = World::new();
+    let chlink = wlink.dir.join("codex-home");
+    fs::create_dir_all(chlink.join("rules")).unwrap();
+    let target = wlink.dir.join("target.rules");
+    fs::write(
+        &target,
+        "prefix_rule(pattern = [\"gh\", \"pr\", \"view\"], decision = \"allow\")\n",
+    )
+    .unwrap();
+    symlink(&target, chlink.join("rules/link.rules")).unwrap();
+    let reason = rusterm::roles::codex_rules_refusal(&chlink).expect("symlink must be refused");
+    assert!(
+        reason.contains("link.rules") && reason.contains("symlink"),
+        "{reason}"
+    );
+
+    // Symlinked rules directory.
+    let wdirlink = World::new();
+    let chdirlink = wdirlink.dir.join("codex-home");
+    fs::create_dir_all(&chdirlink).unwrap();
+    let target_dir = wdirlink.dir.join("real-rules");
+    fs::create_dir_all(&target_dir).unwrap();
+    symlink(&target_dir, chdirlink.join("rules")).unwrap();
+    let reason =
+        rusterm::roles::codex_rules_refusal(&chdirlink).expect("symlinked rules dir must be refused");
+    assert!(reason.contains("symlink"), "{reason}");
+
+    // Unreadable file (chmod 000). Skip only if running as root where mode 000 is still readable.
+    let wun = World::new();
+    let chun = wun.dir.join("codex-home");
+    fs::create_dir_all(chun.join("rules")).unwrap();
+    let unreadable = chun.join("rules/secret.rules");
+    fs::write(&unreadable, "prefix_rule(pattern = [\"git\"], decision = \"allow\")\n").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable_by_owner = fs::read_to_string(&unreadable).is_ok();
+    if !readable_by_owner {
+        let reason =
+            rusterm::roles::codex_rules_refusal(&chun).expect("unreadable file must be refused");
+        assert!(reason.contains("secret.rules"), "{reason}");
+    }
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn codex_rules_refuse_repository_codex_rules_before_work() {
+    let w = World::new();
+    let codex_home = w.dir.join("codex-home");
+    let repo_rules = w.repo.join(".codex/rules");
+    fs::create_dir_all(&repo_rules).unwrap();
+    fs::write(
+        repo_rules.join("project.rules"),
+        "prefix_rule(pattern = [\"git\", \"diff\"], decision = \"allow\")\n",
+    )
+    .unwrap();
+    let app = MockApp::start(
+        &w.dir,
+        json!({"profile_id": "default", "name": "Default", "auth_source": "native"}),
+        &w.repo,
+        "codex",
+    );
+    let out = w.cli_with_codex_home(
+        &app.socket,
+        &codex_home,
+        &[
+            "wt",
+            "new",
+            "repo-rules-blocked",
+            "--base",
+            "main",
+            "--role",
+            "reviewer",
+        ],
+    );
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "must refuse repo .codex/rules with git diff allow"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("project.rules") && stderr.contains("1 rule") && !stderr.contains("diff"),
+        "{stderr}"
+    );
+    assert!(
+        !app.methods().iter().any(|m| m == "tab.open"),
+        "{:?}",
+        app.methods()
+    );
+}
+
+#[test]
 fn codex_read_only_mcp_configs_are_valid_toml_with_special_paths() {
     let exe = Path::new("/tmp/dir with spaces/quote\"here\\bin/rusterm");
     let sock = Path::new("/tmp/dir with spaces/quote\"here/ctl.sock");
     let args = rusterm::roles::codex_read_only_mcp_args(exe, sock).expect("valid args");
-    assert_eq!(args.len(), 12, "{args:?}");
+    // 4 server fields + 6 per-tool approval_mode entries = 10 `-c` pairs = 20 args.
+    assert_eq!(args.len(), 20, "{args:?}");
     let mut pairs = args.chunks(2);
     while let Some([flag, kv]) = pairs.next() {
         assert_eq!(flag, "-c");
