@@ -802,6 +802,10 @@ struct RealFontWindow {
 
 impl RealFontWindow {
     fn open(size: (f32, f32)) -> Self {
+        Self::open_with_script(size, None)
+    }
+
+    fn open_with_script(size: (f32, f32), script: Option<&str>) -> Self {
         let daemon = socket_path("no-daemon");
         let socket = socket_path("window");
         let for_app = socket.clone();
@@ -812,14 +816,18 @@ impl RealFontWindow {
         for font in rusterm::fonts() {
             fonts.add_font(font);
         }
+        let script = script.map(str::to_owned);
         let app = rusterm::live_app_with_daemon_and_control(
             move || {
                 let _ = wake.send(());
             },
-            || {
+            move || {
                 let mut options = SpawnOptions::new("/bin/sh", "/tmp")
                     .env("PATH", "/usr/bin:/bin")
                     .env("PS1", "$ ");
+                if let Some(script) = &script {
+                    options = options.args(["-c", script]);
+                }
                 options.alone();
                 Ok(Launch {
                     options,
@@ -1215,6 +1223,7 @@ fn assert_ultra_narrow_overlay_reachable(size: (f32, f32)) {
             "inspector-close-btn",
             "ask-fold",
             "ask-close",
+            "ask-first",
             "ask-own",
             "ask-send",
         ] {
@@ -1728,4 +1737,357 @@ fn narrow_overlay_native_pointer_clicks_shield_background_and_reach_controls() {
         json!(["Ship"]),
         "native clicks on ask-option-0 and ask-send must submit the answer"
     );
+}
+
+fn find_ask_scroll(dom: &surface::MicroDom, panel_node: surface::NodeId) -> surface::NodeId {
+    let mut stack = vec![panel_node];
+    while let Some(cur) = stack.pop() {
+        let d = dom.get(cur).expect("panel descendant");
+        if d.stable_id()
+            .is_some_and(|id| id.starts_with("ask-scroll-"))
+            || d.name() == "The question and its answers"
+        {
+            return cur;
+        }
+        stack.extend(dom.children(cur));
+    }
+    panic!("no ask-scroll node inside ask-panel");
+}
+
+fn effective_clip(
+    dom: &surface::MicroDom,
+    layout: &surface::ComputedDom,
+    size: (f32, f32),
+    node: surface::NodeId,
+) -> (f32, f32, f32, f32) {
+    let (mut left, mut top, mut right, mut bottom) = (0.0_f32, 0.0_f32, size.0, size.1);
+    let mut cur = dom.get(node).expect("node").parent();
+    while let Some(anc) = cur {
+        let data = dom.get(anc).expect("ancestor");
+        if data.style().clip {
+            let b = layout.nodes[anc.index()].bounds;
+            left = left.max(b.x);
+            top = top.max(b.y);
+            right = right.min(b.x + b.width);
+            bottom = bottom.min(b.y + b.height);
+        }
+        cur = data.parent();
+    }
+    (left, top, right, bottom)
+}
+
+fn assert_in_clip(
+    window: &RealFontWindow,
+    size: (f32, f32),
+    label: &str,
+    node: surface::NodeId,
+) -> surface::Rect {
+    let dom = window.runtime.dom();
+    let layout = window.runtime.computed().expect("layout");
+    let at = layout.nodes[node.index()].bounds;
+    let (cl, ct, cr, cb) = effective_clip(dom, layout, size, node);
+    assert!(
+        at.width > 0.
+            && at.height > 0.
+            && at.x >= cl - 0.5
+            && at.x + at.width <= cr + 0.5
+            && at.y >= ct - 0.5
+            && at.y + at.height <= cb + 0.5,
+        "{size:?}: {label} {at:?} clipped outside ({cl:.1},{ct:.1})..({cr:.1},{cb:.1})"
+    );
+    at
+}
+
+fn scroll_inspector(window: &mut RealFontWindow, delta_y: f32) {
+    window.draw();
+    let dom = window.runtime.dom();
+    let layout = window.runtime.computed().expect("layout");
+    let node = dom.by_id("inspector-scroll").expect("inspector-scroll");
+    let b = layout.nodes[node.index()].bounds;
+    window
+        .runtime
+        .dispatch(Event::Scroll {
+            x: b.x + b.width * 0.5,
+            y: b.y + b.height * 0.5,
+            delta_x: 0.,
+            delta_y,
+        })
+        .expect("scroll inspector");
+    window.draw();
+}
+
+fn designate_console_real(window: &mut RealFontWindow, tab_index: usize) {
+    let orig = window.size;
+    window.size = (1280., orig.1);
+    window.runtime.set_viewport(1280., orig.1).expect("widen");
+    window.draw();
+    let id = format!("session-{tab_index}");
+    let node = window
+        .runtime
+        .dom()
+        .by_id(&id)
+        .unwrap_or_else(|| panic!("no tab node {id}"));
+    let bounds = window.runtime.computed().expect("layout").nodes[node.index()].bounds;
+    window
+        .runtime
+        .dispatch(Event::SecondaryDown {
+            x: bounds.x + bounds.width * 0.5,
+            y: bounds.y + bounds.height * 0.5,
+        })
+        .expect("right click tab");
+    window.draw();
+    window.draw();
+    window.shows("tab-menu-console");
+    window.runtime.activate("tab-menu-console").expect("console");
+    window.draw();
+    window.size = orig;
+    window.runtime.set_viewport(orig.0, orig.1).expect("restore");
+    window.draw();
+}
+
+fn assert_short_multi_question_long_title(with_status: bool) {
+    let size = (320., 540.);
+    let script = with_status.then_some(
+        "printf '\\033]7501;state=working:app=claude-code:msg=Waiting on staging deploy\\033\\\\'; read a",
+    );
+    let mut window = RealFontWindow::open_with_script(size, script);
+    let first = window.first_caller();
+    if with_status {
+        window.runtime.activate("inspector-toggle-btn").expect("open inspector");
+        window.draw();
+        window.shows("inspector-status");
+        window.shows("inspector-section-processes");
+        window.runtime.activate("inspector-close-btn").expect("close");
+        window.draw();
+    }
+
+    // Open a tab with a name long enough to wrap `ask-title` to at least 4 lines at 320px,
+    // and designate the other tab as the workspace console so `ask-forward` is also mounted.
+    let long_name = "release-coordinator-staging-deployment-verification-worker-alpha";
+    let opened = window.rpc(
+        "tab.open",
+        json!({ "session_name": long_name, "focus": true }),
+    );
+    let worker = Caller {
+        socket: window.socket.clone(),
+        session: opened["session_id"].as_u64().expect("session_id"),
+        profile: window.rpc("tab.status", json!({ "session_id": opened["session_id"] }))
+            ["profile_id"]
+            .as_str()
+            .expect("profile_id")
+            .to_owned(),
+    };
+    let _ = first;
+    designate_console_real(&mut window, 0);
+    let target = worker;
+
+    let body = json!({
+        "questions": [
+            {
+                "name": "Target",
+                "question": "Which target should receive this release?",
+                "options": [
+                    { "label": "Staging cluster", "description": "Run smoke tests first" },
+                    { "label": "Canary region", "description": "Send five percent traffic" },
+                    { "label": "Hold release", "description": "Wait for morning review" }
+                ]
+            },
+            {
+                "name": "Rollback",
+                "question": "How should rollback run if checks fail?",
+                "options": [
+                    { "label": "Automatic", "description": "Revert immediately" },
+                    { "label": "Manual", "description": "Pause for operator" }
+                ]
+            },
+            {
+                "name": "Notice",
+                "question": "Where should the summary be posted?",
+                "options": [
+                    { "label": "Release thread", "description": "Keep in one thread" },
+                    { "label": "No notice", "description": "Skip posting" }
+                ]
+            }
+        ]
+    });
+    let _asked = target.ask(&body);
+    window.shows("inspector-waiting-dot");
+    window.key(Key::Character("j".into()), meta());
+    window.shows("inspector-pane");
+    window.shows("ask-panel");
+    window.shows("ask-source");
+    window.shows("ask-first");
+    if with_status {
+        window.shows("inspector-status");
+        window.shows("inspector-status-detail");
+        window.shows("inspector-section-processes");
+    } else {
+        assert!(
+            !window.has("inspector-status-detail"),
+            "expected no status detail line on shell tab"
+        );
+        assert!(
+            !window.has("inspector-section-processes"),
+            "expected no Processes section on shell tab"
+        );
+    }
+    window.draw();
+
+    // Verify `ask-source` actually wraps to at least 4 lines.
+    {
+        let dom = window.runtime.dom();
+        let layout = window.runtime.computed().expect("layout");
+        let title = dom.by_id("ask-source").expect("ask-source");
+        let title_b = layout.nodes[title.index()].bounds;
+        assert!(
+            title_b.height >= 55.,
+            "with_status={with_status}: expected 4-line ask-source, got {title_b:?}"
+        );
+    }
+
+    // Verify `ask-scroll` keeps enough room for the prompt, hint, and first option.
+    {
+        let dom = window.runtime.dom();
+        let layout = window.runtime.computed().expect("layout");
+        let panel = dom.by_id("ask-panel").expect("ask-panel");
+        let scroll = find_ask_scroll(dom, panel);
+        let scroll_b = layout.nodes[scroll.index()].bounds;
+        let q = dom.by_id("ask-question").expect("ask-question");
+        let q_b = layout.nodes[q.index()].bounds;
+        let opt0 = dom.by_id("ask-option-0").expect("ask-option-0");
+        let opt0_b = layout.nodes[opt0.index()].bounds;
+        let needed = (opt0_b.y + opt0_b.height) - q_b.y;
+        assert!(
+            scroll_b.height + 0.5 >= needed,
+            "with_status={with_status}: ask-scroll too short ({:.1} px) for prompt+option0 ({needed:.1} px): scroll={scroll_b:?} q={q_b:?} opt0={opt0_b:?}",
+            scroll_b.height
+        );
+    }
+
+    // Scroll back to top of inspector and verify prompt + first option are reachable together.
+    scroll_inspector(&mut window, -2000.);
+    {
+        let dom = window.runtime.dom();
+        let q = dom.by_id("ask-question").expect("ask-question");
+        let opt0 = dom.by_id("ask-option-0").expect("ask-option-0");
+        assert_in_clip(&window, size, "ask-question", q);
+        assert_in_clip(&window, size, "ask-option-0", opt0);
+    }
+
+    // Keyboard focus brings each option into view through BOTH inner and outer scrollers.
+    for (digit, opt_id) in [
+        ("1", "ask-option-0"),
+        ("2", "ask-option-1"),
+        ("3", "ask-option-2"),
+    ] {
+        window.key(Key::Character(digit.into()), Modifiers::default());
+        assert_eq!(window.focused().as_deref(), Some(opt_id));
+        let dom = window.runtime.dom();
+        let opt = dom.by_id(opt_id).expect(opt_id);
+        assert_in_clip(&window, size, opt_id, opt);
+    }
+
+    // Scrolling the outer column reaches the buttons and every folded section below.
+    scroll_inspector(&mut window, 2000.);
+    let mut below_ids = vec!["inspector-section-overview", "inspector-section-messages"];
+    if with_status {
+        below_ids.push("inspector-section-processes");
+    }
+    for id in ["ask-first", "ask-own"].into_iter().chain(below_ids) {
+        let dom = window.runtime.dom();
+        let node = dom.by_id(id).unwrap_or_else(|| panic!("no {id}"));
+        assert_in_clip(&window, size, id, node);
+    }
+
+    // Verify step 2 (adds Back button) keeps room for its prompt and first option too.
+    scroll_inspector(&mut window, -2000.);
+    window.key(Key::ArrowRight, Modifiers::default());
+    window.shows("ask-back");
+    window.draw();
+    {
+        let dom = window.runtime.dom();
+        let layout = window.runtime.computed().expect("layout");
+        let panel = dom.by_id("ask-panel").expect("ask-panel");
+        let scroll = find_ask_scroll(dom, panel);
+        let scroll_b = layout.nodes[scroll.index()].bounds;
+        let q = dom.by_id("ask-question").expect("ask-question");
+        let q_b = layout.nodes[q.index()].bounds;
+        let opt0 = dom.by_id("ask-option-0").expect("ask-option-0");
+        let opt0_b = layout.nodes[opt0.index()].bounds;
+        let needed = (opt0_b.y + opt0_b.height) - q_b.y;
+        assert!(
+            scroll_b.height + 0.5 >= needed,
+            "with_status={with_status} step2: ask-scroll too short ({:.1} px) for prompt+option0 ({needed:.1} px)",
+            scroll_b.height
+        );
+    }
+}
+
+#[test]
+fn short_overlay_320x540_multi_question_long_title_without_status() {
+    assert_short_multi_question_long_title(false);
+}
+
+#[test]
+fn short_overlay_320x540_multi_question_long_title_with_status() {
+    assert_short_multi_question_long_title(true);
+}
+
+#[test]
+fn wide_window_1280x800_keeps_folded_headers_pinned_without_outer_scroll() {
+    let size = (1280., 800.);
+    let mut window = RealFontWindow::open(size);
+    let caller = window.first_caller();
+    let body = json!({
+        "questions": [{
+            "name": "WideCheck",
+            "question": "Choose the deployment plan for the wide window test.",
+            "options": [
+                { "label": "Plan A", "description": "First long option description to ensure the question body scrolls internally on desktop sizes." },
+                { "label": "Plan B", "description": "Second long option description to ensure the question body scrolls internally on desktop sizes." },
+                { "label": "Plan C", "description": "Third long option description to ensure the question body scrolls internally on desktop sizes." },
+                { "label": "Plan D", "description": "Fourth long option description to ensure the question body scrolls internally on desktop sizes." }
+            ]
+        }]
+    });
+    let _asked = caller.ask(&body);
+    window.shows("inspector-waiting-dot");
+    window.key(Key::Character("j".into()), meta());
+    window.shows("inspector-pane");
+    window.shows("ask-panel");
+    window.draw();
+
+    {
+        let dom = window.runtime.dom();
+        let layout = window.runtime.computed().expect("layout");
+        let outer = dom.by_id("inspector-scroll").expect("inspector-scroll");
+        let outer_b = layout.nodes[outer.index()].bounds;
+        let extent = surface::scroll_extent(dom, layout, outer).expect("scroll extent");
+        assert!(
+            extent.1 <= outer_b.height + 0.5,
+            "wide window must not scroll outer column: extent={extent:?} bounds={outer_b:?}"
+        );
+        for id in [
+            "ask-question",
+            "ask-first",
+            "ask-own",
+            "ask-send",
+            "inspector-section-overview",
+            "inspector-section-messages",
+        ] {
+            let node = dom.by_id(id).unwrap_or_else(|| panic!("no {id}"));
+            assert_in_clip(&window, size, id, node);
+        }
+    }
+
+    // Focusing option 4 scrolls inner `ask-scroll` without moving folded headers.
+    window.key(Key::Character("4".into()), Modifiers::default());
+    assert_eq!(window.focused().as_deref(), Some("ask-option-3"));
+    let dom = window.runtime.dom();
+    let opt3 = dom.by_id("ask-option-3").expect("ask-option-3");
+    assert_in_clip(&window, size, "ask-option-3", opt3);
+    let overview = dom
+        .by_id("inspector-section-overview")
+        .expect("inspector-section-overview");
+    assert_in_clip(&window, size, "inspector-section-overview", overview);
 }
