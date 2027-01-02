@@ -1140,3 +1140,224 @@ fn hidden_tab_gets_queued_message_once_draft_is_cleared() {
         );
     }
 }
+
+/// Stand-in helper that optionally emits an OSC 7501 report or session file,
+/// waits until `STOP_FILE` appears, and then exits back to the parent shell.
+#[test]
+#[ignore = "helper run inside a tab"]
+fn stand_in_socket_target() {
+    let Ok(stop_file) = std::env::var("STOP_FILE") else {
+        return;
+    };
+    let ready_file = std::env::var("READY_FILE").expect("READY_FILE");
+    let report = std::env::var("REPORT").unwrap_or_default();
+    let session_file = std::env::var("SESSION_FILE").ok();
+    let mut created = None;
+    if let Some(dir) = session_file {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("sessions dir");
+        let pid = std::process::id();
+        let path = dir.join(format!("{pid}.json"));
+        let started_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_millis() as u64;
+        let body = json!({
+            "pid": pid,
+            "sessionId": format!("test-sess-{pid}"),
+            "startedAt": started_at,
+        });
+        std::fs::write(&path, body.to_string()).expect("session file");
+        created = Some(path);
+    }
+    if !report.is_empty() {
+        let screen = match report.as_str() {
+            "claude-code" => FakeClaude::default().screen(),
+            "antigravity" => FakeAgy::default().screen(),
+            "codex" => FakeCodex::default().screen(),
+            other => format!("\x1b[?2004h\x1b]7501;app={other}:state=idle\x07"),
+        };
+        let mut out = std::io::stdout();
+        let _ = out.write_all(screen.as_bytes());
+        let _ = out.flush();
+    } else {
+        let mut out = std::io::stdout();
+        let _ = out.write_all(b"\x1b[?2004hwaiting\r\n");
+        let _ = out.flush();
+    }
+    std::fs::write(&ready_file, b"ready").expect("ready file");
+    let stop_path = PathBuf::from(stop_file);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !stop_path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(path) = created {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[test]
+fn msg_send_delivers_nothing_to_shell_after_target_exits_while_held() {
+    empty_home();
+    let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+    let sessions_dir = home.join(".claude/sessions");
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("msg-send-held-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("root");
+    let folder = programs("msg-send-held", &["claude", "agy", "codex"]);
+
+    let cases = [
+        ("claude-unreported", "claude", "", true),
+        ("claude-reported", "claude", "claude-code", false),
+        ("agy-reported", "agy", "antigravity", false),
+        ("codex-reported", "codex", "codex", false),
+    ];
+
+    for (label, bin_name, report, use_session_file) in cases {
+        let case_dir = root.join(label);
+        std::fs::create_dir_all(&case_dir).expect("case dir");
+        let ready = case_dir.join("ready");
+        let stop = case_dir.join("stop");
+        let shell_ready = case_dir.join("shell_ready");
+        let shell_log = case_dir.join("shell.log");
+        let bin = folder.join(bin_name).display().to_string();
+        let script = format!(
+            "stty raw -echo; set -m; \
+             '{bin}' --exact stand_in_socket_target --ignored --nocapture; \
+             printf '\\033]133;A\\007$ \\033]133;B\\007'; \
+             echo ok > '{}'; \
+             exec /bin/cat > '{}'",
+            shell_ready.display(),
+            shell_log.display(),
+        );
+        let mut opts = sh(&script)
+            .env("READY_FILE", &ready)
+            .env("STOP_FILE", &stop)
+            .env("REPORT", report);
+        if use_session_file {
+            opts = opts.env("SESSION_FILE", &sessions_dir);
+        }
+
+        let mut app = App::with(label, Clipboard::memory(), |client| {
+            for options in [sh(ECHO), opts] {
+                let tab = SpawnSessionRequest::from_options("w".into(), options, false);
+                client.spawn_session(tab).expect("spawn");
+            }
+        });
+        let deadline = Instant::now() + PATIENCE;
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "{label}: target not ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !report.is_empty() {
+            let deadline = Instant::now() + PATIENCE;
+            while app
+                .direct
+                .program_status(1)
+                .ok()
+                .and_then(|s| s.status)
+                .is_none_or(|s| s.app.as_deref() != Some(report))
+            {
+                assert!(Instant::now() < deadline, "{label}: report not visible");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Give WindowTransport's reader thread time to mirror the live report
+            // without pumping the UI harness so the tab record stays Shell.
+            std::thread::sleep(Duration::from_millis(80));
+        }
+
+        let before = app.daemon.asked("snapshot", Some(1));
+        app.daemon.hold(&["snapshot"], Duration::from_secs(60));
+        let asked = ask(
+            &app,
+            "msg.send",
+            json!({"to": "1", "message": "echo SHOULD_NOT_RUN"}),
+        );
+        // Let the window handle msg.send and enqueue the message on tab_input.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.daemon.asked("snapshot", Some(1)) == before && Instant::now() < deadline {
+            app.harness.take_wake(Duration::from_millis(5));
+        }
+        // Exit the target back to the shell while input is held.
+        std::fs::write(&stop, b"1").expect("stop");
+        let deadline = Instant::now() + PATIENCE;
+        while !shell_ready.exists() {
+            assert!(Instant::now() < deadline, "{label}: shell not ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Give rustermd time to observe the shell prompt mark.
+        std::thread::sleep(Duration::from_millis(100));
+        app.daemon.release();
+
+        let sent = answer(&mut app, &asked).expect("answer");
+        let shell_bytes = std::fs::read(&shell_log).unwrap_or_default();
+        assert_eq!(
+            shell_bytes,
+            b"",
+            "{label}: shell received unexpected bytes: {:?}; reply={sent}",
+            String::from_utf8_lossy(&shell_bytes),
+        );
+        assert_eq!(
+            sent["deliveries"][0]["status"], "failed",
+            "{label}: expected failed delivery after target exit, got {sent}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn msg_send_reaches_shell_with_stale_agent_report() {
+    empty_home();
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("msg-send-stale-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("root");
+    let shell_log = root.join("shell.log");
+    let script = format!(
+        "stty raw -echo; \
+         printf '\\033]7501;app=codex:state=done\\007\\033]133;A\\007$ \\033]133;B\\007'; \
+         exec /bin/cat > '{}'",
+        shell_log.display(),
+    );
+    let mut app = App::with("stale-shell", Clipboard::memory(), |client| {
+        for options in [sh(ECHO), sh(&script)] {
+            let tab = SpawnSessionRequest::from_options("w".into(), options, false);
+            client.spawn_session(tab).expect("spawn");
+        }
+    });
+    let deadline = Instant::now() + PATIENCE;
+    while app
+        .direct
+        .program_status(1)
+        .ok()
+        .and_then(|s| s.status)
+        .is_none_or(|s| s.app.as_deref() != Some("codex"))
+    {
+        assert!(Instant::now() < deadline, "stale report not seen");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(80));
+
+    let asked = ask(&app, "msg.send", json!({"to": "1", "message": "hello shell"}));
+    let sent = answer(&mut app, &asked).expect("answer");
+    assert_eq!(sent["deliveries"][0]["status"], "delivered", "{sent}");
+
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let bytes = std::fs::read(&shell_log).unwrap_or_default();
+        if String::from_utf8_lossy(&bytes).contains("hello shell") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "shell never received message: {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

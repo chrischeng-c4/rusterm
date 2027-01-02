@@ -955,4 +955,65 @@ mod tests {
             "guarded deliver must not write after new turn during hold: {text:?}"
         );
     }
+
+    #[test]
+    fn ordinary_deliver_waits_behind_hold_input() {
+        let transport = cat_transport();
+        let (in_hold_tx, in_hold_rx) = mpsc::channel();
+        let (release_hold_tx, release_hold_rx) = mpsc::channel();
+        let hold_transport = transport.clone();
+        hold_transport.hold_input(Box::new(move |_| {
+            let _ = in_hold_tx.send(());
+            let _ = release_hold_rx.recv();
+        }));
+        in_hold_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let deliver_transport = transport.clone();
+        let handle = std::thread::spawn(move || {
+            let msg = Message {
+                text: "AFTER_HOLD".to_owned(),
+                paste: false,
+                call: crate::control::Call::default(),
+                came: Instant::now(),
+                whom: crate::deliver::For::Anyone,
+                met: crate::deliver::Met::default(),
+                guard: crate::deliver::TurnGuard::default(),
+            };
+            deliver_transport.deliver(msg)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let queued = transport
+                .held
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .queue
+                .as_ref()
+                .is_some_and(|q| !q.is_empty());
+            if queued {
+                break;
+            }
+            if handle.is_finished() {
+                let _ = release_hold_tx.send(());
+                let _ = handle.join();
+                transport.terminate();
+                transport.wait();
+                panic!("ordinary deliver bypassed hold_input");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "ordinary deliver never queued behind hold_input"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let _ = release_hold_tx.send(());
+        let answer = handle.join().unwrap();
+        assert_eq!(answer, Answer::Sent(crate::deliver::Draft::None));
+        wait_for_text(&transport, "AFTER_HOLD");
+        transport.terminate();
+        transport.wait();
+    }
 }

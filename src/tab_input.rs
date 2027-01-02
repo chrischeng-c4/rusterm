@@ -1519,7 +1519,7 @@ mod tests {
         assert_eq!(
             answer,
             Answer::Not {
-                why: deliver::Why::NoAnswer,
+                why: deliver::Why::Slow,
                 stashed: false,
             }
         );

@@ -602,7 +602,7 @@ fn review_small_failed_status_does_not_wedge_queue() {
 }
 
 #[test]
-fn review7_question_first_and_other_first_are_retryable() {
+fn review7_question_first_and_other_first_are_not_retryable() {
     let a = deliver::Answer::Not {
         why: deliver::Why::QuestionFirst,
         stashed: false,
@@ -611,8 +611,10 @@ fn review7_question_first_and_other_first_are_retryable() {
         why: deliver::Why::OtherFirst,
         stashed: false,
     };
-    assert!(is_retryable_delivery(a));
-    assert!(is_retryable_delivery(b));
+    assert!(!is_retryable_delivery(a));
+    assert!(!is_retryable_delivery(b));
+    assert!(is_unclear_delivery(a));
+    assert!(is_unclear_delivery(b));
 }
 
 #[test]
@@ -6568,7 +6570,6 @@ fn foreign_turn_before_first_enter_does_not_release_second_message() {
 }
 
 #[test]
-#[ignore = "exists on origin/main for ordinary messages; tracked for #560 part 2"]
 fn ordinary_idle_delivery_does_not_recheck_turn_in_window_560() {
     // Ordinary (non-background) idle delivery checks Idle outside tab_input;
     // Handover::new_normal has expected=None so may_write does not re-check.
