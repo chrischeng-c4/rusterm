@@ -319,7 +319,8 @@ a made-up home folder):
 Inside the sandbox of `agy`, `git` in a worktree, `gh`, `rusterm` and builds
 that download fail. The start text for `agy` ([start-hook.md](start-hook.md))
 tells the agent to run them outside of the sandbox from the start, in their
-plain form, and never to go around a refused permission.
+plain form, to keep reading and searching files inside of the sandbox, and never
+to go around a refused permission.
 
 **An open `agy` tab keeps the settings of its start.** Restart the tab to pick
 up newly added rules or a new shim folder. An `agy` typed directly by the user
