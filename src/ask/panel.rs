@@ -24,7 +24,7 @@ use crate::view::{control, gap, group, icon_button, pad, symbol, type_style, V};
 use crate::{Rusterm, Session, Shared, Ui};
 
 /// Minimum height of each vertical option row.
-const OPTION_MIN_HEIGHT: f32 = 42.;
+pub(crate) const OPTION_MIN_HEIGHT: f32 = 42.;
 /// Border width of `#ask-panel`.
 pub(crate) const PANEL_BORDER: f32 = 1.;
 /// Inner padding of `#ask-panel`.

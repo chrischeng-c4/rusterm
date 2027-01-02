@@ -898,6 +898,9 @@ fn auto_ask(app: &Rusterm, state: Shared, ui: &Ui) -> V {
 pub(crate) struct AskLayoutMetrics {
     /// Viewport height of `#inspector-scroll`.
     pub scroll_height: Option<f32>,
+    /// Window height at the moment `scroll_height` was measured, used to adjust
+    /// `scroll_height` immediately on the first frame after a resize.
+    pub scroll_window_h: Option<f32>,
     /// Height of `#ask-panel-top` (header, optional forward row/bar, step pills, stop bar).
     pub top_height: Option<f32>,
     /// Height of `#ask-panel-bottom` (buttons and shortcuts; absent during stop confirm).
@@ -912,6 +915,12 @@ pub(crate) struct AskLayoutMetrics {
     pub review_first_height: Option<f32>,
 }
 
+/// Minimum scrolling body height when clamping a long question/option inside a
+/// window that fits the card's fixed parts: one question line, the gap, and one
+/// minimum-height option row.
+const MIN_FLOOR_BODY_H: f32 =
+    20. + crate::ask::panel::BODY_PARTS_GAP + crate::ask::panel::OPTION_MIN_HEIGHT;
+
 /// Sizing mode computed for a pinned `Questions` section card from measured layout heights.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum PinnedCardLayout {
@@ -924,34 +933,57 @@ pub(crate) enum PinnedCardLayout {
 }
 
 /// Pure rule for sizing a pinned `Questions` card:
-/// 1. The card first gets what its fixed parts need plus the minimum body (`min_card_h`).
-/// 2. Only then are folded headings reserved below it.
-/// 3. When the window is too short for both, the outer column scrolls and every part stays reachable.
+/// 1. When the window fits the fixed parts, full prompt/first-item minimum, and every
+///    folded heading below, the card grows to fill the space above those headings.
+/// 2. When it fits fixed parts + full minimum but fewer folded headings, reserve only
+///    the folded headings that fit and let the outer column scroll for the rest.
+/// 3. When long question/option text exceeds the window but the fixed parts plus a
+///    minimal scrolling body still fit inside `avail_inner`, keep the card inside the
+///    window so all buttons stay visible while `ask-scroll` scrolls the long text.
+/// 4. When even fixed parts plus that minimal body cannot fit (e.g. a very short
+///    window with a 4-line title and step pills), reserve the full card minimum and
+///    let the outer column scroll so every part can be reached.
 pub(crate) fn compute_pinned_card_layout(
     scroll_height: f32,
-    min_card_h: f32,
-    min_body_h: f32,
+    fixed_h: f32,
+    raw_min_body_h: f32,
     below_count: usize,
     other_open: bool,
 ) -> PinnedCardLayout {
     let avail_inner = (scroll_height - SECTIONS_PAD).max(0.);
     let folded_h = below_count as f32 * process_page::FOLDED_SLOT_HEIGHT;
-    if !other_open && avail_inner >= min_card_h + folded_h {
+    let full_min_card_h = fixed_h + raw_min_body_h;
+    let floor_body_h = raw_min_body_h.min(MIN_FLOOR_BODY_H);
+    let room_for_body = avail_inner - fixed_h;
+    if !other_open && avail_inner >= full_min_card_h + folded_h {
         PinnedCardLayout::Grow {
-            min_card_h,
-            min_body_h,
+            min_card_h: full_min_card_h,
+            min_body_h: raw_min_body_h,
         }
-    } else if !other_open {
-        let remaining = (avail_inner - min_card_h).max(0.);
+    } else if !other_open && avail_inner >= full_min_card_h {
+        let remaining = avail_inner - full_min_card_h;
         let fit_folded =
             ((remaining / process_page::FOLDED_SLOT_HEIGHT).floor() as usize).min(below_count);
-        let card_h =
-            (avail_inner - fit_folded as f32 * process_page::FOLDED_SLOT_HEIGHT).max(min_card_h);
-        PinnedCardLayout::Fixed { card_h, min_body_h }
+        let card_h = (avail_inner - fit_folded as f32 * process_page::FOLDED_SLOT_HEIGHT)
+            .max(full_min_card_h);
+        PinnedCardLayout::Fixed {
+            card_h,
+            min_body_h: raw_min_body_h,
+        }
+    } else if other_open && avail_inner >= full_min_card_h {
+        PinnedCardLayout::Fixed {
+            card_h: full_min_card_h,
+            min_body_h: raw_min_body_h,
+        }
+    } else if room_for_body >= floor_body_h {
+        PinnedCardLayout::Fixed {
+            card_h: avail_inner,
+            min_body_h: room_for_body,
+        }
     } else {
         PinnedCardLayout::Fixed {
-            card_h: min_card_h,
-            min_body_h,
+            card_h: full_min_card_h,
+            min_body_h: raw_min_body_h,
         }
     }
 }
@@ -985,7 +1017,10 @@ pub(crate) fn geometry_changed(
             "ask-row-0" => m.review_first_height,
             _ => return None,
         };
-        Some(current.is_none_or(|prev| (prev - h.max(0.)).abs() > 0.25))
+        let win_changed = id == "inspector-scroll"
+            && m.scroll_window_h
+                .is_none_or(|prev| (prev - rusterm.window.1).abs() > 0.25);
+        Some(win_changed || current.is_none_or(|prev| (prev - h.max(0.)).abs() > 0.25))
     })?;
 
     if !should_update {
@@ -994,9 +1029,14 @@ pub(crate) fn geometry_changed(
 
     let mut changed = false;
     set_state.update(|rusterm| {
+        let win_h = rusterm.window.1;
         let m = &mut rusterm.ask_layout;
         changed = match id {
-            "inspector-scroll" => update_metric(&mut m.scroll_height, h),
+            "inspector-scroll" => {
+                let h_changed = update_metric(&mut m.scroll_height, h);
+                let w_changed = update_metric(&mut m.scroll_window_h, win_h);
+                h_changed || w_changed
+            }
             "ask-panel-top" => update_metric(&mut m.top_height, h),
             "ask-panel-bottom" => update_metric(&mut m.bottom_height, h),
             "ask-extras" => update_metric(&mut m.extras_height, h),
@@ -1022,8 +1062,12 @@ fn pinned_ask_layout(
         return PinnedCardLayout::Natural;
     };
     let m = &app.ask_layout;
-    let Some(scroll_h) = m.scroll_height else {
+    let Some(measured_scroll_h) = m.scroll_height else {
         return PinnedCardLayout::Natural;
+    };
+    let scroll_h = match m.scroll_window_h {
+        Some(prev_win_h) => (measured_scroll_h + (app.window.1 - prev_win_h)).max(0.),
+        None => measured_scroll_h,
     };
     let Some(top_h) = m.top_height else {
         return PinnedCardLayout::Natural;
@@ -1075,9 +1119,8 @@ fn pinned_ask_layout(
     let panel_gaps = crate::ask::panel::PANEL_GAP * if has_bottom { 2. } else { 1. };
     let panel_chrome =
         2. * crate::ask::panel::PANEL_BORDER + 2. * crate::ask::panel::PANEL_PAD + panel_gaps;
-    let min_card_h =
-        card_chrome + extras_reserve + panel_chrome + top_h.ceil() + bottom_h + min_body_h;
-    compute_pinned_card_layout(scroll_h, min_card_h, min_body_h, below_count, other_open)
+    let fixed_h = card_chrome + extras_reserve + panel_chrome + top_h.ceil() + bottom_h;
+    compute_pinned_card_layout(scroll_h, fixed_h, min_body_h, below_count, other_open)
 }
 
 /// The Questions section body inside the Inspector (`docs/inspector-questions.md`).
