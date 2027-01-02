@@ -2,8 +2,8 @@
 
 檔案：[trust-493.html](./trust-493.html)，圖片在 [pictures](./pictures/)（`493-*.png`）  
 對象：Rusterm 0.10.0  
-狀態：**第 2 版，擁有者已於 2027-01-02 核准**（version 2, approved by the owner）。核准的檔案是 commit `461ed86` 的 `trust-493.html`，SHA-256 `da7e34cc384077d402c6b3c6a0fd548cfefd845d6aef36d98c01bb865c140b3b`。  
-Folio：程式庫 **Rusterm Design 2027**，asset `design-rusterm-trust-493`，**v2 = 設計第 2 版（已核准）**，2027-01-02 放入，讀回後與上面的檔案相同。v1 是第 1 版草稿。檔案從 `../../assets/fonts` 載入三個字型，Folio 的檢視器改用系統字型顯示；準確的外觀以 `pictures/` 的圖片為準。
+狀態：**第 3 版，擁有者已於 2027-01-02 核准**（version 3, approved by the owner）。核准的檔案 SHA-256 是 `32f6fada9859dab32c5ed7215ecfdcbb54ddb6503d6d9495ecdf05e8a70ce966`。和第 2 版（commit `461ed86`）只差一句畫面文字：`You said no in Codex.` 改成 `Not trusted in Codex.`，三個代理都用同一句。  
+Folio：程式庫 **Rusterm Design 2027**，asset `design-rusterm-trust-493`，**v3 = 設計第 3 版（已核准）**，2027-01-02 放入，讀回後與上面的檔案相同。v2 是第 2 版，v1 是第 1 版草稿。檔案從 `../../assets/fonts` 載入三個字型，Folio 的檢視器改用系統字型顯示；準確的外觀以 `pictures/` 的圖片為準。
 
 擁有者在 2027-01-02 已同意：Rusterm 可以在 Claude Code 和 Codex 的設定各寫一筆主要資料夾；預設關閉、只限已信任過的專案、可以移除。這裡只決定畫面。產品畫面是英文，畫面外的說明是中文。
 
@@ -18,7 +18,7 @@ Folio：程式庫 **Rusterm Design 2027**，asset `design-rusterm-trust-493`，*
 
 1. 專案是一個 Git 儲存庫，用它的主要資料夾辨認，包含所有 worktree。不是 Git 的資料夾照舊由代理自己問。
 2. 從來沒信任過的專案，第一次仍由代理自己問。Rusterm 不代答，也不在提示裡輸入任何東西。
-3. 你在任何一個代理按過「不信任」，就不共用。只有你按 `Share` 才會改變。
+3. 某個代理有這個專案的紀錄，但沒有清楚寫著信任，就不共用，清單寫 `Not trusted in Codex.`（或 `Claude Code`、`agy`）。完全沒有紀錄的代理不算。只有你按 `Share` 才會改變。
 4. 只有資料夾信任。執行指令、讀寫檔案、登入和 hook 的確認都不變。
 5. Claude Code 和 Codex 各加一筆；`agy` 不留設定，每次啟動時才告訴它那一個資料夾。
 6. 只拿掉 Rusterm 自己加的，而且內容沒有被改過的項目。Codex 的設定由所有 Profile 共用，所以別的 Profile 還在用時先留著。
@@ -34,9 +34,9 @@ Folio：程式庫 **Rusterm Design 2027**，asset `design-rusterm-trust-493`，*
 
 ## 還沒證明的
 
-- 三個代理怎麼記住「不信任」，由量測 A 確認。如果某個代理看不出來，規則 3 對它做不到，會再回來問你。
-- `agy` 的 `--settings` 會不會蓋掉你的其他設定，也由量測 A 確認。會的話，`agy` 就維持自己問。
-- #493 的內文仍寫著「不改代理的全域設定」和「只限 Rusterm 開的 worktree」，和上面的決定不同。要改的文字另有草稿，同意後才改。
+- 三個代理怎麼記住「不信任」：**沒有量過**（2027-01-02 擁有者決定先不量）。所以規則 3 從嚴，畫面也不說「你按過不」。
+- 執行中的 Claude Code 會不會蓋掉 Rusterm 加進它狀態檔的項目：沒登入時量不出來，還不知道。
+- 已量過：`agy` 的 `--settings` 會整份取代 `trustedWorkspaces`，所以每次啟動要傳「使用者原本的清單加上這一個資料夾」。
 
 ## 狀態
 
