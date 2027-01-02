@@ -130,7 +130,7 @@ fn codex_hook_config(script_path: &str) -> io::Result<String> {
 const AGY_SANDBOX_NOTE: &str = concat!(
     "Inside the sandbox of `agy`, `git` in a worktree, `gh`, `",
     crate::names::cli!(),
-    "` and builds that download fail; run them outside of the sandbox from the start, in their plain form, and never go around a refused permission."
+    "` and builds that download fail; run them outside of the sandbox from the start, in their plain form, keep reading and searching files inside of the sandbox, and never go around a refused permission."
 );
 
 /// What the script prints for `agent`.
@@ -396,8 +396,10 @@ mod tests {
                         .unwrap();
                     assert!(text.starts_with(crate::cli::AGENT_BRIEF));
                     assert!(
-                        text.contains("outside of the sandbox"),
-                        "agy start text must explain sandbox failures: {text}"
+                        text.contains("outside of the sandbox")
+                            && text.contains("reading and searching files")
+                            && text.contains("inside of the sandbox"),
+                        "agy start text must explain sandbox failures and keeping reads/searches inside: {text}"
                     );
                     continue;
                 }
@@ -828,9 +830,13 @@ mod tests {
             "rusterm_new_worktree",
             "/rusterm:new-wt",
             "rusterm help wt",
+            "as commands of their own",
+            "without a pipe or a redirect",
+            "without a `cd` in front",
         ] {
             assert!(brief.contains(part), "{part} missing from AGENT_BRIEF");
         }
+        assert!(brief.len() <= 1500, "{} bytes", brief.len());
     }
 
     #[test]
