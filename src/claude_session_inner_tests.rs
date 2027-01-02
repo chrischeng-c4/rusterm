@@ -763,3 +763,84 @@ fn claude_attach_as_ancestor_keeps_attached_job_conversation() {
 
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn claude_attach_with_unreadable_args_keeps_saved_id() {
+    let root = scratch("attach-unreadable-args");
+    let dir = root.join("sessions");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(root.join("projects/-p")).unwrap();
+    fs::write(
+        dir.join("111.json"),
+        r#"{"sessionId":"bg-a","kind":"bg","jobId":"aaaa","startedAt":9}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("302.json"),
+        r#"{"sessionId":"inner","startedAt":200}"#,
+    )
+    .unwrap();
+    fs::write(root.join("projects/-p/bg-a.jsonl"), "{}").unwrap();
+    let folder = Folder::load(&dir);
+
+    // 1. Parent 301 is named "claude" with no session file and empty args (unreadable once):
+    // must return transient Unknown so the saved job id stays and the next pass retries.
+    let edges = vec![(300, 1), (301, 300), (302, 301), (111, 1)];
+    let children = Children::of(&edges);
+    let names = |pid: u32| match pid {
+        300 => Some(b"zsh".to_vec()),
+        301 => Some(b"claude".to_vec()),
+        _ => None,
+    };
+    let (det, stable_unknown) = detect_trees_for_scan_with_names(
+        &[300],
+        &folder,
+        &children,
+        |_| Vec::new(),
+        names,
+        &mut Transcripts::default(),
+    )
+    .and_then(|mut v| v.pop())
+    .unwrap();
+    assert_eq!(
+        det,
+        Detection::Unknown,
+        "claude ancestor with unreadable args may be claude attach"
+    );
+    assert!(
+        !stable_unknown,
+        "unreadable args should retry on the next pass"
+    );
+
+    // 2. Once args come back readable as `claude attach aaaa`, the attached job wins.
+    let recovered = detect_one_in(
+        &folder,
+        300,
+        edges,
+        &[(300, "zsh"), (301, "claude")],
+        &[(301, &["/x/bin/claude", "attach", "aaaa"])],
+    );
+    assert_eq!(found_id(&recovered), "bg-a");
+
+    // 3. Same when `exec claude` replaced shell PID 300 and args are unreadable once.
+    let exec_edges = vec![(300, 1), (302, 300), (111, 1)];
+    let exec_children = Children::of(&exec_edges);
+    let (exec_det, exec_stable) = detect_trees_for_scan_with_names(
+        &[300],
+        &folder,
+        &exec_children,
+        |_| Vec::new(),
+        |pid| (pid == 300).then(|| b"claude".to_vec()),
+        &mut Transcripts::default(),
+    )
+    .and_then(|mut v| v.pop())
+    .unwrap();
+    assert_eq!(
+        exec_det,
+        Detection::Unknown,
+        "exec claude with unreadable args may be exec claude attach"
+    );
+    assert!(!exec_stable);
+
+    fs::remove_dir_all(&root).unwrap();
+}
