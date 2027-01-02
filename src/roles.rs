@@ -747,6 +747,10 @@ fn is_safe_read_only_codex_prefix(tokens: &[String]) -> bool {
 }
 
 /// Builds the measured Claude Code read-only `--settings` JSON object (#515).
+///
+/// Includes the three measured read-only `gh` commands in both
+/// `sandbox.excludedCommands` and `permissions.allow` (`docs/agents.md`);
+/// `gh pr comment`, pipes, chained commands, and writes stay in the sandbox.
 pub fn claude_read_only_settings(
     worktree: &std::path::Path,
     control_socket: &std::path::Path,
@@ -757,19 +761,33 @@ pub fn claude_read_only_settings(
             "autoAllowBashIfSandboxed": true,
             "failIfUnavailable": true,
             "allowUnsandboxedCommands": false,
+            "excludedCommands": [
+                "gh pr view *",
+                "gh pr diff *",
+                "gh pr checks *",
+            ],
             "filesystem": {
                 "denyWrite": [worktree],
             },
             "network": {
                 "allowUnixSockets": [control_socket],
             },
-        }
+        },
+        "permissions": {
+            "allow": [
+                "Bash(gh pr view *)",
+                "Bash(gh pr diff *)",
+                "Bash(gh pr checks *)",
+            ],
+        },
     })
 }
 
 /// Merges optional `RUSTERM_CLAUDE_SETTINGS` JSON into the read-only sandbox
-/// settings. Read-only `sandbox` keys always win and cannot be weakened; if
-/// `base_json` is empty or invalid, returns `read_only` unchanged.
+/// settings. Read-only `sandbox` keys (including `excludedCommands`) always win
+/// and cannot be weakened; `permissions.allow` keeps existing entries and
+/// appends required read-only `gh` rules without duplicates. If `base_json` is
+/// empty or invalid, returns `read_only` unchanged.
 pub fn merge_claude_settings(base_json: &str, read_only: &Value) -> Value {
     let Ok(Value::Object(mut merged)) = serde_json::from_str::<Value>(base_json) else {
         return read_only.clone();
@@ -782,6 +800,27 @@ pub fn merge_claude_settings(base_json: &str, read_only: &Value) -> Value {
                 {
                     for (sk, sv) in ro_sandbox {
                         existing.insert(sk.clone(), sv.clone());
+                    }
+                    continue;
+                }
+            } else if key == "permissions" {
+                if let (Some(Value::Object(existing)), Some(ro_perms)) =
+                    (merged.get_mut("permissions"), ro_val.as_object())
+                {
+                    for (pk, pv) in ro_perms {
+                        if pk == "allow" {
+                            if let (Some(Value::Array(allow)), Some(ro_allow)) =
+                                (existing.get_mut("allow"), pv.as_array())
+                            {
+                                for item in ro_allow {
+                                    if !allow.iter().any(|x| x == item) {
+                                        allow.push(item.clone());
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        existing.insert(pk.clone(), pv.clone());
                     }
                     continue;
                 }

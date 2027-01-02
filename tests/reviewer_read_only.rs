@@ -139,6 +139,7 @@ impl MockApp {
             while !sp.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let mut line = String::new();
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let _ = BufReader::new(&stream).read_line(&mut line);
@@ -538,6 +539,7 @@ fn wt_new_reviewer_claude_launches_read_only_and_merges_settings() {
     ));
     app.state.lock().unwrap().tab_env = tab_env;
     let out = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .alone()
         .args([
             "wt",
             "new",
@@ -550,7 +552,6 @@ fn wt_new_reviewer_claude_launches_read_only_and_merges_settings() {
             "Review branch changes.",
             "--json",
         ])
-        .alone()
         .current_dir(&w.repo)
         .env("HOME", &w.home)
         .env("PATH", w.path_env())
