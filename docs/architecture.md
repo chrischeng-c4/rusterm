@@ -58,4 +58,4 @@ Channel identity (`rusterm` or `rusterm-preview`) comes from the resolved execut
 - See [README.md](README.md) for the full documentation index and reading path.
 - See [control-plane.md](control-plane.md) for the control socket RPC and MCP reference.
 - See [window-and-rustermd.md](window-and-rustermd.md) for the non-blocking window/daemon design.
-- Planned deep dives: `docs/lifecycle-and-state.md` (planned, #523), `docs/status-and-messaging.md` (planned, #524), `docs/storage.md` (planned, #525), `docs/security.md` (planned, #526), `docs/performance-and-troubleshooting.md` (planned, #527).
+- Planned deep dives: `docs/lifecycle-and-state.md` (planned, #523), `docs/status-and-messaging.md` (planned, #524), [storage.md](storage.md) (#525), `docs/security.md` (planned, #526), `docs/performance-and-troubleshooting.md` (planned, #527).
