@@ -260,6 +260,10 @@ pub struct InProcessTransport {
     last_keys: Arc<Mutex<crate::last_keys::LastKeys>>,
     /// The input behind a [`SessionTransport::hold_input`] that goes on.
     held: Arc<Mutex<Option<VecDeque<Later>>>>,
+    #[cfg(test)]
+    before_in_turn_runs: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    #[cfg(test)]
+    hold_spawn_hook: Arc<Mutex<Option<Box<dyn FnOnce() -> io::Result<()> + Send>>>>,
 }
 
 type Later = Box<dyn FnOnce(&InProcessTransport) -> io::Result<()> + Send>;
@@ -277,6 +281,10 @@ impl InProcessTransport {
             half_written: Arc::default(),
             last_keys: Arc::default(),
             held: Arc::default(),
+            #[cfg(test)]
+            before_in_turn_runs: Arc::default(),
+            #[cfg(test)]
+            hold_spawn_hook: Arc::default(),
         }
     }
 
@@ -300,6 +308,15 @@ impl InProcessTransport {
                 held.push_back(later);
                 return Ok(());
             }
+        }
+        #[cfg(test)]
+        if let Some(gate) = self
+            .before_in_turn_runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            gate();
         }
         later(self)
     }
@@ -579,7 +596,20 @@ impl SessionTransport for InProcessTransport {
             let _ = next(&to);
         };
         let thread = std::thread::Builder::new().name("rusterm-held-input".into());
-        if thread.spawn(run).is_err() {
+        #[cfg(test)]
+        let spawned = if let Some(hook) = self
+            .hold_spawn_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            hook()
+        } else {
+            thread.spawn(run).map(|_| ())
+        };
+        #[cfg(not(test))]
+        let spawned = thread.spawn(run).map(|_| ());
+        if spawned.is_err() {
             *self.held.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
     }
@@ -615,5 +645,137 @@ impl SessionTransport for InProcessTransport {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::home::Alone;
+    use crate::terminal::SpawnOptions;
+    use std::sync::mpsc;
+
+    fn cat_transport() -> InProcessTransport {
+        let mut opts = SpawnOptions::new("/bin/sh", "/tmp").args([
+            "-c",
+            "stty raw -echo; printf '\\033[?2004h'; exec cat -v",
+        ]);
+        opts.alone();
+        let term = Terminal::spawn(opts, || {}).unwrap();
+        let transport = InProcessTransport::new(term);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !transport.terminal().bracketed_paste_enabled() {
+            assert!(Instant::now() < deadline, "bracketed paste never turned on");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        transport
+    }
+
+    fn wait_for_text(transport: &InProcessTransport, needle: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = transport.tail_lines(20).join("");
+            if text.contains(needle) {
+                return text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {needle:?}; saw {text:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn in_turn_write_paused_after_queue_check_finishes_before_hold_starts() {
+        let transport = cat_transport();
+        let (at_gate_tx, at_gate_rx) = mpsc::channel();
+        let (release_write_tx, release_write_rx) = mpsc::channel();
+        *transport
+            .before_in_turn_runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move || {
+            let _ = at_gate_tx.send(());
+            let _ = release_write_rx.recv();
+        }));
+
+        let writer_transport = transport.clone();
+        let writer = std::thread::spawn(move || writer_transport.write_user(b"k"));
+        at_gate_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("write passed queue check and paused at gate");
+
+        let (hold_started_tx, hold_started_rx) = mpsc::channel();
+        let (release_enter_tx, release_enter_rx) = mpsc::channel();
+        let hold_transport = transport.clone();
+        transport.hold_input(Box::new(move |_| {
+            let _ = hold_started_tx.send(());
+            hold_transport.send_control_input("line", false).unwrap();
+            let _ = release_enter_rx.recv();
+            hold_transport.send_control_input("", true).unwrap();
+        }));
+
+        let started_early = hold_started_rx
+            .recv_timeout(Duration::from_millis(150))
+            .is_ok();
+        let _ = release_write_tx.send(());
+        writer.join().unwrap().unwrap();
+        if !started_early {
+            hold_started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("hold starts after paused write finishes");
+        }
+        let _ = release_enter_tx.send(());
+
+        let text = wait_for_text(&transport, "^M");
+        transport.terminate();
+        transport.wait();
+        assert!(
+            !started_early,
+            "hold started while a write admitted before it was still running; output: {text:?}"
+        );
+        assert!(
+            text.contains("k^[[200~line^[[201~^M"),
+            "expected paused write k before paste and Enter; got {text:?}"
+        );
+    }
+
+    #[test]
+    fn failed_hold_spawn_writes_acknowledged_keys_in_order() {
+        let transport = cat_transport();
+        let (in_spawn_tx, in_spawn_rx) = mpsc::channel();
+        let (release_spawn_tx, release_spawn_rx) = mpsc::channel();
+        *transport
+            .hold_spawn_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move || {
+            let _ = in_spawn_tx.send(());
+            let _ = release_spawn_rx.recv();
+            Err(io::Error::other("no thread"))
+        }));
+
+        let hold_transport = transport.clone();
+        let write_h = transport.clone();
+        let caller = std::thread::spawn(move || {
+            hold_transport.hold_input(Box::new(move |_| {
+                write_h.terminal().write(b"H").unwrap();
+            }));
+        });
+
+        in_spawn_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("spawn hook entered with hold queued");
+        assert!(transport.write_user(b"a").is_ok());
+        assert!(transport.write_user(b"b").is_ok());
+        let _ = release_spawn_tx.send(());
+        caller.join().unwrap();
+
+        let text = wait_for_text(&transport, "b");
+        transport.terminate();
+        transport.wait();
+        assert!(
+            text.contains("Hab"),
+            "expected hold and acknowledged keys in order (Hab); got {text:?}"
+        );
     }
 }
