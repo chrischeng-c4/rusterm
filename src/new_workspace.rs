@@ -172,8 +172,9 @@ pub(crate) struct Form {
     /// The name that the folder of the text `rows_for` gives.
     default_name: String,
     /// `None` when creating a new workspace, `Some(index)` when editing an
-    /// existing workspace's settings.
-    pub editing: Option<usize>,
+    /// The stable key of the workspace being edited (`ws.key.number()`), or
+    /// `None` when creating a new workspace.
+    pub editing: Option<u64>,
     pub folder: String,
     /// The name, once the user has edited it (or pre-filled in Edit mode).
     pub name: Option<String>,
@@ -205,7 +206,7 @@ impl Form {
 
     /// Opens the dialog pre-filled for editing an existing workspace.
     pub fn for_edit(
-        index: usize,
+        workspace_key: u64,
         folder: String,
         name: String,
         layout: WorktreeLayout,
@@ -213,7 +214,7 @@ impl Form {
     ) -> Self {
         Self {
             layout: Some(layout),
-            editing: Some(index),
+            editing: Some(workspace_key),
             folder,
             name: Some(name),
             return_focus_to,

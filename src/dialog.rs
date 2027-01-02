@@ -211,7 +211,15 @@ pub(crate) fn workspace_dialog(
 
     let home = ui.as_ref().and_then(|sessions| sessions.home());
     let name = state.0.with(|rusterm| {
-        let editing = form.editing.map(|wi| (rusterm.profile_index, wi));
+        let editing = form
+            .editing
+            .and_then(|key| {
+                rusterm
+                    .workspaces
+                    .iter()
+                    .position(|ws| ws.key.number() == key)
+            })
+            .map(|wi| (rusterm.profile_index, wi));
         let taken = crate::unique_names::taken_workspaces(rusterm, rusterm.profile_index, editing);
         form.name_shown(home, &taken)
     });
@@ -302,7 +310,13 @@ pub(crate) fn workspace_dialog(
             choices,
         ],
     ));
-    if let Some(ws_idx) = form.editing {
+    if let Some(ws_key) = form.editing {
+        let ws_idx = state.0.with(|rusterm| {
+            rusterm
+                .workspaces
+                .iter()
+                .position(|ws| ws.key.number() == ws_key)
+        })?;
         let checkout = form.checkout.as_deref();
         if let Some(preview) = checkout.and_then(|repo| worktree_preview(repo, form.layout())) {
             extra.push(mono(

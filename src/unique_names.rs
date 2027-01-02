@@ -139,7 +139,12 @@ pub(crate) fn decide_workspace_given(
 /// [`WORKSPACE_LIMIT`], and appends `-2`, `-3`, ... when taken.
 pub(crate) fn decide_workspace_auto(taken: &[TakenWorkspace], wished: &str) -> String {
     let cleaned = clean_auto(wished);
-    let base = crate::start_claude::cut(&cleaned, WORKSPACE_LIMIT);
+    let cut_base = crate::start_claude::cut(&cleaned, WORKSPACE_LIMIT).trim();
+    let base = if cut_base.is_empty() {
+        "home"
+    } else {
+        cut_base
+    };
     let is_taken = |candidate: &str| {
         let key = compare_key(candidate);
         taken
@@ -151,8 +156,13 @@ pub(crate) fn decide_workspace_auto(taken: &[TakenWorkspace], wished: &str) -> S
     }
     for n in 2u64.. {
         let suffix = format!("-{n}");
-        let stem = crate::start_claude::cut(base, WORKSPACE_LIMIT.saturating_sub(suffix.len()));
-        let candidate = format!("{stem}{suffix}");
+        let stem =
+            crate::start_claude::cut(base, WORKSPACE_LIMIT.saturating_sub(suffix.len())).trim_end();
+        let candidate = if stem.is_empty() {
+            format!("home{suffix}")
+        } else {
+            format!("{stem}{suffix}")
+        };
         if !is_taken(&candidate) {
             return candidate;
         }
@@ -163,10 +173,15 @@ pub(crate) fn decide_workspace_auto(taken: &[TakenWorkspace], wished: &str) -> S
 /// Matches a daemon session's `info.workspace` against the workspaces of one
 /// profile when no list has the session (`attach_unlisted`).
 ///
-/// Cleans `:` to `-`, then checks:
+/// Checks exact match against the original `raw_workspace` first so `a:b`
+/// stays attached to `a:b` instead of being diverted to `a-b` before repair.
+/// Otherwise cleans `:` to `-` and checks:
 /// 1. Exact or case/invisible-insensitive match against `cleaned`.
-/// 2. Otherwise, the **only** workspace in `list` named `<cleaned>-<digits>`.
+/// 2. The **only** workspace in `list` named `<cleaned>-<digits>`.
 pub(crate) fn match_unlisted_workspace(list: &[Workspace], raw_workspace: &str) -> Option<usize> {
+    if let Some(pos) = list.iter().position(|w| w.name == raw_workspace) {
+        return Some(pos);
+    }
     let cleaned = clean_auto(raw_workspace);
     let key = compare_key(&cleaned);
     if let Some(pos) = list.iter().position(|w| w.name == cleaned) {
@@ -348,14 +363,20 @@ fn set_aside_corrupt(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Reads `names-changed.json`. Returns `(file_data, was_corrupt)`.
-fn load_changed_file(path: &Path) -> (NamesChangedFile, bool) {
-    let Ok(bytes) = fs::read(path) else {
-        return (NamesChangedFile::default(), false);
+/// Reads `names-changed.json`. Only `NotFound` means "no list"; any other read
+/// error is returned so an unreadable file is never overwritten. Returns
+/// `Ok((file_data, was_corrupt))`.
+fn load_changed_file(path: &Path) -> io::Result<(NamesChangedFile, bool)> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok((NamesChangedFile::default(), false));
+        }
+        Err(err) => return Err(err),
     };
     match serde_json::from_slice::<NamesChangedFile>(&bytes) {
-        Ok(parsed) if parsed.version == CHANGED_VERSION => (parsed, false),
-        _ => (NamesChangedFile::default(), true),
+        Ok(parsed) if parsed.version == CHANGED_VERSION => Ok((parsed, false)),
+        _ => Ok((NamesChangedFile::default(), true)),
     }
 }
 
@@ -443,7 +464,13 @@ fn apply_first_start_repair_with(
         return Ok(repairs.into_iter().map(|(_, c)| c).collect());
     };
     let changed_path = names_changed_path(file);
-    let (mut existing, corrupt) = load_changed_file(&changed_path);
+    let (mut existing, corrupt) = match load_changed_file(&changed_path) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            eprintln!("{CLI}: cannot read {CHANGED_FILE}, keeping old names: {err}");
+            return Err(err.to_string());
+        }
+    };
     let has_pending = existing.changes.iter().any(|c| c.pending);
 
     if repairs.is_empty() && !has_pending {
@@ -718,7 +745,7 @@ mod tests {
 
             let names: Vec<&str> = app2.workspaces.iter().map(|w| w.name.as_str()).collect();
             assert_eq!(names, vec!["dup", "dup-2"], "after {stop_at}");
-            let (changed, corrupt) = load_changed_file(&names_changed_path(&file));
+            let (changed, corrupt) = load_changed_file(&names_changed_path(&file)).unwrap();
             assert!(!corrupt, "after {stop_at}");
             assert_eq!(changed.changes.len(), 1, "after {stop_at}: {changed:?}");
             assert!(!changed.changes[0].pending, "after {stop_at}");
@@ -877,7 +904,7 @@ mod tests {
         apply_first_start_repair(&mut app, Some(&file), Some(&saver));
         drop(saver);
 
-        let (changed, corrupt) = load_changed_file(&names_changed_path(&file));
+        let (changed, corrupt) = load_changed_file(&names_changed_path(&file)).unwrap();
         assert!(!corrupt);
         // Stale `dup -> dup-2` dropped; real `real -> real-2` cleared; tab left pending.
         assert_eq!(changed.changes.len(), 2, "{changed:?}");
@@ -930,7 +957,7 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         };
         assert_eq!(disk_during.workspaces[1].name, "dup");
-        let (list_during, _) = load_changed_file(&names_changed_path(&file));
+        let (list_during, _) = load_changed_file(&names_changed_path(&file)).unwrap();
         assert_eq!(list_during.changes.len(), 1);
         assert!(list_during.changes[0].pending);
 
@@ -944,7 +971,7 @@ mod tests {
         assert_eq!(disk_after.workspaces[0].name, "dup");
         assert_eq!(disk_after.workspaces[1].name, "dup-2");
         // Window in memory still had old names; list still has pending: true.
-        let (list_after, _) = load_changed_file(&names_changed_path(&file));
+        let (list_after, _) = load_changed_file(&names_changed_path(&file)).unwrap();
         assert_eq!(list_after.changes.len(), 1);
         assert!(list_after.changes[0].pending);
 
@@ -954,8 +981,110 @@ mod tests {
         let saver2 = Saver::new(file.clone(), Some(disk_after)).unwrap();
         apply_first_start_repair(&mut app2, Some(&file), Some(&saver2));
         drop(saver2);
-        let (list_final, _) = load_changed_file(&names_changed_path(&file));
+        let (list_final, _) = load_changed_file(&names_changed_path(&file)).unwrap();
         assert_eq!(list_final.changes.len(), 1);
         assert!(!list_final.changes[0].pending);
+    }
+
+    #[test]
+    fn match_unlisted_workspace_prefers_exact_original_name_with_colon() {
+        let list = vec![ws("a:b"), ws("a-b")];
+        assert_eq!(match_unlisted_workspace(&list, "a:b"), Some(0));
+        assert_eq!(match_unlisted_workspace(&list, "a-b"), Some(1));
+    }
+
+    #[test]
+    fn auto_name_trims_after_cut_before_checking_taken() {
+        let base = "a".repeat(60);
+        let existing = vec![taken(&base, "Default", true, false)];
+        let wished = format!("{base}     z");
+        let got = decide_workspace_auto(&existing, &wished);
+        assert_eq!(got.trim(), got);
+        assert_ne!(
+            got.trim(),
+            base,
+            "trimmed result collided with existing workspace: {got:?}"
+        );
+        assert_eq!(got, format!("{base}-2"));
+
+        // Also when cutting for the `-2` suffix leaves trailing whitespace.
+        let stem58 = "b".repeat(58);
+        let spaced = format!("{stem58}    cccccc");
+        let first = decide_workspace_auto(&[], &spaced);
+        assert_eq!(first.trim(), first);
+        let got2 = decide_workspace_auto(&[taken(&first, "Default", true, false)], &spaced);
+        assert_eq!(got2.trim(), got2);
+        assert!(
+            !got2.ends_with(" -2"),
+            "unexpected space before suffix: {got2:?}"
+        );
+        assert!(got2.len() <= WORKSPACE_LIMIT);
+    }
+
+    #[test]
+    fn unreadable_names_changed_keeps_file_and_renames_nothing() {
+        let dir = Dir::new("unreadable-list");
+        let file = dir.0.join("workspaces.json");
+        let mut app = Rusterm::new(vec![ws("dup"), ws("dup")]);
+        store::write(&file, &app.saved()).unwrap();
+        let saver = Saver::new(file.clone(), Some(app.saved())).unwrap();
+
+        // A directory at `names-changed.json` yields a non-NotFound read error
+        // reliably across users (even root).
+        let changed_path = names_changed_path(&file);
+        fs::create_dir(&changed_path).unwrap();
+
+        let res = apply_first_start_repair_with(
+            &mut app,
+            Some(&file),
+            Some(&saver),
+            FLUSH_TIMEOUT,
+            |_| Ok(()),
+        );
+        assert!(res.is_err(), "expected read error to fail repair");
+        assert!(
+            res.unwrap_err().contains("directory") || changed_path.is_dir(),
+            "must fail while reading, before touching names-changed.json"
+        );
+        let names: Vec<&str> = app.workspaces.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, vec!["dup", "dup"]);
+        assert!(changed_path.is_dir(), "existing entry must be left alone");
+        assert!(
+            !dir.0.join("names-changed.json.bad").exists(),
+            "read error must not be treated as corrupt"
+        );
+        // Also verify `load_changed_file` returns Err (not Ok((default, false))).
+        let load_err = load_changed_file(&changed_path).expect_err("must return Err");
+        assert_ne!(load_err.kind(), io::ErrorKind::NotFound);
+
+        // And with an unreadable regular file (mode 0000) for non-root users,
+        // the file bytes stay untouched and no repair happens.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // SAFETY: `geteuid` has no preconditions.
+            if unsafe { libc::geteuid() } != 0 {
+                fs::remove_dir(&changed_path).unwrap();
+                let original = b"{\"version\":1,\"changes\":[{\"kind\":\"workspace\",\"profile\":\"Default\",\"old\":\"x\",\"new\":\"x-2\",\"why\":\"taken\"}]}";
+                fs::write(&changed_path, original).unwrap();
+                fs::set_permissions(&changed_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+                let res2 = apply_first_start_repair_with(
+                    &mut app,
+                    Some(&file),
+                    Some(&saver),
+                    FLUSH_TIMEOUT,
+                    |_| Ok(()),
+                );
+                assert!(res2.is_err(), "expected PermissionDenied to fail repair");
+                let names2: Vec<&str> = app.workspaces.iter().map(|w| w.name.as_str()).collect();
+                assert_eq!(names2, vec!["dup", "dup"]);
+                assert!(!dir.0.join("names-changed.json.bad").exists());
+
+                fs::set_permissions(&changed_path, fs::Permissions::from_mode(0o600)).unwrap();
+                assert_eq!(fs::read(&changed_path).unwrap(), original);
+            }
+        }
+        drop(saver);
     }
 }

@@ -2328,7 +2328,7 @@ impl Rusterm {
         if self
             .form
             .as_ref()
-            .is_some_and(|form| form.editing.is_some())
+            .is_some_and(|form| form.editing == Some(workspace.key.number()))
         {
             self.form = None;
         }
@@ -5035,6 +5035,7 @@ pub(crate) fn open_workspace_settings_for(
                 }
             };
             let name = workspace.name.clone();
+            let ws_key = workspace.key.number();
             let layout = workspace.worktree_layout;
             own_folder.clone_from(&workspace.folder);
             let return_focus_to = rusterm
@@ -5046,7 +5047,13 @@ pub(crate) fn open_workspace_settings_for(
             rusterm.tab_menu = None;
             rusterm.workspace_menu = None;
             rusterm.workspace_sort_menu = false;
-            rusterm.form = Some(Form::for_edit(index, folder, name, layout, return_focus_to));
+            rusterm.form = Some(Form::for_edit(
+                ws_key,
+                folder,
+                name,
+                layout,
+                return_focus_to,
+            ));
         });
         if let (Some(sessions), Some(text)) = (&ui, initial) {
             sessions.list(text);
@@ -5177,9 +5184,14 @@ fn submit_workspace((state, set_state): Shared, ui: &Ui) {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)?;
-                    let editing = form.editing.map(|wi| (rusterm.profile_index, wi));
-                    let current = form
-                        .editing
+                    let editing_idx = form.editing.and_then(|key| {
+                        rusterm
+                            .workspaces
+                            .iter()
+                            .position(|ws| ws.key.number() == key)
+                    });
+                    let editing = editing_idx.map(|wi| (rusterm.profile_index, wi));
+                    let current = editing_idx
                         .and_then(|wi| rusterm.workspaces.get(wi))
                         .map(|ws| ws.name.clone());
                     Some((raw, editing, current))
@@ -5210,16 +5222,24 @@ fn submit_workspace((state, set_state): Shared, ui: &Ui) {
             let home = std::env::var_os("HOME").map(PathBuf::from);
             let check = state.with(|rusterm| {
                 let form = rusterm.form.as_ref()?;
-                let index = form.editing?;
-                Some((index, form.folder.clone()))
+                let ws_key = form.editing?;
+                Some((ws_key, form.folder.clone()))
             });
-            let Some((index, text)) = check else {
+            let Some((ws_key, text)) = check else {
                 return;
             };
             match new_workspace::usable(&text, home.as_deref()) {
                 Ok(folder) => {
                     let default_name = discover::real_name(&folder);
                     set_state.update(|rusterm| {
+                        let Some(index) = rusterm
+                            .workspaces
+                            .iter()
+                            .position(|ws| ws.key.number() == ws_key)
+                        else {
+                            rusterm.form = None;
+                            return;
+                        };
                         let Some((current_name, raw_name)) = rusterm.form.as_ref().and_then(|f| {
                             let cur = rusterm.workspaces.get(index)?.name.clone();
                             let raw = f
@@ -5307,10 +5327,10 @@ fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answ
             match folder {
                 Ok((folder, start)) => match editing {
                     None => create_workspace((state, set_state), sessions, &folder, &start),
-                    Some(index) => save_workspace_settings(
+                    Some(ws_key) => save_workspace_settings(
                         (state, set_state),
                         sessions,
-                        index,
+                        ws_key,
                         &folder,
                         &start.name,
                     ),
@@ -5327,9 +5347,9 @@ fn take_answer((state, set_state): Shared, sessions: &Rc<Sessions>, answer: Answ
             let Some(form) = &mut rusterm.form else {
                 return;
             };
-            let editing = form.editing.and_then(|index| {
+            let editing = form.editing.and_then(|key| {
                 let profile = &rusterm.profiles[rusterm.profile_index];
-                profile.workspaces.get(index)
+                profile.workspaces.iter().find(|ws| ws.key.number() == key)
             });
             if editing.is_some_and(|ws| ws.folder.as_ref() == Some(&folder)) {
                 form.checkout = Some(main);
@@ -5404,16 +5424,27 @@ fn create_workspace(
 
 /// Updates an existing workspace's folder and name without disturbing running
 /// tabs, closes the dialog, and returns keyboard focus to the terminal.
+/// Looks up the workspace by its stable `workspace_key` so background sorting
+/// or creation cannot redirect the save onto a different workspace; if the
+/// workspace is gone, closes the dialog and saves nothing.
 fn save_workspace_settings(
     (_, set_state): Shared,
     sessions: &Rc<Sessions>,
-    index: usize,
+    workspace_key: u64,
     folder: &Path,
     default_name: &str,
 ) {
     let mut shown = None;
     let mut saved_ok = false;
     set_state.update(|rusterm| {
+        let Some(index) = rusterm
+            .workspaces
+            .iter()
+            .position(|ws| ws.key.number() == workspace_key)
+        else {
+            rusterm.form = None;
+            return;
+        };
         let Some((current_name, raw_name)) = rusterm.form.as_ref().and_then(|form| {
             let current = rusterm.workspaces.get(index)?.name.clone();
             let raw = form
@@ -7976,10 +8007,12 @@ fn caller_session_workspace_index(rusterm: &Rusterm, params: &serde_json::Value)
 }
 
 /// Resolves the target workspace for a request that may carry
-/// `workspace_from_env = true` (set by the CLI when the workspace came from
+/// `workspace_from_env = true` (set by the CLI/MCP when the workspace came from
 /// `RUSTERM_WORKSPACE` rather than an explicit flag). When true and `_caller`
 /// points to a tab in this window, uses the workspace currently holding that
-/// tab so renamed workspaces keep working for running tabs (`#561`).
+/// tab so renamed workspaces keep working for running tabs (`#561`). If
+/// `_caller` is present but the tab is no longer in this window, fails instead
+/// of falling back to the stale environment name.
 fn resolve_request_workspace_index(
     rusterm: &Rusterm,
     params: &serde_json::Value,
@@ -7989,6 +8022,11 @@ fn resolve_request_workspace_index(
         .and_then(serde_json::Value::as_bool)
         == Some(true)
     {
+        if params.get("_caller").is_some() {
+            return caller_session_workspace_index(rusterm, params).ok_or_else(|| {
+                "calling tab not found; cannot determine its current workspace".to_owned()
+            });
+        }
         if let Some(ws_idx) = caller_session_workspace_index(rusterm, params) {
             return Ok(ws_idx);
         }

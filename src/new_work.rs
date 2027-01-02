@@ -960,21 +960,30 @@ pub(crate) fn start(
         params
     };
     let workspaces = ask(&env.socket, "workspace.list", pin(json!({})), patience)?;
-    let caller_ws = if request.workspace_from_env
-        && crate::is_tab_owner(&env.socket, crate::names::var!("TAB_SOCKET"))
-    {
-        std::env::var(crate::names::var!("SESSION_ID"))
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .and_then(|sid| {
-                let tabs = ask(&env.socket, "tab.list", pin(json!({})), patience).ok()?;
-                tabs["tabs"].as_array().and_then(|arr| {
-                    arr.iter()
-                        .find(|t| t["session_id"].as_u64() == Some(sid))
-                        .and_then(|t| t["workspace"].as_str())
-                        .map(str::to_owned)
-                })
+    let tab_owned = crate::is_tab_owner(&env.socket, crate::names::var!("TAB_SOCKET"));
+    let from_caller = request.workspace_from_env && tab_owned;
+    let caller_ws = if from_caller {
+        let sid_raw = std::env::var(crate::names::var!("SESSION_ID")).map_err(|_| {
+            "cannot verify calling tab workspace: missing RUSTERM_SESSION_ID".to_owned()
+        })?;
+        let sid = sid_raw.parse::<u64>().map_err(|_| {
+            format!("cannot verify calling tab workspace: invalid RUSTERM_SESSION_ID {sid_raw:?}")
+        })?;
+        let tabs = ask(&env.socket, "tab.list", pin(json!({})), patience).map_err(|failed| {
+            failed.explained(|why| format!("cannot verify calling tab #{sid} workspace: {why}"))
+        })?;
+        let ws_name = tabs["tabs"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|t| t["session_id"].as_u64() == Some(sid))
+                    .and_then(|t| t["workspace"].as_str())
+                    .filter(|s| !s.is_empty())
             })
+            .ok_or_else(|| {
+                format!("cannot verify calling tab #{sid} workspace: tab not found in tab.list")
+            })?;
+        Some(ws_name.to_owned())
     } else {
         None
     };
@@ -1026,6 +1035,9 @@ pub(crate) fn start(
             json!({"workspace": workspace.selector, "cwd": worktree, "cmd": line,
             "session_name": session_name}),
         );
+        if from_caller {
+            params["workspace_from_env"] = json!(true);
+        }
         if request.background {
             params["focus"] = json!(false);
         }

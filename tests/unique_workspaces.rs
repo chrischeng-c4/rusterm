@@ -1029,3 +1029,368 @@ fn running_tab_tab_open_wt_new_and_ws_update_across_profiles_and_after_first_sta
     );
     assert_eq!(wt_out["workspace"], "work-new");
 }
+
+#[test]
+fn mcp_tools_use_workspace_from_env_after_rename() {
+    let dir = Scratch::new("uw-mcp-env");
+    let f_repo = dir.folder("repo");
+    let f_other = dir.folder("other");
+    let f_extra = dir.folder("extra");
+
+    // Initialize a minimal git repo for `rusterm_new_worktree`.
+    let git_ok = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&f_repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &dir.0)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git_ok(&["init", "-b", "main"]);
+    fs::write(f_repo.join("README.md"), "probe\n").unwrap();
+    git_ok(&["add", "README.md"]);
+    git_ok(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "init",
+    ]);
+
+    let bin_dir = dir.folder("bin");
+    let fake_agy = bin_dir.join("agy");
+    fs::write(
+        &fake_agy,
+        "#!/bin/sh\nprintf '\\033]7501;app=agy:state=idle\\007'\nexec /bin/cat\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_agy).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_agy, perms).unwrap();
+    let path_env = format!(
+        "{}:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin",
+        bin_dir.display()
+    );
+    let mut shell_opts = SpawnOptions::new("/bin/sh", "/")
+        .args(["-c", "exec /bin/sh"])
+        .env("PATH", &path_env);
+    shell_opts.alone();
+
+    let mut win = ControlWin::open_with_shell("uw-mcp-env", None, shell_opts);
+    let w_api = win.rpc(
+        "workspace.create",
+        json!({ "folder": f_repo, "name": "api" }),
+    );
+    let api_sid = w_api["session_id"].as_u64().unwrap();
+    let profile_id = win.rpc("profile.current", json!({}))["profile_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Rename `api` -> `service`, then give `api` to another workspace.
+    win.rpc(
+        "workspace.update",
+        json!({ "workspace": "api", "name": "service" }),
+    );
+    win.rpc(
+        "workspace.create",
+        json!({ "folder": f_other, "name": "api" }),
+    );
+
+    // Run MCP server as the old tab (`RUSTERM_WORKSPACE=api`).
+    let run_mcp = |win: &mut ControlWin, tool_name: &str, args: Value| -> Value {
+        use std::io::Write;
+        let sock = win.socket.clone();
+        let sid_s = api_sid.to_string();
+        let pid_s = profile_id.clone();
+        let home_s = dir.0.clone();
+        let path_s = path_env.clone();
+        let cwd_s = f_repo.clone();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": tool_name, "arguments": args }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_rusterm"));
+            cmd.alone();
+            cmd.arg("mcp")
+                .current_dir(&cwd_s)
+                .env("RUSTERM_SOCKET", &sock)
+                .env("RUSTERM_TAB_SOCKET", &sock)
+                .env("RUSTERM_SESSION_ID", &sid_s)
+                .env("RUSTERM_PROFILE_ID", &pid_s)
+                .env("RUSTERM_WORKSPACE", "api")
+                .env("HOME", &home_s)
+                .env("PATH", &path_s)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn().expect("spawn mcp");
+            writeln!(child.stdin.take().unwrap(), "{req}").unwrap();
+            let _ = tx.send(child.wait_with_output());
+        });
+        let deadline = Instant::now() + PATIENCE;
+        let output = loop {
+            if let Ok(res) = rx.try_recv() {
+                break res.expect("wait mcp");
+            }
+            assert!(Instant::now() < deadline, "mcp {tool_name} timed out");
+            win.harness.take_wake(Duration::from_millis(10));
+            win.harness.draw();
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let resp: Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("mcp json error ({e}): {stdout}"));
+        assert_eq!(resp["result"]["isError"], false, "mcp {tool_name}: {resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    };
+
+    let tab_res = run_mcp(
+        &mut win,
+        "rusterm_open_tab",
+        json!({ "cwd": f_extra, "agent": "agy", "focus": false }),
+    );
+    assert_eq!(tab_res["workspace"], "service");
+
+    let wt_res = run_mcp(
+        &mut win,
+        "rusterm_new_worktree",
+        json!({ "name": "mcp-wt", "agent": "agy", "prompt": "check", "background": true }),
+    );
+    assert_eq!(wt_res["workspace"], "service");
+}
+
+#[test]
+fn wt_new_fails_when_caller_lookup_fails_and_keeps_workspace_from_env() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::Mutex;
+
+    let dir = Scratch::new("uw-wt-caller");
+    let f_repo = dir.folder("repo");
+    let git_ok = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&f_repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &dir.0)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?}");
+    };
+    git_ok(&["init", "-b", "main"]);
+    fs::write(f_repo.join("README.md"), "probe\n").unwrap();
+    git_ok(&["add", "README.md"]);
+    git_ok(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "init",
+    ]);
+
+    let sock = PathBuf::from(format!("/tmp/rt-uw-mock-{}.sock", std::process::id()));
+    let _ = fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).unwrap();
+    let seen_tab_open = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_clone = Arc::clone(&seen_tab_open);
+    let repo_for_mock = f_repo.clone();
+    let fail_tab_list = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_flag = Arc::clone(&fail_tab_list);
+
+    let server = std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let method = req["method"].as_str().unwrap_or_default();
+            let id = req["id"].clone();
+            let resp = match method {
+                "__stop" => {
+                    let mut s = stream;
+                    let _ = writeln!(s, "{}", json!({"id": id, "ok": true, "result": {}}));
+                    break;
+                }
+                "workspace.list" => json!({
+                    "id": id,
+                    "ok": true,
+                    "result": {
+                        "workspaces": [
+                            { "index": 0, "name": "api", "folder": repo_for_mock, "selected": true, "worktree_layout": "grouped" },
+                            { "index": 1, "name": "service", "folder": repo_for_mock, "selected": false, "worktree_layout": "grouped" }
+                        ]
+                    }
+                }),
+                "tab.list" => {
+                    if fail_flag.load(Ordering::Relaxed) {
+                        json!({ "id": id, "ok": false, "error": "tab list unavailable" })
+                    } else {
+                        json!({
+                            "id": id,
+                            "ok": true,
+                            "result": {
+                                "tabs": [{ "session_id": 42, "workspace": "service" }]
+                            }
+                        })
+                    }
+                }
+                "tab.open" => {
+                    seen_clone.lock().unwrap().push(req["params"].clone());
+                    json!({
+                        "id": id,
+                        "ok": false,
+                        "error": "stop after capturing tab.open"
+                    })
+                }
+                other => json!({ "id": id, "ok": false, "error": format!("unexpected {other}") }),
+            };
+            let mut s = stream;
+            let _ = writeln!(s, "{resp}");
+        }
+    });
+
+    // Sub-case 1: `tab.list` fails -> must refuse instead of guessing `api`.
+    let out1 = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .alone()
+        .args(["wt", "new", "probe-fail", "--agent", "agy", "--json"])
+        .current_dir(&f_repo)
+        .env("RUSTERM_SOCKET", &sock)
+        .env("RUSTERM_TAB_SOCKET", &sock)
+        .env("RUSTERM_SESSION_ID", "42")
+        .env("RUSTERM_PROFILE_ID", "default")
+        .env("RUSTERM_WORKSPACE", "api")
+        .env("HOME", &dir.0)
+        .output()
+        .unwrap();
+    assert!(!out1.status.success(), "must fail when caller lookup fails");
+    let err1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(
+        err1.contains("cannot verify calling tab"),
+        "expected caller lookup error, got: {err1}"
+    );
+    assert!(
+        seen_tab_open.lock().unwrap().is_empty(),
+        "must not call tab.open when caller lookup failed"
+    );
+    assert!(
+        !f_repo.parent().unwrap().join("repo-wt/probe-fail").exists(),
+        "must not create worktree when caller lookup failed"
+    );
+
+    // Sub-case 2: `tab.list` succeeds -> final `tab.open` carries `workspace_from_env: true`.
+    fail_tab_list.store(false, Ordering::Relaxed);
+    let _out2 = Command::new(env!("CARGO_BIN_EXE_rusterm"))
+        .alone()
+        .args(["wt", "new", "probe-env", "--agent", "agy", "--json"])
+        .current_dir(&f_repo)
+        .env("RUSTERM_SOCKET", &sock)
+        .env("RUSTERM_TAB_SOCKET", &sock)
+        .env("RUSTERM_SESSION_ID", "42")
+        .env("RUSTERM_PROFILE_ID", "default")
+        .env("RUSTERM_WORKSPACE", "api")
+        .env("HOME", &dir.0)
+        .output()
+        .unwrap();
+    let captured = seen_tab_open.lock().unwrap().clone();
+    assert_eq!(captured.len(), 1, "expected one tab.open: {captured:?}");
+    assert_eq!(
+        captured[0]["workspace_from_env"],
+        json!(true),
+        "final tab.open must keep workspace_from_env: {:?}",
+        captured[0]
+    );
+    assert_eq!(captured[0]["_caller"]["session_id"], json!(42));
+
+    let _ = send_request(&sock, "__stop", json!({}));
+    server.join().unwrap();
+    let _ = fs::remove_file(&sock);
+}
+
+#[test]
+fn settings_dialog_tracks_workspace_key_across_sort_reorder_and_close() {
+    let dir = Scratch::new("uw-key-dialog");
+    let f_beta = dir.folder("beta");
+    let f_alpha = dir.folder("alpha");
+    let mut win = ControlWin::open("uw-key-dialog", None);
+
+    win.rpc("workspace.sort", json!({ "order": "name" }));
+    win.rpc(
+        "workspace.create",
+        json!({ "folder": f_beta, "name": "beta" }),
+    );
+    win.rpc("workspace.select", json!({ "workspace": "beta" }));
+
+    // Open Workspace settings for `beta`.
+    click(&mut win.harness, "rename-workspace");
+    assert!(win
+        .harness
+        .runtime()
+        .dom()
+        .by_id("workspace-settings-dialog")
+        .is_some());
+
+    // Create `alpha` in the background: sorted by name, `alpha` moves ahead of `beta`.
+    win.rpc(
+        "workspace.create",
+        json!({ "folder": f_alpha, "name": "alpha", "select": false }),
+    );
+
+    // Edit the open dialog's Name field to `beta-edited` and click Save.
+    replace_text(&mut win.harness, "workspace-name", "beta-edited");
+    click(&mut win.harness, "workspace-settings-dialog-confirm");
+    let deadline = Instant::now() + PATIENCE;
+    while win
+        .harness
+        .runtime()
+        .dom()
+        .by_id("workspace-settings-dialog")
+        .is_some()
+    {
+        assert!(Instant::now() < deadline, "settings dialog did not close");
+        win.harness.take_wake(Duration::from_millis(10));
+        win.harness.draw();
+    }
+
+    let listed = win.rpc("workspace.list", json!({}));
+    let names: Vec<&str> = listed["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"alpha"),
+        "alpha was overwritten by saving beta's dialog: {listed}"
+    );
+    assert!(
+        names.contains(&"beta-edited"),
+        "beta was not renamed: {listed}"
+    );
+    let alpha = listed["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == "alpha")
+        .unwrap();
+    assert_eq!(
+        Path::new(alpha["folder"].as_str().unwrap()),
+        fs::canonicalize(&f_alpha).unwrap()
+    );
+}
