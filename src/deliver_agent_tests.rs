@@ -80,6 +80,7 @@ impl CodexTab {
             came: self.time,
             whom: For::Anyone,
             met: Met::default(),
+            guard: TurnGuard::default(),
         };
         try_now(self, &message)
     }
@@ -193,6 +194,39 @@ fn a_message_that_ends_in_a_backslash_is_sent_as_it_is() {
     let mut tab = CodexTab::new(FakeCodex::default());
     assert_eq!(tab.send("C:\\"), Answer::Sent(Draft::None));
     assert_eq!(tab.codex.sent, ["C:\\"]);
+}
+
+#[test]
+fn agent_background_guard_rechecks_after_rests_before_first_byte() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_in = Arc::clone(&calls);
+    let message = Message {
+        text: "hello".into(),
+        paste: false,
+        call: Call::default(),
+        came: Instant::now(),
+        whom: For::Anyone,
+        met: Met::default(),
+        guard: TurnGuard {
+            empty_only: true,
+            before_send: Some(Arc::new(move |_| {
+                calls_in.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Some(Why::Working)
+            })),
+            handover: None,
+        },
+    };
+    let mut tab = CodexTab::new(FakeCodex::default());
+    assert_eq!(try_now(&mut tab, &message), not(Why::Working));
+    assert!(
+        calls.load(std::sync::atomic::Ordering::Acquire) >= 1,
+        "before_send must run after rests() and before the first byte"
+    );
+    assert!(
+        tab.writes.is_empty(),
+        "must write nothing when guard refuses"
+    );
+    assert!(tab.codex.sent.is_empty());
 }
 
 /// "Yes, proceed" is selected: an Enter approves.
@@ -519,6 +553,7 @@ fn a_message_for_codex_reuses_the_shared_agent_target_rule() {
         came: tab.time,
         whom: For::Agent(Program::Codex),
         met: Met::default(),
+        guard: TurnGuard::default(),
     };
     assert_eq!(try_now(&mut tab, &message), Answer::Sent(Draft::None));
     assert_eq!(tab.codex.sent, ["hi"]);
@@ -531,6 +566,7 @@ fn a_message_for_codex_reuses_the_shared_agent_target_rule() {
         came: tab.time,
         whom: For::Agent(Program::Agy),
         met: Met::default(),
+        guard: TurnGuard::default(),
     };
     assert_eq!(try_now(&mut tab, &message), not(Why::Ended));
     assert!(tab.writes.is_empty(), "{:?}", tab.writes);
@@ -566,8 +602,14 @@ fn codex_front_rules_refuse_shell_unknown_and_wrong_agent_but_allow_other() {
             came: tab.time,
             whom: For::Agent(Program::Codex),
             met: Met::default(),
+            guard: TurnGuard::default(),
         };
-        assert_eq!(try_now(&mut tab, &message), not(Why::Ended), "{front:?}");
+        let expected_why = if matches!(front, agent::Front::Unknown) {
+            Why::Slow
+        } else {
+            Why::Ended
+        };
+        assert_eq!(try_now(&mut tab, &message), not(expected_why), "{front:?}");
         assert!(tab.writes.is_empty(), "{front:?}: {:?}", tab.writes);
     }
 
@@ -581,6 +623,7 @@ fn codex_front_rules_refuse_shell_unknown_and_wrong_agent_but_allow_other() {
         came: tab.time,
         whom: For::Agent(Program::Codex),
         met: Met::default(),
+        guard: TurnGuard::default(),
     };
     assert_eq!(try_now(&mut tab, &message), Answer::Sent(Draft::None));
     assert_eq!(tab.codex.sent, ["hi"]);
@@ -598,6 +641,7 @@ fn codex_front_rules_refuse_shell_unknown_and_wrong_agent_but_allow_other() {
         came: tab.time,
         whom: For::Agent(Program::Codex),
         met: Met::default(),
+        guard: TurnGuard::default(),
     };
     assert_eq!(try_now(&mut tab, &message), not(Why::Ended));
     assert!(tab.writes.is_empty());
@@ -620,6 +664,7 @@ fn codex_front_rules_refuse_shell_unknown_and_wrong_agent_but_allow_other() {
             came: tab.time,
             whom: For::Agent(Program::Codex),
             met: Met::default(),
+            guard: TurnGuard::default(),
         };
         assert_eq!(
             try_now(&mut tab, &message),

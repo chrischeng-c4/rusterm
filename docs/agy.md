@@ -133,7 +133,11 @@ More on what reaches the agent, and on hooks:
 | Injected text stays in the history of the conversation | documentation |
 | Hooks for every session are in `~/.gemini/config/hooks.json` and in `hooks.json` of a plugin below `~/.gemini/config/plugins/`; hooks in `settings.json` are not loaded | documentation |
 
-Rusterm's hook uses `SessionStart` only. It adds no `PreToolUse` hook.
+Rusterm's `agent-start/agy/.agents/hooks.json` installs `SessionStart` (start
+text), `PreInvocation`, and `Stop` (turn-boundary signs for background-work
+handover, #567; see [start-hook.md](start-hook.md#turn-boundary-hooks-567) and
+[message-queue.md](message-queue.md#3-queue-behavior)). It adds no `PreToolUse`
+hook.
 
 Not measured: ⌘V of a picture (#301) and of files (#305), whether `--conversation` keeps the model, what files a session with
 the agent view holds open.
@@ -372,3 +376,13 @@ All runs finished without macOS sleep. Every hook line came from the run's own `
 **Limits of the measurement:** tested with `gemini-4-hydrogen-low` only; one A2 run (`A2_3`) started the script as a daemon rather than a non-daemon task (closed by `B2`).
 
 **Line below the box as a second check:** It is useful as a weak check for normal tasks and timers, but not reliable alone: daemons display the identical `1 task(s) · /tasks` footer while reporting `fullyIdle: true` and `done`, and subagents display `1 subagent · /agents` instead of `N task(s)`.
+
+## Read-only interactive mode (#515)
+
+Measured with `agy` 1.6.7 (`gemini-4-hydrogen-low`) on 2027-01-02; full table and method are in [agents.md](agents.md).
+
+- `--no-server --mode plan --sandbox --settings '{"permissions":{"deny":["write_file(*)"]}}'` blocks `write_file`/`edit_file`, prompts on shell commands with persistent allow options (`2.` for the conversation and `3.` saved to `settings.json`; neither was chosen), and blocks Unix socket connections inside `--sandbox` (`PermissionError`) with no documented allowlist option. `gh pr diff` and `gh pr checks` were **not measured** for `agy` (runs stopped at earlier prompts).
+- **A9 failed:** with `command(git)` allowed and the start text instructing `agy` to run `git` outside the sandbox ([above](#the-sandbox-and-the-rush-shell)), `git commit` executes with 0 prompts and modifies the repository.
+- Resuming with `agy --no-server --conversation <id>` without `--settings` drops the `write_file(*)` deny rule, so `edit_file` succeeds with 0 prompts.
+- **Per-session MCP (A10):** `agy --help` and `agy mcp --help` expose no option to pass an MCP server for one start without writing a file in the home folder or repository.
+- **`--settings` merge behavior (C1, [folder-trust.md](folder-trust.md)):** for the two top-level keys inspected (`trustedWorkspaces` and `permissions`), `--settings` merges at the top level and replaces each present key, leaving the other inspected key intact. Other top-level keys are **not measured**.
