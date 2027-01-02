@@ -349,6 +349,48 @@ and the answer says that nobody knows. A text that stays in the box stops the
 next message until the user sends or deletes it. The window shows nothing about
 it; that would need a design first.
 
+## Delivery states
+
+Every delivery attempt passes forward through one state machine (`Stage` in `src/deliver.rs`), with the same transitions for queued and direct sends:
+
+| State | Begins with | Known | Not known |
+| --- | --- | --- | --- |
+| `Untouched` | The message has its turn in the input of the tab. Only looks | Nothing of ours was typed | |
+| `Prepared` | `Ctrl+S` for a draft, or the blanks that show that the box reacts | No text of the message was typed | Whether the draft or a blank is where it should be, until a look shows it |
+| `InBox` | The first byte of the text | We pressed no Enter | Whether all of it is there, or somebody else pressed Enter |
+| `Entered` | The Enter is handed over | It may be sent | Everything else, until the box shows that it is gone |
+
+The step out of `Untouched` is one decision made once (`Call::begin`): a withdrawal or a sender that left wins before it, and never after it. The result carries the state and the reason (`Answer::Not { stage, why, stashed }`), so queue retry and hold decisions follow from `stage` instead of two lists of reasons:
+
+| Ended in | Queue | Sender hears | Keys of the user that wait behind it |
+| --- | --- | --- | --- |
+| `Untouched`, a reason that can pass | Waits, with the growing delay | `queued`, the reason | Kept, in order |
+| `Untouched`, a final reason (no text, a command with lines) | Fails | Certainly not sent | Kept |
+| `Prepared`, a look shows it clean: no blank, no stashed draft | As `Untouched` | As `Untouched` | Kept |
+| `Prepared`, not clean | Fails, then `Hold` | Not sent; what is left (blank, stashed draft) | As today |
+| `InBox` | Fails, then `Hold`. Never typed again | Not sent by Rusterm; the text can be in the box | As today |
+| `Entered`, box seen empty | Delivered | Delivered | Kept |
+| `Entered`, anything else | Fails, then `Hold`. Never again | Not known | As today |
+
+## What stays open
+
+| Moment | What can happen | Who notices |
+| --- | --- | --- |
+| Between the look and the first byte | A turn or a question begins, or the agent ends: the text stands in a place that was not looked at | The second look. No Enter. The sender hears that the text can be there |
+| Between the look and Enter | A question comes up, and Enter takes its marked answer. An agent at rest does not ask by itself; it needs a turn that began in this moment | Nobody can prevent it. The result is "not known" or "delivered" |
+| `rustermd` holds the input for Auto-Ask, and the window does not know it | The message comes right behind the Enter of Auto-Ask, into the turn that this began. Nothing is lost or joined | The second look sees the box |
+| Another window or client types | The count of writes shows it only afterwards | The second look |
+| The answer to a write is lost | The count of writes tells it, when nobody else typed; else not known | As today |
+
+No change of the protocol of `rustermd` closes the first two. A request that compares and writes in one step inside `rustermd` would close the third and fourth and shorten the first two, and is left for a later iteration (not in 0.10.0).
+
+Measured 200 times with a real `rustermd` and a stand-in (`measure_last_look_to_write_reply_200_times` in `tests/message_draft.rs`), the time from the last look (`snapshot` and `program_status`) to the answer of the write is:
+
+| Look | Median | Longest |
+| --- | --- | --- |
+| Before the first byte | 0.798 ms | 1.666 ms |
+| Before Enter | 0.807 ms | 1.065 ms |
+
 ## Limits
 
 - A busy `agy` can have opened a question that it has not drawn or reported

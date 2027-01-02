@@ -9405,7 +9405,15 @@ fn rpc_msg_send(
     }
     let mut immediate = Vec::new();
     for (fate, to) in targets {
-        let queue_meta = if fate == TextFor::Goes {
+        let target_whom = if fate == TextFor::Goes {
+            to.id
+                .and_then(|id| sessions.live(id))
+                .map(|live| state.with(|h| tab_recipient(h, &live, &to.tab_id)))
+                .unwrap_or(deliver::For::Anyone)
+        } else {
+            deliver::For::Anyone
+        };
+        let queue_meta = if fate == TextFor::Goes && target_whom != deliver::For::Anyone {
             state.with(|h| {
                 let place = h.place_of(&to.tab_id)?;
                 let tab = h.tab_at(place);
@@ -9505,16 +9513,16 @@ fn rpc_msg_send(
                 }
             }
         } else {
-            immediate.push((fate, to));
+            immediate.push((fate, target_whom, to));
         }
     }
     let targets: Vec<(Target, Result<Post, String>)> = immediate
         .into_iter()
-        .map(|(fate, to)| {
+        .map(|(fate, whom, to)| {
             let live = to.id.and_then(|id| sessions.live(id));
             let post = match (fate, live) {
                 (TextFor::Refused(why), _) => Err(why.to_owned()),
-                (_, Some(live)) => Post::start(&live, &formatted, true, false, call),
+                (_, Some(live)) => Post::start(&live, &formatted, true, false, whom, call),
                 (_, None) => Err("the tab has no terminal".to_owned()),
             };
             if post.is_ok() {
@@ -9597,6 +9605,39 @@ fn rpc_msg_send(
     })))
 }
 
+/// Decides once per message which program kind it may reach before the text
+/// waits for the tab's input.
+fn tab_recipient(rusterm: &Rusterm, live: &live::Live, tab_id: &str) -> deliver::For {
+    let pid = live.transport().pid();
+    let front_is_shell = matches!(
+        deliver::agent::front(deliver::agent::AGENTS, pid),
+        deliver::agent::Front::Shell
+    );
+    let at_shell = front_is_shell || live.transport().prompt() == crate::terminal::Prompt::Ready;
+    let reported_agent = live
+        .status()
+        .map(|s| Program::from_app(s.app.as_deref()))
+        .filter(|&p| p != Program::Shell);
+    let has_claude_session = !at_shell
+        && reported_agent.is_none()
+        && (live.claude_session_id().is_some()
+            || pid
+                .zip(rusterm.tab_claude_sessions_dir(tab_id))
+                .is_some_and(|(shell_pid, dir)| {
+                    claude_session::for_process_tree_in(shell_pid, &dir).is_some()
+                }));
+    let recorded_agent = rusterm
+        .place_of(tab_id)
+        .map(|place| rusterm.tab_at(place).program)
+        .filter(|&p| p != Program::Shell);
+    deliver::recipient_for(deliver::TabContext {
+        at_shell,
+        reported_agent,
+        has_claude_session,
+        recorded_agent,
+    })
+}
+
 /// A text on the way into a tab.
 struct Post {
     to: Arc<dyn SessionTransport>,
@@ -9604,6 +9645,8 @@ struct Post {
     /// It is in the queue already. A text with Enter comes back when the
     /// program has an input box. `None`: the window knows that it has one.
     fate: Option<mpsc::Receiver<live::Fate>>,
+    /// Recipient kind decided once before waiting for the tab's input.
+    whom: deliver::For,
 }
 
 impl Post {
@@ -9613,9 +9656,11 @@ impl Post {
         text: &str,
         enter: bool,
         paste: bool,
+        whom: deliver::For,
         call: &control::Call,
     ) -> Result<Self, String> {
-        let (bytes, fate) = if enter && !text.is_empty() && live.reports() {
+        let agent_enter = enter && !text.is_empty() && whom != deliver::For::Anyone;
+        let (bytes, fate) = if agent_enter || (enter && !text.is_empty() && live.reports()) {
             (text.len() + 1, None)
         } else {
             let (bytes, fate) = live.send_control_input(text, enter, paste, call)?;
@@ -9625,6 +9670,7 @@ impl Post {
             to: Arc::clone(live.transport()),
             bytes,
             fate,
+            whom,
         })
     }
 
@@ -9664,8 +9710,10 @@ impl Post {
                 }
             }
         }
-        // The same message can go to other tabs too.
+        // The same message can go to other tabs too; keep the recipient kind
+        // decided before this post waited for the tab's input.
         let message = Message {
+            whom: self.whom,
             met,
             ..message.clone()
         };
@@ -10080,7 +10128,12 @@ fn rpc_tab_send(
         .live(session_id)
         .ok_or_else(|| format!("session {session_id} not found"))?;
 
-    let post = Post::start(&live, text, enter, paste, call)?;
+    let whom = if enter {
+        state.with(|h| tab_recipient(h, &live, &to.tab_id))
+    } else {
+        deliver::For::ClaudeKeys { enter: false }
+    };
+    let post = Post::start(&live, text, enter, paste, whom, call)?;
     set_state.update(|h| {
         ask::window::clear_stopped(h, session_id);
     });
@@ -10093,10 +10146,7 @@ fn rpc_tab_send(
             paste,
             call,
             came: Instant::now(),
-            whom: match enter {
-                true => deliver::For::Anyone,
-                false => deliver::For::ClaudeKeys { enter },
-            },
+            whom,
             met: deliver::Met::default(),
             guard: deliver::TurnGuard::default(),
         };

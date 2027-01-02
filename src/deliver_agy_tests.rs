@@ -212,7 +212,20 @@ fn asks_behind_the_box(tab: &mut AgyTab) {
 }
 
 fn not(why: Why) -> Answer {
+    let stage = match why {
+        Why::NotShown
+        | Why::NotRead
+        | Why::NotReady
+        | Why::QuestionBehind
+        | Why::ShellBehind
+        | Why::MenuBehind
+        | Why::TypedBehind
+        | Why::EndedTyped => Stage::InBox,
+        Why::StillThere | Why::Unknown => Stage::Entered,
+        _ => Stage::Untouched,
+    };
     Answer::Not {
+        stage,
         why,
         stashed: false,
     }
@@ -829,7 +842,7 @@ fn no_enter_when_agy_exits_to_shell_before_enter() {
         whom: For::Agent(Program::Agy),
         ..tab.message("secret")
     };
-    assert_eq!(try_now(&mut tab, &message), not(Why::Ended));
+    assert_eq!(try_now(&mut tab, &message), not(Why::EndedTyped));
     let enters = tab.writes.iter().filter(|w| *w == ENTER).count();
     assert_eq!(enters, 0, "{:?}", tab.writes);
     assert!(tab.agy.sent.is_empty());
@@ -875,7 +888,7 @@ fn no_enter_when_agy_exits_to_shell_on_old_rustermd() {
         whom: For::Agent(Program::Agy),
         ..tab.message("secret")
     };
-    assert_eq!(try_now(&mut tab, &message), not(Why::Ended));
+    assert_eq!(try_now(&mut tab, &message), not(Why::EndedTyped));
     let enters = tab.writes.iter().filter(|w| *w == ENTER).count();
     assert_eq!(enters, 0, "{:?}", tab.writes);
     assert!(tab.agy.sent.is_empty());
@@ -1221,11 +1234,19 @@ fn a_tab_that_closes_behind_the_text_gets_no_enter() {
 /// Nobody can say that such a message was not sent, and nothing is typed again.
 #[test]
 fn a_lost_answer_to_a_write_is_not_known() {
-    for lost in [1, 2] {
+    for (lost, stage) in [(1, Stage::InBox), (2, Stage::Entered)] {
         let mut tab = AgyTab::new(FakeAgy::default());
         tab.lost_write = Some(lost);
         let answer = tab.send("hi");
-        assert_eq!(answer, not(Why::Unknown), "write {lost}");
+        assert_eq!(
+            answer,
+            Answer::Not {
+                stage,
+                why: Why::Unknown,
+                stashed: false,
+            },
+            "write {lost}"
+        );
         assert_eq!(answer.not_sent().expect("why").1, Outcome::Unknown);
         assert_eq!(tab.writes.len(), lost, "{:?}", tab.writes);
     }
@@ -2382,8 +2403,9 @@ fn agy_handover_stamps_enter_before_stop_and_allows_second_message() {
     assert!(enter_ns < tab.stop_ns);
     assert_eq!(tab.enter_seen_ns, enter_ns);
 
-    // Second message after the Stop (which followed Enter) succeeds.
+    // Second message after the Stop (turn ended) succeeds.
     tab.inner.agy.sent.clear();
+    tab.inner.agy.working = false;
     let handover2 = Handover::new_normal(marks);
     let m2 = Message {
         whom: For::Agent(Program::Agy),

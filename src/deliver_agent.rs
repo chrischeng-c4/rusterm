@@ -5,9 +5,9 @@
 //! Claude Code has a way of its own: a draft is put aside there.
 
 use super::{
-    agy, asks, codex, is_several_lines, letters, look, may_arrive, note_work, question, remember,
-    steps, until_now, write_to_submit, Course, Draft, For, Message, Tab, Why, BEFORE_ENTER, ENTER,
-    QUIET, SHOWS,
+    agy, asks, codex, final_look, is_several_lines, letters, look, may_arrive, note_work, question,
+    remember, steps, until_now, write_to_submit, Course, Draft, For, LastLook, Message, ProcCheck,
+    ProcIdentity, Recipient, Tab, Why, BEFORE_ENTER, ENTER, QUIET, SHOWS,
 };
 use crate::input;
 use crate::input_box::Content;
@@ -183,6 +183,108 @@ fn process(pid: u32) -> Option<libc::proc_bsdinfo> {
     }
 }
 
+/// Identity `(pid, start_ns)` of `pid` from `proc_pidinfo`.
+pub(crate) fn proc_identity(pid: u32) -> Option<ProcIdentity> {
+    let info = process(pid)?;
+    let start_ns = info
+        .pbi_start_tvsec
+        .checked_mul(1_000_000_000)?
+        .checked_add(info.pbi_start_tvusec.checked_mul(1_000)?)?;
+    Some(ProcIdentity { pid, start_ns })
+}
+
+/// Identity `(pid, start_ns)` of the foreground process group leader of `shell`.
+pub(crate) fn front_proc(shell: Option<u32>) -> Option<ProcIdentity> {
+    let shell_info = process(shell?)?;
+    let group = shell_info.e_tpgid;
+    if group == 0 {
+        return None;
+    }
+    proc_identity(group)
+}
+
+fn proc_state(pid: u32) -> Result<libc::proc_bsdinfo, ProcCheck> {
+    let Ok(pid_i) = c_int::try_from(pid) else {
+        return Err(ProcCheck::Ended);
+    };
+    let size = size_of::<libc::proc_bsdinfo>() as c_int;
+    // SAFETY: an all-zero `proc_bsdinfo` is valid, and its size is passed.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let at = (&raw mut info).cast();
+        let read = libc::proc_pidinfo(pid_i, libc::PROC_PIDTBSDINFO, 0, at, size);
+        if read == size {
+            return Ok(info);
+        }
+        let err = io::Error::last_os_error().raw_os_error();
+        if err == Some(libc::ESRCH) {
+            Err(ProcCheck::Ended)
+        } else {
+            Err(ProcCheck::Wait)
+        }
+    }
+}
+
+fn start_ns_of(info: &libc::proc_bsdinfo) -> Option<u64> {
+    info.pbi_start_tvsec
+        .checked_mul(1_000_000_000)?
+        .checked_add(info.pbi_start_tvusec.checked_mul(1_000)?)
+}
+
+/// Verifies that `expected` is still alive with the same start time and owns
+/// the foreground of `shell`. Unreadable processes and other foreground jobs
+/// while `expected` lives return `Wait`, never `Ended`.
+pub(crate) fn check_front_proc(shell: Option<u32>, expected: ProcIdentity) -> ProcCheck {
+    let Some(shell) = shell else {
+        return ProcCheck::Wait;
+    };
+    let shell_info = match proc_state(shell) {
+        Ok(info) => info,
+        Err(check) => return check,
+    };
+    let info = match proc_state(expected.pid) {
+        Ok(info) => info,
+        Err(check) => return check,
+    };
+    if start_ns_of(&info) != Some(expected.start_ns) {
+        return ProcCheck::Ended;
+    }
+    if shell_info.e_tpgid == 0 {
+        return ProcCheck::Wait;
+    }
+    if info.pbi_pgid == shell_info.e_tpgid {
+        ProcCheck::Same
+    } else {
+        ProcCheck::Wait
+    }
+}
+
+/// Verifies that the tab's shell process `expected` is still alive and owns
+/// the foreground of its own terminal.
+pub(crate) fn check_shell_proc(shell: Option<u32>, expected: ProcIdentity) -> ProcCheck {
+    let Some(shell) = shell else {
+        return ProcCheck::Wait;
+    };
+    if shell != expected.pid {
+        return ProcCheck::Ended;
+    }
+    let info = match proc_state(shell) {
+        Ok(info) => info,
+        Err(check) => return check,
+    };
+    if start_ns_of(&info) != Some(expected.start_ns) {
+        return ProcCheck::Ended;
+    }
+    if info.e_tpgid == 0 {
+        return ProcCheck::Wait;
+    }
+    if info.e_tpgid == info.pbi_pgid {
+        ProcCheck::Same
+    } else {
+        ProcCheck::Wait
+    }
+}
+
 /// Also without bracketed paste nobody can tell: the message is never typed as
 /// letters.
 pub(crate) fn read_screen(agent: &Agent, screen: &Snapshot) -> Option<Content> {
@@ -313,6 +415,10 @@ pub(super) fn attempt(
         tab.to_bottom();
     }
     let strict = message.whom != For::Anyone;
+    let recipient = Recipient::Agent {
+        program: agent.program,
+        proc: tab.recipient_proc(),
+    };
     let (now, found) = match rests(agent, tab, message, strict, course)? {
         Ok(rests) => rests,
         Err(why) => return Ok(Err(why)),
@@ -332,11 +438,18 @@ pub(super) fn attempt(
         }
         return Ok(Err(why));
     }
-    // Re-check background-handover guard after rests() directly before the first byte.
-    if let Some(why) = message.guard.may_write(&now) {
-        if now.exit.is_some() {
-            course.terminal_ended = true;
-        }
+    // Unified last look before the first byte (and before call.begin()).
+    if let Err(why) = final_look(
+        tab,
+        message,
+        &now,
+        recipient,
+        LastLook::BeforeFirstByte {
+            expected_writes: now.typed,
+            from_queue: message.guard.has_check(),
+        },
+        course,
+    ) {
         return Ok(Err(why));
     }
     if !message.call.begin() {
@@ -375,8 +488,28 @@ pub(super) fn attempt(
     if !ready {
         return Ok(Err(Why::NotReady));
     }
-    if !same_front_agent(agent, tab, &now, strict) {
-        return Ok(Err(Why::Ended));
+    if let Err(why) = final_look(
+        tab,
+        message,
+        &now,
+        recipient,
+        LastLook::BeforeEnter {
+            expected_writes: writes,
+        },
+        course,
+    ) {
+        return Ok(Err(why));
+    }
+    if let Err(why) = check_front_agent(agent, tab, &now, strict) {
+        if now.exit.is_some() {
+            course.terminal_ended = true;
+            return Ok(Err(Why::EndedTyped));
+        }
+        return Ok(Err(match why {
+            Why::Slow => Why::NotReady,
+            Why::Ended => Why::EndedTyped,
+            other => other,
+        }));
     }
     note_work(message, &now);
     // Rule 3: stamp Enter immediately before handing it over.
