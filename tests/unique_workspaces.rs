@@ -2073,7 +2073,11 @@ fn every_control_method_refuses_env_flags_without_caller_before_acting() {
         before_daemon_sessions,
         "no request to start the Work tab may be sent"
     );
-    assert!(def_sid > 0);
+    assert_eq!(
+        before_tabs["tabs"][0]["session_id"].as_u64(),
+        Some(def_sid),
+        "Default tab must remain live"
+    );
 
     // Cross-profile tab.focus without any *_from_env flag keeps working.
     win.rpc("tab.focus", json!({ "session_id": WORK_TAB }));

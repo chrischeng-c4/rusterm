@@ -7390,6 +7390,15 @@ fn scoped_control(
     params: &serde_json::Value,
     call: &control::Call,
 ) -> Result<Reply, String> {
+    if params.get("_caller").is_none() {
+        for flag in ["workspace_from_env", "caller_workspace_from_env"] {
+            if params.get(flag).and_then(serde_json::Value::as_bool) == Some(true) {
+                return Err(format!(
+                    "missing caller identity for {flag}; cannot determine its current workspace"
+                ));
+            }
+        }
+    }
     let (current, target) = shared.0.with(|h| {
         let current = h.profile_index;
         let pinned_id = match params.get("profile_id") {
