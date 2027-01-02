@@ -92,6 +92,7 @@ impl Agent {
         model: Option<&str>,
         effort: Option<&str>,
         prompt: Option<String>,
+        read_only: bool,
     ) -> Vec<String> {
         let mut args = match self {
             Self::Claude => session_name
@@ -100,6 +101,13 @@ impl Agent {
             Self::Agy => vec!["--no-server".to_owned()],
             Self::Codex => vec!["--no-daemon".to_owned()],
         };
+        if read_only {
+            if let Some(kind) = crate::agent_catalog::AgentKind::parse(self.name()) {
+                for flag in crate::roles::read_only_flags(kind) {
+                    args.push((*flag).to_owned());
+                }
+            }
+        }
         if let Some(model) = model {
             args.push(format!("--model={model}"));
         }
@@ -125,7 +133,7 @@ impl Agent {
 /// The usage line of the command, derived from [`crate::roles::names_pipe`].
 pub(crate) fn usage() -> String {
     format!(
-        "{CLI} {GROUP} {VERB} <name> [--ws <ws>] [--branch <br>] [--base <ref>]\n              [--role {}]\n              [--agent claude|agy|codex] [--model <model>] [--effort <level>]\n              [--session-name <name>]\n              [--prompt <text> | --prompt-file <file>] [--bg] [--json]",
+        "{CLI} {GROUP} {VERB} <name> [--ws <ws>] [--branch <br>] [--base <ref>]\n              [--role {}] [--writable]\n              [--agent claude|agy|codex] [--model <model>] [--effort <level>]\n              [--session-name <name>]\n              [--prompt <text> | --prompt-file <file>] [--bg] [--json]",
         crate::roles::names_pipe()
     )
 }
@@ -139,6 +147,9 @@ pub struct Request {
     pub branch: Option<String>,
     pub base: Option<String>,
     pub role: Option<String>,
+    /// Explicit user opt-in allowing write access for `--role reviewer` when
+    /// the agent has no reliable read-only mode (#515).
+    pub writable: bool,
     pub agent: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -200,6 +211,9 @@ pub struct Started {
     pub agent: String,
     /// Resolved role when launched with `--role`.
     pub role: Option<crate::roles::AgentRole>,
+    /// Resolved write-mode flag (`Some(true)` for read-only reviewer,
+    /// `Some(false)` for writable reviewer opt-in or planner, `None` otherwise).
+    pub read_only: Option<bool>,
     /// The agent stands at a question of its own, for example whether to
     /// trust the folder. Only `agy` says so.
     pub waits: bool,
@@ -224,7 +238,7 @@ impl Started {
             text.push_str(&format!("  session     {}\n", self.session_name));
         }
         if let Some(role) = self.role {
-            match role.read_only_note() {
+            match crate::roles::read_only_note_for(role, self.read_only) {
                 Some(note) => text.push_str(&format!("  role        {} ({note})\n", role.as_str())),
                 None => text.push_str(&format!("  role        {}\n", role.as_str())),
             }
@@ -254,7 +268,7 @@ impl Started {
         }
         if let Some(role) = self.role {
             made["role"] = json!(role.as_str());
-            if let Some(ro) = role.read_only_flag() {
+            if let Some(ro) = self.read_only {
                 made["read_only"] = json!(ro);
             }
         }
@@ -274,6 +288,7 @@ struct Checked {
     model: Option<String>,
     effort: Option<String>,
     role: Option<crate::roles::AgentRole>,
+    read_only: Option<bool>,
     pinned_profile_id: Option<String>,
     branch: String,
     prompt: Option<String>,
@@ -411,10 +426,20 @@ fn resolve_selection(
 fn check_agent_options(
     selection: &LaunchSelection,
     explicit_auth_source: Option<&str>,
+    writable: bool,
     prompt: Option<&str>,
     catalog_env: &crate::agent_catalog::Env,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, Option<bool>), String> {
     let agent = selection.agent;
+    let read_only = match selection.role {
+        Some(role) => crate::roles::read_only_for_agent(role, agent.name(), writable)?,
+        None => {
+            if writable {
+                return Err("--writable can only be used with --role reviewer.".into());
+            }
+            None
+        }
+    };
     let validation = crate::agent_catalog::validate(
         agent.name(),
         selection.model.as_deref(),
@@ -456,7 +481,7 @@ fn check_agent_options(
             warnings.push(warn);
         }
     }
-    Ok(warnings)
+    Ok((warnings, read_only))
 }
 
 fn check(
@@ -467,7 +492,13 @@ fn check(
 ) -> Result<Checked, String> {
     let branch = request.branch.as_deref().unwrap_or(&request.name);
     let refused = || format!("{branch:?} is not a valid branch name.");
-    let warnings = check_agent_options(&selection, None, prompt.as_deref(), catalog_env)?;
+    let (warnings, read_only) = check_agent_options(
+        &selection,
+        None,
+        request.writable,
+        prompt.as_deref(),
+        catalog_env,
+    )?;
     let valid = Command::new("git")
         .args(["check-ref-format", &format!("refs/heads/{branch}")])
         .status()
@@ -480,6 +511,7 @@ fn check(
         model: selection.model,
         effort: selection.effort,
         role: selection.role,
+        read_only,
         pinned_profile_id: selection.pinned_profile_id,
         branch: branch.to_owned(),
         prompt,
@@ -737,9 +769,16 @@ const ARGUMENTS: &str = "launch.json";
 const STATUS: &str = "status";
 /// Which of [`AGENTS`] the arguments are for.
 const AGENT: &str = "agent";
+/// Optional read-only sandbox metadata for `wt exec` (#515).
+const READ_ONLY: &str = "read_only";
 
 impl Launch {
-    fn new(temp: &Path, agent: Agent, args: &[String]) -> Result<Self, String> {
+    fn new(
+        temp: &Path,
+        agent: Agent,
+        args: &[String],
+        read_only_meta: Option<&Value>,
+    ) -> Result<Self, String> {
         let dir = temp.join(format!("{CLI}-wt-{}", crate::tab_id::new()));
         let failed = |e: std::io::Error| format!("cannot write {}: {e}", dir.display());
         fs::DirBuilder::new()
@@ -747,9 +786,9 @@ impl Launch {
             .create(&dir)
             .map_err(failed)?;
         let launch = Self(dir.clone());
-        // Write `agent` before `launch.json`, and remove `launch.json` first in
-        // `Drop`, so `wt exec` reading `agent` then consuming `launch.json` can
-        // never race with timeout cleanup and fall back to `claude`.
+        // Write `agent` (and optional `read_only`) before `launch.json`, and
+        // remove `launch.json` first in `Drop`, so `wt exec` can never race with
+        // timeout cleanup and fall back to a writable `claude`.
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -757,6 +796,15 @@ impl Launch {
             .open(dir.join(AGENT))
             .and_then(|mut file| file.write_all(agent.name().as_bytes()))
             .map_err(failed)?;
+        if let Some(meta) = read_only_meta {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.join(READ_ONLY))
+                .and_then(|mut file| file.write_all(meta.to_string().as_bytes()))
+                .map_err(failed)?;
+        }
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -771,6 +819,7 @@ impl Launch {
 impl Drop for Launch {
     fn drop(&mut self) {
         let _ = fs::remove_file(self.0.join(ARGUMENTS));
+        let _ = fs::remove_file(self.0.join(READ_ONLY));
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -860,9 +909,11 @@ pub(crate) fn start(
     env: &Env,
     patience: &mut Patience,
 ) -> Result<Started, Failed> {
-    // Without `--role`, keep exact `origin/main` check order:
-    // agent -> worktree name -> branch -> base -> agent_catalog -> session_name -> prompt -> git check-ref-format.
+    // Without `--role`, refuse `--writable` immediately and keep exact `origin/main` check order.
     let checked = if request.role.is_none() {
+        if request.writable {
+            return Err("--writable can only be used with --role reviewer.".into());
+        }
         let name = request.agent.as_deref().unwrap_or(AGENTS[0]);
         let agent = Agent::parse(name)
             .ok_or_else(|| format!("unknown agent {name:?}. Supported: {}.", AGENTS.join(", ")))?;
@@ -904,6 +955,7 @@ pub(crate) fn start(
             model: request.model.clone(),
             effort: request.effort.clone(),
             role: None,
+            read_only: None,
             pinned_profile_id: None,
             branch: branch.to_owned(),
             prompt,
@@ -918,6 +970,11 @@ pub(crate) fn start(
         }
         if let Some(base) = &request.base {
             discover::validate_git_ref("base", base)?;
+        }
+        if request.writable
+            && request.role.as_deref() != Some(crate::roles::AgentRole::Reviewer.as_str())
+        {
+            return Err("--writable can only be used with --role reviewer.".into());
         }
         let prompt = check_offline_agent_inputs(
             request.role.as_deref(),
@@ -973,8 +1030,11 @@ pub(crate) fn start(
         checked.model.as_deref(),
         checked.effort.as_deref(),
         checked.prompt,
+        checked.read_only == Some(true),
     );
-    let launch = Launch::new(&env.temp, checked.agent, &args).map_err(in_repo)?;
+    let ro_socket = fs::canonicalize(&env.socket).unwrap_or_else(|_| env.socket.clone());
+    let ro_meta = (checked.read_only == Some(true)).then(|| json!({ "socket": ro_socket }));
+    let launch = Launch::new(&env.temp, checked.agent, &args, ro_meta.as_ref()).map_err(in_repo)?;
     let line = format!(
         "{} {GROUP} {EXEC} {}",
         quoted(&env.exe)?,
@@ -1023,7 +1083,10 @@ pub(crate) fn start(
             }
         };
         let ro_note = if maybe_tab {
-            match checked.role.and_then(|r| r.read_only_note()) {
+            match checked
+                .role
+                .and_then(|r| crate::roles::read_only_note_for(r, checked.read_only))
+            {
                 Some(note) => format!(" ({note})"),
                 None => String::new(),
             }
@@ -1038,7 +1101,7 @@ pub(crate) fn start(
         });
         if maybe_tab {
             if let Some(role) = checked.role {
-                if let Some(ro) = role.read_only_flag() {
+                if let Some(ro) = checked.read_only {
                     return out.with_meta(json!({"role": role.as_str(), "read_only": ro}));
                 }
             }
@@ -1056,6 +1119,7 @@ pub(crate) fn start(
         session_name,
         agent: checked.agent.name().to_owned(),
         role: checked.role,
+        read_only: checked.read_only,
         waits,
         warnings: checked.warnings,
     })
@@ -1121,10 +1185,75 @@ pub fn exec(dir: &Path) -> i32 {
         eprintln!("{CLI} {GROUP}: {why}");
         return 127;
     };
+    let ro_raw = match fs::read_to_string(dir.join(READ_ONLY)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(text) => {
+            let _ = fs::remove_file(dir.join(READ_ONLY));
+            Some(Ok(text))
+        }
+        Err(e) => Some(Err(e)),
+    };
+    let read_only_meta: Option<Value> = match ro_raw {
+        None => None,
+        Some(Ok(text)) => match serde_json::from_str::<Value>(&text) {
+            Ok(v) if v.is_object() => Some(v),
+            _ => {
+                let why = "read-only launch metadata is invalid; refusing to start weaker.";
+                report(dir, &format!("error {why}"));
+                eprintln!("{CLI} {GROUP}: {why}");
+                return 1;
+            }
+        },
+        Some(Err(e)) => {
+            let why =
+                format!("cannot read read-only launch metadata: {e}; refusing to start weaker.");
+            report(dir, &format!("error {why}"));
+            eprintln!("{CLI} {GROUP}: {why}");
+            return 1;
+        }
+    };
     // Rush adds these to a `claude` that it runs. It does not run this one, and
     // these arguments have no settings of their own.
     let brief = std::env::var_os(var!("AGENT_CONTEXT")).as_deref() != Some(OsStr::from_bytes(b"0"));
-    if brief {
+    if let Some(ro_meta) = read_only_meta.as_ref().filter(|_| agent == Agent::Claude) {
+        let Some(socket_str) = ro_meta["socket"].as_str().filter(|s| !s.is_empty()) else {
+            let why =
+                "read-only launch metadata is missing control socket; refusing to start weaker.";
+            report(dir, &format!("error {why}"));
+            eprintln!("{CLI} {GROUP}: {why}");
+            return 1;
+        };
+        let worktree = match ro_meta["cwd"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            Some(cwd) => cwd,
+            None => match std::env::current_dir().and_then(fs::canonicalize) {
+                Ok(cwd) => cwd,
+                Err(e) => {
+                    let why = format!("cannot resolve working directory for read-only sandbox: {e}; refusing to start weaker.");
+                    report(dir, &format!("error {why}"));
+                    eprintln!("{CLI} {GROUP}: {why}");
+                    return 1;
+                }
+            },
+        };
+        let ro_settings = crate::roles::claude_read_only_settings(&worktree, Path::new(socket_str));
+        let base_settings = if brief {
+            std::env::var(var!("CLAUDE_SETTINGS")).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let merged = crate::roles::merge_claude_settings(&base_settings, &ro_settings);
+        let mut more = Vec::new();
+        if brief {
+            more.extend(["--append-system-prompt".to_owned(), AGENT_BRIEF.to_owned()]);
+        }
+        more.extend(["--settings".to_owned(), merged.to_string()]);
+        let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+        args.splice(at..at, more);
+    } else if brief {
         match agent {
             Agent::Claude => {
                 let mut more = vec!["--append-system-prompt".to_owned(), AGENT_BRIEF.to_owned()];
@@ -1196,6 +1325,10 @@ pub fn request_from_tool(args: &Map<String, Value>) -> Result<Request, String> {
             request.background = value.as_bool().ok_or("'background' must be a boolean.")?;
             continue;
         }
+        if key == "writable" {
+            request.writable = value.as_bool().ok_or("'writable' must be a boolean.")?;
+            continue;
+        }
         let text = value
             .as_str()
             .ok_or_else(|| format!("'{key}' must be a string."))?
@@ -1226,6 +1359,8 @@ pub fn request_from_tool(args: &Map<String, Value>) -> Result<Request, String> {
 pub struct TabOpenRequest {
     pub cwd: String,
     pub role: Option<String>,
+    /// Explicit user opt-in allowing write access for `--role reviewer` (#515).
+    pub writable: bool,
     pub agent: Option<String>,
     pub workspace: Option<Value>,
     pub auth_source: Option<String>,
@@ -1243,6 +1378,9 @@ pub struct OpenedAgentTab {
     pub tab: Value,
     pub agent: String,
     pub role: Option<crate::roles::AgentRole>,
+    /// Resolved write-mode flag (`Some(true)` for read-only reviewer,
+    /// `Some(false)` for writable reviewer opt-in or planner, `None` otherwise).
+    pub read_only: Option<bool>,
     pub cwd: PathBuf,
     pub session_id: u64,
     pub workspace: String,
@@ -1264,7 +1402,7 @@ impl OpenedAgentTab {
             text.push_str(&format!("  session     {}\n", self.session_name));
         }
         if let Some(role) = self.role {
-            match role.read_only_note() {
+            match crate::roles::read_only_note_for(role, self.read_only) {
                 Some(note) => text.push_str(&format!("  role        {} ({note})\n", role.as_str())),
                 None => text.push_str(&format!("  role        {}\n", role.as_str())),
             }
@@ -1284,7 +1422,7 @@ impl OpenedAgentTab {
             obj.insert("agent".into(), json!(self.agent));
             if let Some(role) = self.role {
                 obj.insert("role".into(), json!(role.as_str()));
-                if let Some(ro) = role.read_only_flag() {
+                if let Some(ro) = self.read_only {
                     obj.insert("read_only".into(), json!(ro));
                 }
             }
@@ -1364,7 +1502,10 @@ pub(crate) fn start_in_folder(
     }
     // Without `--role`, keep exact `origin/main` order and require `--agent`
     // (never auto-default to `claude`).
-    let (selection, prompt, warnings, local_cwd) = if request.role.is_none() {
+    let (selection, prompt, warnings, local_cwd, read_only) = if request.role.is_none() {
+        if request.writable {
+            return Err("--writable can only be used with --role reviewer.".into());
+        }
         let Some(agent_name) = request.agent.as_deref() else {
             return Err("'agent' or 'role' is required.".into());
         };
@@ -1401,8 +1542,13 @@ pub(crate) fn start_in_folder(
             check_prompt(agent, prompt)?;
         }
         let local_cwd = validate_and_resolve_tab_cwd(&request.cwd)?;
-        (selection, prompt, validation.warnings, local_cwd)
+        (selection, prompt, validation.warnings, local_cwd, None)
     } else {
+        if request.writable
+            && request.role.as_deref() != Some(crate::roles::AgentRole::Reviewer.as_str())
+        {
+            return Err("--writable can only be used with --role reviewer.".into());
+        }
         let prompt = check_offline_agent_inputs(
             request.role.as_deref(),
             request.agent.as_deref(),
@@ -1423,13 +1569,14 @@ pub(crate) fn start_in_folder(
             env,
             patience,
         )?;
-        let warnings = check_agent_options(
+        let (warnings, read_only) = check_agent_options(
             &selection,
             request.auth_source.as_deref(),
+            request.writable,
             prompt.as_deref(),
             &env.catalog,
         )?;
-        (selection, prompt, warnings, local_cwd)
+        (selection, prompt, warnings, local_cwd, read_only)
     };
     let agent = selection.agent;
     let args = agent.build_args(
@@ -1437,8 +1584,17 @@ pub(crate) fn start_in_folder(
         selection.model.as_deref(),
         selection.effort.as_deref(),
         prompt,
+        read_only == Some(true),
     );
-    let launch = Launch::new(&env.temp, agent, &args)?;
+    let ro_socket = fs::canonicalize(&env.socket).unwrap_or_else(|_| env.socket.clone());
+    let ro_meta = (read_only == Some(true)).then(|| {
+        let mut obj = json!({ "socket": ro_socket });
+        if let Some(dir) = &local_cwd {
+            obj["cwd"] = json!(dir);
+        }
+        obj
+    });
+    let launch = Launch::new(&env.temp, agent, &args, ro_meta.as_ref())?;
     let line = format!(
         "{} {GROUP} {EXEC} {}",
         quoted(&env.exe)?,
@@ -1498,7 +1654,10 @@ pub(crate) fn start_in_folder(
             }
         };
         let ro_note = if maybe_tab {
-            match selection.role.and_then(|r| r.read_only_note()) {
+            match selection
+                .role
+                .and_then(|r| crate::roles::read_only_note_for(r, read_only))
+            {
                 Some(note) => format!(" ({note})"),
                 None => String::new(),
             }
@@ -1513,7 +1672,7 @@ pub(crate) fn start_in_folder(
         });
         if maybe_tab {
             if let Some(role) = selection.role {
-                if let Some(ro) = role.read_only_flag() {
+                if let Some(ro) = read_only {
                     return out.with_meta(json!({"role": role.as_str(), "read_only": ro}));
                 }
             }
@@ -1529,6 +1688,7 @@ pub(crate) fn start_in_folder(
         tab: opened,
         agent: agent.name().to_owned(),
         role: selection.role,
+        read_only,
         cwd: actual_cwd,
         session_id,
         workspace,
@@ -1562,6 +1722,10 @@ pub fn tab_open_from_tool(args: &Map<String, Value>) -> Result<TabOpenRequest, S
             "focus" => {
                 let focus = value.as_bool().ok_or("'focus' must be a boolean.")?;
                 request.focus = Some(focus);
+            }
+            "writable" => {
+                let writable = value.as_bool().ok_or("'writable' must be a boolean.")?;
+                request.writable = writable;
             }
             "reuse_existing" => {
                 let reuse = value

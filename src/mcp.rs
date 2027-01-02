@@ -593,10 +593,16 @@ fn open_tab_tool_schema() -> Value {
                     "type": "string",
                     "enum": crate::roles::AgentRole::NAMES,
                     "description": format!(
-                        "Optional role default from the calling Profile (flags override profile defaults, which override built-in defaults; changing 'agent' drops prior model and effort). Note: '{}' is currently writable (read_only: false until #515); '{}' writes files and reports read_only: false; and codex 'persistent' warns that messages queue (#510).",
+                        "Optional role default from the calling Profile (flags override profile defaults, which override built-in defaults; changing 'agent' drops prior model and effort). Note: '{}' is read-only when its agent supports it (currently {}; unsupported: {}, refused unless 'writable: true' is set by the user); '{}' writes files and reports read_only: false; and codex 'persistent' warns that messages queue (#510).",
                         crate::roles::read_only_pending_names(),
+                        crate::roles::read_only_supported_agents(),
+                        crate::roles::read_only_unsupported_agents(),
                         crate::roles::AgentRole::Planner.as_str()
                     )
+                },
+                "writable": {
+                    "type": "boolean",
+                    "description": "Explicit user opt-in allowing write access when 'role' is 'reviewer' and the agent has no reliable read-only mode (reports read_only: false). Agents must set this only when the user explicitly asked for it. Refused without role 'reviewer'."
                 },
                 "model": {
                     "type": "string",
@@ -666,10 +672,16 @@ pub fn tool_definitions() -> Value {
                         "type": "string",
                         "enum": crate::roles::AgentRole::NAMES,
                         "description": format!(
-                            "Optional role default from the calling Profile (flags override profile defaults, which override built-in defaults; changing 'agent' drops prior model and effort). Note: '{}' is currently writable (read_only: false until #515); '{}' writes files and reports read_only: false; and codex 'persistent' warns that messages queue (#510).",
+                            "Optional role default from the calling Profile (flags override profile defaults, which override built-in defaults; changing 'agent' drops prior model and effort). Note: '{}' is read-only when its agent supports it (currently {}; unsupported: {}, refused unless 'writable: true' is set by the user); '{}' writes files and reports read_only: false; and codex 'persistent' warns that messages queue (#510).",
                             crate::roles::read_only_pending_names(),
+                            crate::roles::read_only_supported_agents(),
+                            crate::roles::read_only_unsupported_agents(),
                             crate::roles::AgentRole::Planner.as_str()
                         )
+                    },
+                    "writable": {
+                        "type": "boolean",
+                        "description": "Explicit user opt-in allowing write access when 'role' is 'reviewer' and the agent has no reliable read-only mode (reports read_only: false). Agents must set this only when the user explicitly asked for it. Refused without role 'reviewer'."
                     },
                     "agent": {"type": "string", "enum": crate::new_work::AGENTS},
                     "model": {"type": "string"},

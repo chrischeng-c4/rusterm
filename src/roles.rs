@@ -80,30 +80,191 @@ impl AgentRole {
         }
     }
 
-    /// `reviewer` (until #515) and `planner` (writable role: writes Folio
-    /// designs and uses `gh` for agreed issues) explicitly report
-    /// `read_only: false`.
-    pub const fn read_only_flag(self) -> Option<bool> {
+    /// Built-in default write mode for this role. For `reviewer`, derived from
+    /// [`read_only_support`] for the default agent; `planner` is always
+    /// writable (`Some(false)`).
+    pub fn read_only_flag(self) -> Option<bool> {
         match self {
-            Self::Reviewer | Self::Planner => Some(false),
+            Self::Reviewer => {
+                let spec = self.default_spec();
+                Some(matches!(
+                    AgentKind::parse(&spec.agent).map(read_only_support),
+                    Some(ReadOnlySupport::Supported { .. })
+                ))
+            }
+            Self::Planner => Some(false),
             Self::Console | Self::Worker => None,
         }
     }
 
-    /// Human-readable write-mode note for CLI text output. Only `reviewer`
-    /// mentions `#515`; `planner` writes files and is not a read-only role.
-    pub const fn read_only_note(self) -> Option<&'static str> {
-        match self {
-            Self::Reviewer => Some("read_only: false; this tab can write files until #515"),
-            Self::Planner => Some("read_only: false"),
-            Self::Console | Self::Worker => None,
-        }
+    /// Human-readable write-mode note for CLI text output for this role's
+    /// default write mode.
+    pub fn read_only_note(self) -> Option<&'static str> {
+        read_only_note_for(self, self.read_only_flag())
     }
 
-    /// Whether this role waits for #515 to become read-only.
-    pub const fn read_only_pending_515(self) -> bool {
+    /// Whether this role has a read-only mode defined by `#515` (supported or
+    /// refused without `--writable`).
+    pub const fn enforces_read_only(self) -> bool {
         matches!(self, Self::Reviewer)
     }
+}
+
+/// Measured interactive read-only support for an agent (#515, `docs/agents.md`).
+///
+/// This is the single source of truth for which agents can run `--role reviewer`
+/// in read-only mode. Adding read-only support for another agent (for example
+/// Codex after its second measurement) changes only this table and its argument
+/// builder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadOnlySupport {
+    /// Reliable interactive read-only mode measured on a real CLI.
+    Supported {
+        /// Version recorded in `docs/agents.md`.
+        measured_version: &'static str,
+    },
+    /// No reliable interactive read-only mode exists (refused without `--writable`).
+    Unsupported {
+        /// Plain-language reason shown in errors and `rusterm profile roles`.
+        reason: &'static str,
+    },
+}
+
+/// Single table of measured interactive read-only support per agent (#515).
+pub const fn read_only_support(agent: AgentKind) -> ReadOnlySupport {
+    match agent {
+        AgentKind::Claude => ReadOnlySupport::Supported {
+            measured_version: "2.1.358",
+        },
+        AgentKind::Agy => ReadOnlySupport::Unsupported {
+            reason: "agy can run git outside its sandbox with allowed git rules and cannot report over a Unix socket inside the sandbox (docs/agents.md)",
+        },
+        AgentKind::Codex => ReadOnlySupport::Unsupported {
+            reason: "codex has no reliable read-only mode that can report over a Unix socket yet (docs/agents.md)",
+        },
+    }
+}
+
+/// Returns the fixed, measured read-only CLI flags (without `--settings`) for
+/// an agent when supported. No bypass flags are ever included.
+pub const fn read_only_flags(agent: AgentKind) -> &'static [&'static str] {
+    match agent {
+        AgentKind::Claude => &[
+            "--permission-mode",
+            "dontAsk",
+            "--tools",
+            "Read,Glob,Grep,Bash",
+        ],
+        AgentKind::Agy | AgentKind::Codex => &[],
+    }
+}
+
+/// Builds the measured Claude Code read-only `--settings` JSON object (#515).
+pub fn claude_read_only_settings(
+    worktree: &std::path::Path,
+    control_socket: &std::path::Path,
+) -> Value {
+    json!({
+        "sandbox": {
+            "enabled": true,
+            "autoAllowBashIfSandboxed": true,
+            "failIfUnavailable": true,
+            "allowUnsandboxedCommands": false,
+            "filesystem": {
+                "denyWrite": [worktree],
+            },
+            "network": {
+                "allowUnixSockets": [control_socket],
+            },
+        }
+    })
+}
+
+/// Merges optional `RUSTERM_CLAUDE_SETTINGS` JSON into the read-only sandbox
+/// settings. Read-only `sandbox` keys always win and cannot be weakened; if
+/// `base_json` is empty or invalid, returns `read_only` unchanged.
+pub fn merge_claude_settings(base_json: &str, read_only: &Value) -> Value {
+    let Ok(Value::Object(mut merged)) = serde_json::from_str::<Value>(base_json) else {
+        return read_only.clone();
+    };
+    if let Some(ro_map) = read_only.as_object() {
+        for (key, ro_val) in ro_map {
+            if key == "sandbox" {
+                if let (Some(Value::Object(existing)), Some(ro_sandbox)) =
+                    (merged.get_mut("sandbox"), ro_val.as_object())
+                {
+                    for (sk, sv) in ro_sandbox {
+                        existing.insert(sk.clone(), sv.clone());
+                    }
+                    continue;
+                }
+            }
+            merged.insert(key.clone(), ro_val.clone());
+        }
+    }
+    Value::Object(merged)
+}
+
+/// Resolves the effective `read_only` value for `(role, agent, writable)`.
+/// Refuses `--writable` without `--role reviewer`, and refuses unsupported
+/// reviewer agents without `--writable`.
+pub fn read_only_for_agent(
+    role: AgentRole,
+    agent: &str,
+    writable: bool,
+) -> Result<Option<bool>, String> {
+    if !role.enforces_read_only() {
+        if writable {
+            return Err("--writable can only be used with --role reviewer.".into());
+        }
+        return Ok(role.read_only_flag());
+    }
+    if writable {
+        return Ok(Some(false));
+    }
+    let kind = AgentKind::parse(agent).ok_or_else(|| format!("unknown agent {agent:?}."))?;
+    match read_only_support(kind) {
+        ReadOnlySupport::Supported { .. } => Ok(Some(true)),
+        ReadOnlySupport::Unsupported { reason } => Err(format!(
+            "--role reviewer with {agent} is refused: {reason}. Choose another agent (for example --agent claude) or pass --writable (MCP: writable: true) if the user explicitly agreed to write access."
+        )),
+    }
+}
+
+/// Human-readable write-mode note for CLI text output.
+pub const fn read_only_note_for(role: AgentRole, read_only: Option<bool>) -> Option<&'static str> {
+    match (role, read_only) {
+        (AgentRole::Reviewer, Some(true)) => Some("read_only: true"),
+        (AgentRole::Reviewer, Some(false)) => Some("read_only: false; writable opt-in"),
+        (AgentRole::Planner, Some(false)) => Some("read_only: false"),
+        _ => None,
+    }
+}
+
+/// Comma-separated agent names that currently support reliable read-only review.
+pub fn read_only_supported_agents() -> &'static str {
+    static TEXT: LazyLock<String> = LazyLock::new(|| {
+        [AgentKind::Claude, AgentKind::Agy, AgentKind::Codex]
+            .into_iter()
+            .filter(|a| matches!(read_only_support(*a), ReadOnlySupport::Supported { .. }))
+            .map(AgentKind::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    TEXT.as_str()
+}
+
+/// Comma-separated agent names that currently do NOT support reliable read-only review.
+pub fn read_only_unsupported_agents() -> &'static str {
+    static TEXT: LazyLock<String> = LazyLock::new(|| {
+        [AgentKind::Claude, AgentKind::Agy, AgentKind::Codex]
+            .into_iter()
+            .filter(|a| matches!(read_only_support(*a), ReadOnlySupport::Unsupported { .. }))
+            .map(AgentKind::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    TEXT.as_str()
 }
 
 /// Pipe-separated role names derived from [`AgentRole::ALL`].
@@ -118,12 +279,12 @@ pub fn names_comma() -> &'static str {
     TEXT.as_str()
 }
 
-/// Comma-separated role names that wait for #515 to become read-only.
+/// Comma-separated role names that enforce read-only mode (#515).
 pub fn read_only_pending_names() -> &'static str {
     static TEXT: LazyLock<String> = LazyLock::new(|| {
         AgentRole::ALL
             .iter()
-            .filter(|r| r.read_only_pending_515())
+            .filter(|r| r.enforces_read_only())
             .map(|r| r.as_str())
             .collect::<Vec<_>>()
             .join(", ")
@@ -408,6 +569,31 @@ impl RoleDefaults {
     }
 }
 
+fn insert_read_only_fields(obj: &mut Map<String, Value>, role: AgentRole, agent: Option<&str>) {
+    if role == AgentRole::Reviewer {
+        match agent.and_then(AgentKind::parse).map(read_only_support) {
+            Some(ReadOnlySupport::Supported { measured_version }) => {
+                obj.insert("read_only".into(), json!(true));
+                obj.insert("read_only_supported".into(), json!(true));
+                obj.insert("read_only_measured_version".into(), json!(measured_version));
+            }
+            Some(ReadOnlySupport::Unsupported { reason }) => {
+                obj.insert("read_only".into(), json!(false));
+                obj.insert("read_only_supported".into(), json!(false));
+                obj.insert("read_only_reason".into(), json!(reason));
+            }
+            None => {
+                obj.insert("read_only".into(), json!(false));
+                obj.insert("read_only_supported".into(), json!(false));
+            }
+        }
+        return;
+    }
+    if let Some(ro) = role.read_only_flag() {
+        obj.insert("read_only".into(), json!(ro));
+    }
+}
+
 fn describe_spec(
     role: AgentRole,
     source: RoleSource,
@@ -423,9 +609,7 @@ fn describe_spec(
         obj.insert("effort".into(), json!(effort));
     }
     obj.insert("source".into(), json!(source.as_str()));
-    if let Some(ro) = role.read_only_flag() {
-        obj.insert("read_only".into(), json!(ro));
-    }
+    insert_read_only_fields(&mut obj, role, Some(&spec.agent));
     if let Some(w) = warning {
         obj.insert("warning".into(), json!(w));
     }
@@ -502,6 +686,16 @@ fn parse_entry(role: AgentRole, raw: &Value) -> Result<Option<RoleSpec>, String>
     }
 }
 
+fn resolved_read_only(role: AgentRole, agent: &str) -> Option<bool> {
+    if role == AgentRole::Reviewer {
+        return Some(matches!(
+            AgentKind::parse(agent).map(read_only_support),
+            Some(ReadOnlySupport::Supported { .. })
+        ));
+    }
+    role.read_only_flag()
+}
+
 fn apply_flags(
     role: AgentRole,
     source: RoleSource,
@@ -528,13 +722,14 @@ fn apply_flags(
             flags.effort.clone().or(base.effort),
         ),
     };
+    let read_only = resolved_read_only(role, &agent);
     ResolvedRole {
         role,
         source,
         agent,
         model,
         effort,
-        read_only: role.read_only_flag(),
+        read_only,
     }
 }
 
@@ -570,7 +765,7 @@ pub fn resolve_role(
                                 agent: flag_agent.clone(),
                                 model: flags.model.clone(),
                                 effort: flags.effort.clone(),
-                                read_only: role.read_only_flag(),
+                                read_only: resolved_read_only(role, flag_agent),
                             });
                         }
                     }
@@ -610,7 +805,7 @@ pub fn resolve_from_profile_json(
                     agent: flag_agent.clone(),
                     model: flags.model.clone(),
                     effort: flags.effort.clone(),
-                    read_only: role.read_only_flag(),
+                    read_only: resolved_read_only(role, flag_agent),
                 });
             }
         }
@@ -636,7 +831,7 @@ pub fn resolve_from_profile_json(
                         agent: flag_agent.clone(),
                         model: flags.model.clone(),
                         effort: flags.effort.clone(),
-                        read_only: role.read_only_flag(),
+                        read_only: resolved_read_only(role, flag_agent),
                     });
                 }
             }

@@ -1047,6 +1047,7 @@ fn the_tool_takes_the_same_request() {
         base: Some("main".into()),
         agent: Some("claude".into()),
         role: None,
+        writable: false,
         model: Some("haiku".into()),
         effort: Some("low".into()),
         session_name: Some("n".into()),
@@ -3505,6 +3506,7 @@ fn tab_open_role_console_resolves_profile_and_reviewer_reports_read_only_false()
     let rev_req = new_work::TabOpenRequest {
         cwd: rev_dir.to_str().unwrap().into(),
         role: Some("reviewer".into()),
+        writable: true,
         ..new_work::TabOpenRequest::default()
     };
     let rev_opened =
@@ -3836,6 +3838,7 @@ fn review_point_8_and_10_reviewer_failure_and_mcp_report_read_only_false() {
             plain.to_str().unwrap(),
             "--role",
             "reviewer",
+            "--writable",
             "--json",
         ],
     )
@@ -3879,7 +3882,8 @@ fn review_point_8_and_10_reviewer_failure_and_mcp_report_read_only_false() {
                 "name": "rusterm_open_tab",
                 "arguments": {
                     "cwd": cwd.to_str().unwrap(),
-                    "role": "reviewer"
+                    "role": "reviewer",
+                    "writable": true
                 }
             }
         });
@@ -4165,6 +4169,7 @@ fn round2_point_6_reviewer_lost_tab_open_reply_reports_read_only_false() {
             plain.to_str().unwrap(),
             "--role",
             "reviewer",
+            "--writable",
             "--json",
         ],
     )
@@ -4387,6 +4392,7 @@ fn round4_point_1_tab_open_role_resolves_symlink_cwd_once() {
     let req = new_work::TabOpenRequest {
         cwd: link.to_str().unwrap().into(),
         role: Some("reviewer".into()),
+        writable: true,
         ..new_work::TabOpenRequest::default()
     };
     let _ = new_work::open_in_folder(&req, &env);

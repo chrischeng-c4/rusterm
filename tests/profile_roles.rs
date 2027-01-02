@@ -1102,8 +1102,8 @@ fn every_role_appears_in_help_errors_and_mcp_schemas() {
                 );
                 if role == AgentRole::Reviewer {
                     assert!(
-                        desc.contains("until #515"),
-                        "reviewer must still mention until #515 in {tool_name}: {desc}"
+                        desc.contains("read-only") && desc.contains("writable: true"),
+                        "reviewer must describe read-only support and writable opt-in in {tool_name}: {desc}"
                     );
                 }
             }
@@ -1127,6 +1127,7 @@ fn planner_output_and_mcp_text_do_not_say_until_515() {
         session_name: "ws:plan".into(),
         agent: "claude".into(),
         role: Some(AgentRole::Planner),
+        read_only: Some(false),
         waits: false,
         warnings: Vec::new(),
     };
@@ -1142,6 +1143,7 @@ fn planner_output_and_mcp_text_do_not_say_until_515() {
         tab: json!({"session_id": 1}),
         agent: "claude".into(),
         role: Some(AgentRole::Planner),
+        read_only: Some(false),
         cwd: PathBuf::from("/repo"),
         session_id: 1,
         workspace: "ws".into(),
@@ -1157,23 +1159,38 @@ fn planner_output_and_mcp_text_do_not_say_until_515() {
     );
     assert_eq!(opened.json()["read_only"], false);
 
-    // Reviewer keeps "until #515" in its text output.
+    // Read-only reviewer reports read_only: true; writable opt-in reports read_only: false.
     let mut rev_started = started;
     rev_started.role = Some(AgentRole::Reviewer);
+    rev_started.read_only = Some(true);
     assert!(
-        rev_started.text().contains("until #515"),
+        rev_started.text().contains("read_only: true"),
+        "{}",
+        rev_started.text()
+    );
+    rev_started.read_only = Some(false);
+    assert!(
+        rev_started.text().contains("read_only: false"),
         "{}",
         rev_started.text()
     );
     let mut rev_opened = opened;
     rev_opened.role = Some(AgentRole::Reviewer);
+    rev_opened.read_only = Some(true);
     assert!(
-        rev_opened.text().contains("until #515"),
+        rev_opened.text().contains("read_only: true"),
+        "{}",
+        rev_opened.text()
+    );
+    rev_opened.read_only = Some(false);
+    assert!(
+        rev_opened.text().contains("read_only: false"),
         "{}",
         rev_opened.text()
     );
 
-    // MCP role descriptions must not attach "until #515" to planner; only reviewer.
+    // MCP role descriptions describe reviewer read-only support and writable opt-in,
+    // and never tie planner to #515.
     let tools = rusterm::mcp::tool_definitions();
     let list = tools.as_array().unwrap();
     for tool_name in [new_work::TOOL, "rusterm_open_tab"] {
@@ -1184,7 +1201,8 @@ fn planner_output_and_mcp_text_do_not_say_until_515() {
         assert!(desc.contains("reviewer"), "{tool_name}: {desc}");
         assert!(desc.contains("planner"), "{tool_name}: {desc}");
         assert!(desc.contains("read_only: false"), "{tool_name}: {desc}");
-        assert!(desc.contains("until #515"), "{tool_name}: {desc}");
+        assert!(desc.contains("read-only"), "{tool_name}: {desc}");
+        assert!(desc.contains("writable: true"), "{tool_name}: {desc}");
         for clause in desc.split([',', ';', '.']) {
             if clause.contains("planner") {
                 assert!(

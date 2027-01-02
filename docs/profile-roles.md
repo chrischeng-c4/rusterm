@@ -10,7 +10,7 @@ Each Rusterm Profile stores optional defaults for four agent roles (`console`, `
 | --- | --- | --- | --- | --- |
 | `console` | `claude` | `opus` | `low` | writable |
 | `worker` | `agy` | `gemini-helium` | `high` | writable |
-| `reviewer` | `codex` | `gpt-6.3-astra` | `persistent` | writable (`read_only: false` until [#515](https://github.com/chrischeng-c4/rusterm/issues/515)) |
+| `reviewer` | `codex` | `gpt-6.3-astra` | `persistent` | read-only when agent supports it (currently `claude` only; `codex` and `agy` refused without `--writable`, [#515](https://github.com/chrischeng-c4/rusterm/issues/515)) |
 | `planner` | `claude` | `opus` | `high` | writable (`read_only: false`; not a read-only role) |
 
 The `console` built-in default effort is `low` because careful judgment moves to `planner` before the work and to `reviewer` after it; `console` hands out work, follows progress, and passes questions on. A saved `console` entry keeps its own effort.
@@ -37,7 +37,13 @@ When `--role <console|worker|reviewer|planner>` (or MCP `role`) is supplied:
 4. **Unified catalog validation**: every resolved `(agent, model, effort)` goes straight through `agent_catalog::validate` ([agent-catalog.md](agent-catalog.md)). There is no separate compatibility table and no validation special case for `persistent`.
 5. **Pre-launch executable check**: when `--role` is used, Rusterm checks executable availability from the caller's environment/`PATH` (and for non-native `claude` profiles also checks the real Claude Code installation via `auth::binary()`) before running `git`, creating a worktree, or calling `tab.open`. If missing, the command stops and explains why. Note that if the caller's `PATH` contains the agent while the new tab's `PATH` does not, pre-launch checking cannot reliably see the tab's future `PATH`; `wt exec` detects it after the worktree/tab are created and leaves them in place with an error.
 6. **`persistent` queuing warning**: when `--role` resolves to `codex` with effort `persistent`, Rusterm emits a warning that `persistent` can stay busy for a long time and messages sent to that tab will queue ([#510](https://github.com/chrischeng-c4/rusterm/issues/510)). Validation itself still follows `agent_catalog` uniformly.
-7. **Writable `reviewer` and `planner`**: until [#515](https://github.com/chrischeng-c4/rusterm/issues/515) lands, `--role reviewer` opens a writable tab and reports `read_only: false` in both text output and `--json`. A `planner` writes files (such as screen designs in Folio, approved by the owner before tests and code) and uses `gh` to draft, correct, and publish agreed issues; it is not a read-only role, and `--role planner` keeps reporting `read_only: false`.
+7. **Read-only `reviewer` and writable `planner` ([#515](https://github.com/chrischeng-c4/rusterm/issues/515))**: `src/roles.rs` holds one table (`read_only_support`) derived from `docs/agents.md`:
+   - `claude` (measured `2.1.358`): **supported** — launched with `--permission-mode dontAsk --tools Read,Glob,Grep,Bash --settings <json>` (`sandbox.enabled: true`, `autoAllowBashIfSandboxed: true`, `failIfUnavailable: true`, `allowUnsandboxedCommands: false`, `filesystem.denyWrite: [<worktree>]`, `network.allowUnixSockets: [<control_socket>]`), reporting `read_only: true`. Existing `RUSTERM_CLAUDE_SETTINGS` (such as `statusLine`) is merged without weakening `sandbox`.
+   - `agy`: **unsupported** — can run `git` outside its sandbox with allowed `git` rules and cannot report over a Unix socket inside the sandbox. Refused without `--writable`.
+   - `codex`: **unsupported** — no reliable read-only mode that can report over a Unix socket yet (pending second measurement). Refused without `--writable`.
+   - **`--writable` (MCP `writable: true`)**: explicit user opt-in allowing an unsupported `reviewer` agent to launch with write access (`read_only: false` in text and `--json`). Agents must set it only when the user explicitly asked for it. Refused without `--role reviewer`.
+   - **Limits**: read-only protects local files against mistakes and is **not a security boundary**. It does not block GitHub actions or anything the user explicitly allows in the agent afterwards. Continuing a conversation across restart (Rule 6, waiting on `#573`) and blocking mutating control-socket calls from a read-only tab (Rule 12, waiting on `#446`) are tracked in `#515`.
+   - A `planner` writes files (such as screen designs in Folio, approved by the owner before tests and code) and uses `gh` to draft, correct, and publish agreed issues; it is not a read-only role, and `--role planner` keeps reporting `read_only: false`.
 8. **Unchanged without `--role`**: omitting `--role` keeps the exact existing behavior (no `profile.current` call, no extra fields in text/JSON output, same pre-existing launch path).
 
 ## Inspection and user-controlled updates
@@ -48,7 +54,7 @@ rusterm profile roles set <console|worker|reviewer|planner> --agent <claude|agy|
 rusterm profile roles reset <console|worker|reviewer|planner> [--profile <name-or-id>] [--json]
 ```
 
-- `profile.current` and `profile.list` expose read-only `roles` (showing `source`: `"default"` or `"profile"`, resolved fields, `read_only: false` for `reviewer` and `planner`, and raw/warning metadata for invalid saved entries).
+- `profile.current` and `profile.list` expose read-only `roles` (showing `source`: `"default"` or `"profile"`, resolved fields, `read_only` / `read_only_supported` / `read_only_reason` or `read_only_measured_version` for `reviewer`, `read_only: false` for `planner`, and raw/warning metadata for invalid saved entries).
 - `profile.roles` (read-only when no `action` is supplied) returns the profile's roles and any warnings. Passing `profile: null` is treated as omitted, matching other RPCs.
 - `profile roles set` validates `(agent, model, effort)` through `agent_catalog::validate` in the CLI before sending `profile.roles` (`action: "set"`) over the control socket; the server performs syntax validation via `agent_catalog::check_syntax` without blocking the UI thread.
 - `profile roles reset` removes the saved override for that role so it falls back to the built-in default.
@@ -68,8 +74,8 @@ Profile settings (`src/profile_view.rs`, `src/profile_roles_ui.rs`) is a second 
 ## Launch syntax
 
 ```text
-rusterm wt new <name> --role console|worker|reviewer|planner [--agent <agent>] [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
-rusterm tab open --cwd <dir> --role console|worker|reviewer|planner [--agent <agent>] [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
+rusterm wt new <name> --role console|worker|reviewer|planner [--writable] [--agent <agent>] [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
+rusterm tab open --cwd <dir> --role console|worker|reviewer|planner [--writable] [--agent <agent>] [--model <model>] [--effort <level>] [--prompt-file <file>] [--bg] [--json]
 ```
 
-MCP tools `rusterm_new_worktree` and `rusterm_open_tab` accept optional `role` (`"console"`, `"worker"`, `"reviewer"`, `"planner"`). For `tab open`, `--role` obeys the same restrictions as `--agent`: it requires an existing `--cwd` and cannot be combined with `--cmd`, `--reuse`, `--worktree`, `--branch`, or `--base`.
+MCP tools `rusterm_new_worktree` and `rusterm_open_tab` accept optional `role` (`"console"`, `"worker"`, `"reviewer"`, `"planner"`) and optional `writable` (`boolean`, allowed only with `role: "reviewer"` when the user explicitly agreed to write access). For `tab open`, `--role` obeys the same restrictions as `--agent`: it requires an existing `--cwd` and cannot be combined with `--cmd`, `--reuse`, `--worktree`, `--branch`, or `--base`.

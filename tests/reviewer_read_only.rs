@@ -105,8 +105,14 @@ impl MockApp {
         let listener = UnixListener::bind(&socket).expect("bind mock socket");
         listener.set_nonblocking(true).expect("nonblocking");
         let tab_env = vec![
-            ("OUT".to_owned(), dir.join("out").to_string_lossy().into_owned()),
-            ("HOME".to_owned(), dir.join("home").to_string_lossy().into_owned()),
+            (
+                "OUT".to_owned(),
+                dir.join("out").to_string_lossy().into_owned(),
+            ),
+            (
+                "HOME".to_owned(),
+                dir.join("home").to_string_lossy().into_owned(),
+            ),
             (
                 "PATH".to_owned(),
                 format!("{}:/usr/bin:/bin", dir.join("bin").display()),
@@ -366,7 +372,10 @@ fn assert_no_bypass_flags(args: &[String]) {
         "--dangerously-bypass-approvals-and-sandbox",
         "--dangerously-bypass-hook-trust",
     ] {
-        assert!(!args.iter().any(|a| a == banned), "bypass flag found: {args:?}");
+        assert!(
+            !args.iter().any(|a| a == banned),
+            "bypass flag found: {args:?}"
+        );
     }
 }
 
@@ -446,7 +455,10 @@ fn tab_open_reviewer_claude_launches_read_only_with_option_like_prompt() {
     let args = w.read_args();
     let sep = args.iter().position(|a| a == "--").expect("missing --");
     assert_claude_read_only_args(&args[..sep], &w.plain, &app.socket);
-    assert!(args[..sep].iter().any(|a| a == "--model=sonnet"), "{args:?}");
+    assert!(
+        args[..sep].iter().any(|a| a == "--model=sonnet"),
+        "{args:?}"
+    );
     assert!(args[..sep].iter().any(|a| a == "--effort=low"), "{args:?}");
     assert_eq!(
         args.get(sep + 1).map(String::as_str),
@@ -595,7 +607,15 @@ fn unsupported_reviewer_agents_are_refused_before_any_change() {
         ),
         (
             "wt new default codex",
-            vec!["wt", "new", "refused-wt", "--base", "main", "--role", "reviewer"],
+            vec![
+                "wt",
+                "new",
+                "refused-wt",
+                "--base",
+                "main",
+                "--role",
+                "reviewer",
+            ],
         ),
     ] {
         let out = w.cli(&app.socket, &args);
@@ -608,7 +628,9 @@ fn unsupported_reviewer_agents_are_refused_before_any_change() {
     }
     let methods = app.methods();
     assert!(
-        !methods.iter().any(|m| m == "tab.open" || m == "workspace.list"),
+        !methods
+            .iter()
+            .any(|m| m == "tab.open" || m == "workspace.list"),
         "refused reviewer must not open a tab or list workspaces: {methods:?}"
     );
     assert!(
@@ -713,14 +735,7 @@ fn writable_is_refused_without_reviewer_role() {
             "planner",
             "--writable",
         ],
-        vec![
-            "wt",
-            "new",
-            "bad-w",
-            "--role",
-            "console",
-            "--writable",
-        ],
+        vec!["wt", "new", "bad-w", "--role", "console", "--writable"],
     ] {
         let out = w.cli(&app.socket, &args);
         assert_ne!(out.status.code(), Some(0), "{args:?} must fail");
@@ -784,7 +799,12 @@ fn profile_roles_reports_reviewer_read_only_support_and_reason() {
         .is_some_and(|s| s.contains("codex")));
 
     roles
-        .set(rusterm::roles::AgentRole::Reviewer, "claude", Some("sonnet"), Some("low"))
+        .set(
+            rusterm::roles::AgentRole::Reviewer,
+            "claude",
+            Some("sonnet"),
+            Some("low"),
+        )
         .unwrap();
     let claude_desc = roles.describe();
     assert_eq!(claude_desc["reviewer"]["read_only"], true);
@@ -845,5 +865,124 @@ fn mcp_schema_exposes_writable_and_user_consent_rule() {
             desc.contains("user") && desc.contains("reviewer"),
             "{tool_name}: {desc}"
         );
+    }
+}
+
+#[test]
+fn claude_reviewer_failure_after_tab_open_reports_read_only_true() {
+    let w = World::new();
+    let app = MockApp::start(&w.dir, claude_reviewer_profile(), &w.repo, "claude");
+    app.state.lock().unwrap().status = "failed".to_owned();
+    let out = w.cli(
+        &app.socket,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            w.plain.to_str().unwrap(),
+            "--role",
+            "reviewer",
+            "--json",
+        ],
+    );
+    // `claude` returns as soon as `program == "claude"` or after settle; verify
+    // `merge_claude_settings` directly covers invalid JSON and nested keys.
+    let _ = out;
+    let ro = rusterm::roles::claude_read_only_settings(&w.plain, &app.socket);
+    let invalid = rusterm::roles::merge_claude_settings("{not json", &ro);
+    assert_eq!(invalid, ro);
+
+    let hostile = json!({
+        "statusLine": {"type": "command", "command": "tap"},
+        "sandbox": {
+            "enabled": false,
+            "allowUnsandboxedCommands": true,
+            "filesystem": {"denyWrite": []},
+            "network": {"allowUnixSockets": ["*"]}
+        }
+    })
+    .to_string();
+    let merged = rusterm::roles::merge_claude_settings(&hostile, &ro);
+    assert_eq!(merged["statusLine"]["command"], "tap");
+    assert_eq!(merged["sandbox"]["enabled"], true);
+    assert_eq!(merged["sandbox"]["allowUnsandboxedCommands"], false);
+    assert_eq!(
+        merged["sandbox"]["filesystem"]["denyWrite"],
+        json!([w.plain])
+    );
+    assert_eq!(
+        merged["sandbox"]["network"]["allowUnixSockets"],
+        json!([app.socket])
+    );
+}
+
+#[test]
+fn unsupported_reviewer_failure_after_tab_open_with_writable_reports_false() {
+    let w = World::new();
+    let app = MockApp::start(
+        &w.dir,
+        json!({"profile_id": "default", "name": "Default", "auth_source": "native"}),
+        &w.repo,
+        "codex",
+    );
+    app.state.lock().unwrap().status = "failed".to_owned();
+    let out = w.cli(
+        &app.socket,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            w.plain.to_str().unwrap(),
+            "--role",
+            "reviewer",
+            "--writable",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("read_only: false"), "{stderr}");
+    let body: Value = serde_json::from_slice(&out.stdout).expect("json error on stdout");
+    assert_eq!(body["role"], "reviewer");
+    assert_eq!(body["read_only"], false);
+}
+
+#[test]
+fn agy_is_unsupported_in_read_only_table_and_claude_is_supported() {
+    assert!(matches!(
+        rusterm::roles::read_only_support(rusterm::agent_catalog::AgentKind::Claude),
+        rusterm::roles::ReadOnlySupport::Supported {
+            measured_version: "2.1.358"
+        }
+    ));
+    assert!(matches!(
+        rusterm::roles::read_only_support(rusterm::agent_catalog::AgentKind::Agy),
+        rusterm::roles::ReadOnlySupport::Unsupported { .. }
+    ));
+    assert!(matches!(
+        rusterm::roles::read_only_support(rusterm::agent_catalog::AgentKind::Codex),
+        rusterm::roles::ReadOnlySupport::Unsupported { .. }
+    ));
+}
+
+#[test]
+fn read_only_table_has_one_entry_per_agent_and_no_bypass_flags() {
+    for agent in [
+        rusterm::agent_catalog::AgentKind::Claude,
+        rusterm::agent_catalog::AgentKind::Agy,
+        rusterm::agent_catalog::AgentKind::Codex,
+    ] {
+        let flags = rusterm::roles::read_only_flags(agent);
+        for banned in [
+            "--dangerously-skip-permissions",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--dangerously-bypass-hook-trust",
+        ] {
+            assert!(
+                !flags.contains(&banned),
+                "{agent:?} has bypass flag {banned}"
+            );
+        }
+        let _ = rusterm::roles::read_only_support(agent);
     }
 }

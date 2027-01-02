@@ -6,13 +6,13 @@ One command makes a new worktree on a new branch, opens a tab in it and starts a
 
 ```text
 rusterm wt new <name> [--ws <ws>] [--branch <br>] [--base <ref>]
-               [--role console|worker|reviewer|planner]
+               [--role console|worker|reviewer|planner] [--writable]
                [--agent claude|agy|codex] [--model <model>] [--effort <level>]
                [--session-name <name>]
                [--prompt <text> | --prompt-file <file>] [--bg] [--json]
 ```
 
-The MCP tool `rusterm_new_worktree` does the same, with `name`, `workspace`, `branch`, `base`, `role`, `agent`, `model`, `effort`, `session_name`, `prompt`, `prompt_file` and `background`. See [profile-roles.md](profile-roles.md) for role defaults, precedence, and the writable notes (`reviewer`: `read_only: false` until #515; `planner`: writable role, `read_only: false`).
+The MCP tool `rusterm_new_worktree` does the same, with `name`, `workspace`, `branch`, `base`, `role`, `writable`, `agent`, `model`, `effort`, `session_name`, `prompt`, `prompt_file` and `background`. See [profile-roles.md](profile-roles.md) for role defaults, precedence, read-only reviewer launch and `--writable` opt-in (`#515`), and the writable `planner` note (`read_only: false`).
 
 The command (`rusterm wt new`) and skill (`new-wt`) have shipped; the command words are constants in `src/new_work.rs` and the skill lives in `plugin/skills/new-wt/`.
 
