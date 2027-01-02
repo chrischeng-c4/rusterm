@@ -283,11 +283,17 @@ pub(crate) fn claim_reopen(socket: &Path) -> bool {
         .map_or_else(|err| err.kind() != io::ErrorKind::AlreadyExists, |_| true)
 }
 
-/// The other end went away in the middle of a request.
+/// The other end went away in the middle of a request. Both callers send a
+/// greeting (`Hello`): [`DaemonClient::call_on`] calls [`DaemonClient::check`],
+/// which returns early because `Hello` names no tab, so `NotConnected`
+/// (`ENOTCONN`, os=57 on macOS) means the peer socket is gone.
 fn closed(error: &io::Error) -> bool {
     matches!(
         error.kind(),
-        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
     )
 }
 
@@ -2051,6 +2057,28 @@ mod tests {
             .unwrap_or_else(|| panic!("no answer; errors: {errors:?}"));
         assert_eq!(greetings, 2, "errors: {errors:?}");
         let _ = fs::remove_file(path);
+    }
+
+    /// A greeting whose first old connection fails with `NotConnected`
+    /// (`ENOTCONN`, os=57 on macOS) must count as closed so all remaining idle
+    /// connections are dropped instead of failing another greeting (#559).
+    #[test]
+    fn a_greeting_with_not_connected_counts_as_closed() {
+        let not_connected = io::Error::from(io::ErrorKind::NotConnected);
+        assert!(
+            closed(&not_connected),
+            "NotConnected must be treated as closed: {not_connected}"
+        );
+        for kind in [
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::BrokenPipe,
+        ] {
+            assert!(closed(&io::Error::from(kind)), "{kind:?}");
+        }
+        // A greeting that only timed out says nothing about the other idle connections.
+        assert!(!closed(&io::Error::from(io::ErrorKind::TimedOut)));
+        assert!(!closed(&io::Error::from(io::ErrorKind::WouldBlock)));
     }
 
     /// A bound window keeps greeted connections for the requests of its tabs,
