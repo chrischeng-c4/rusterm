@@ -99,6 +99,7 @@ Preview: `rusterm-preview restart` uses the Preview control socket, its folder, 
 
 ## Limits of the design
 
+- **Read-only reviewer tabs (`#515`).** `SavedTab::read_only` persists the read-only mark in `workspaces.json` (omitted when `false`; a file without it loads as `false`; an older version drops it on save). Reopened closed tabs keep `read_only`. Resuming a read-only Claude Code tab writes `--settings` to `<channel_data_dir>/read-only/<hash>.json` (mode `0600`) and passes `--permission-mode dontAsk --tools Read,Glob,Grep,Bash --settings '<file>'`; if it cannot be written, the tab stays waiting and never resumes writable. Read-only `agy` tabs stay waiting rather than resuming writable.
 - Two windows exist for a short time (old until `started`, new until the old pid is gone). Only the old window writes the file during that time, and only before `started`. The new window reads the file after the old one is gone.
 - If the new window fails after `started` (for example rustermd cannot be reached), the old window is already gone, and the tabs stay in rustermd. The window says why, and the user can start Rusterm again. This is the only case where the user needs to act after a failed restart.
 - The control socket (`/tmp/rusterm-ctl-<uid>.sock`) is held by the old window until `started`. The new window binds it only after the old pid is gone.

@@ -3495,6 +3495,7 @@ fn add_tab(
         last_status: None,
         task_summary: None,
         claude_efforts: Default::default(),
+        read_only: false,
         features: Default::default(),
     });
     (desk, workspace, tabs.len() - 1)

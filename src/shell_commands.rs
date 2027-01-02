@@ -89,6 +89,8 @@ struct Open {
     cmd: Option<String>,
     /// `--session-name`, which was checked.
     name: Option<String>,
+    /// Whether this tab's agent runs read-only (`--role reviewer`, #515).
+    read_only: bool,
 }
 
 /// What the thread of `tab open` found.
@@ -147,6 +149,7 @@ pub(crate) fn tab_open(
         name: text("session_name")
             .map(|name| crate::pane_name::checked(&name))
             .transpose()?,
+        read_only: flag("read_only", false),
     };
     // The folders of the tabs that could be used again. To resolve them asks
     // the disk, so the thread does it.
@@ -331,6 +334,7 @@ fn add_tab_here(
         focus,
         &open.binding,
     )?;
+    tab.read_only = open.read_only;
     let number = tab.live.ok_or("failed to assign session id")?;
     let folder = tab.folder.clone();
     let path = tab.path.as_ref().map(|p| p.to_string_lossy().into_owned());

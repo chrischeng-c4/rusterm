@@ -914,9 +914,13 @@ impl Rusterm {
                 // Input since the check is seen by the terminal itself.
                 let used = live.exit().is_some() || live.claude_session().is_some();
                 let free = state == State::Free && !other && !used;
-                let new = free.then(|| taken.reserve(&key, &wait.tab_id)).flatten();
-                if new.is_some() {
-                    let line = format!("{}\r", crate::agy_resume::line(&id));
+                let resume_cmd = crate::agy_resume::line_for_mode(&id, tab.read_only);
+                let new = free
+                    .then_some(resume_cmd.as_ref())
+                    .flatten()
+                    .and_then(|_| taken.reserve(&key, &wait.tab_id));
+                if let (Some(_), Some(cmd)) = (new, resume_cmd) {
+                    let line = format!("{cmd}\r");
                     let slot = live.agy_slot();
                     let mut seen = slot.lock().unwrap_or_else(PoisonError::into_inner);
                     seen.typed(std::time::Instant::now());
@@ -940,6 +944,9 @@ impl Rusterm {
                 }
                 tab.starting = None;
                 let state = match state {
+                    State::Free if tab.read_only => State::Unknown {
+                        end: Some(id.clone()),
+                    },
                     State::Free if other || (!used && new.is_none()) => State::Elsewhere,
                     state => state,
                 };

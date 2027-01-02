@@ -888,6 +888,145 @@ pub fn check_read_only_version(
     Ok(found)
 }
 
+/// Access decision for a control-socket method called from a read-only tab
+/// (#515, Rule 12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadOnlyAccess {
+    /// Allowed unconditionally for a read-only tab (reads, messages, questions).
+    Allowed,
+    /// Allowed only when the request performs no mutation (checked by method).
+    AllowedIfReadOnly,
+    /// Refused for a read-only tab (starts programs, types, or mutates state).
+    Refused,
+}
+
+/// Complete allow/refuse table for every control-socket method (#515, Rule 12).
+/// A test checks that every method dispatched by `src/lib.rs` appears here so a
+/// newly added method cannot be forgotten.
+pub const CONTROL_METHODS_READ_ONLY_TABLE: &[(&str, ReadOnlyAccess)] = &[
+    // --- Allowed: read-only, messages, questions ---
+    ("profile.current", ReadOnlyAccess::Allowed),
+    ("profile.list", ReadOnlyAccess::Allowed),
+    ("profile.roles", ReadOnlyAccess::AllowedIfReadOnly),
+    ("config.auto_nudge", ReadOnlyAccess::AllowedIfReadOnly),
+    ("workspace.list", ReadOnlyAccess::Allowed),
+    ("workspace.discover", ReadOnlyAccess::Allowed),
+    ("tab.list", ReadOnlyAccess::Allowed),
+    ("tab.closed", ReadOnlyAccess::Allowed),
+    ("tab.status", ReadOnlyAccess::Allowed),
+    ("tab.read", ReadOnlyAccess::Allowed),
+    ("tab.wait", ReadOnlyAccess::Allowed),
+    ("msg.send", ReadOnlyAccess::Allowed),
+    ("msg.history", ReadOnlyAccess::Allowed),
+    ("msg.queue", ReadOnlyAccess::Allowed),
+    ("msg.next", ReadOnlyAccess::Allowed),
+    ("msg.withdraw", ReadOnlyAccess::Allowed),
+    ("ask.user", ReadOnlyAccess::Allowed),
+    ("ask.left", ReadOnlyAccess::Allowed),
+    ("ask.sent", ReadOnlyAccess::Allowed),
+    // --- Refused: starts programs, types into tabs, or changes state ---
+    ("tab.open", ReadOnlyAccess::Refused),
+    ("tab.send", ReadOnlyAccess::Refused),
+    ("tab.close", ReadOnlyAccess::Refused),
+    ("tab.reopen", ReadOnlyAccess::Refused),
+    ("tab.focus", ReadOnlyAccess::Refused),
+    ("tab.pin", ReadOnlyAccess::Refused),
+    ("tab.rename", ReadOnlyAccess::Refused),
+    ("tab.move", ReadOnlyAccess::Refused),
+    ("tab.sort", ReadOnlyAccess::Refused),
+    ("tab.auto_nudge", ReadOnlyAccess::Refused),
+    ("workspace.create", ReadOnlyAccess::Refused),
+    ("workspace.update", ReadOnlyAccess::Refused),
+    ("workspace.select", ReadOnlyAccess::Refused),
+    ("workspace.pin", ReadOnlyAccess::Refused),
+    ("workspace.move", ReadOnlyAccess::Refused),
+    ("workspace.sort", ReadOnlyAccess::Refused),
+    ("profile.select", ReadOnlyAccess::Refused),
+    ("tty.run", ReadOnlyAccess::Refused),
+    ("app.restart", ReadOnlyAccess::Refused),
+];
+
+/// Single guard checking whether a read-only tab may call `method` with
+/// `params` (#515, Rule 12). Unknown methods are refused fail-closed.
+///
+/// Until #446 authenticates the caller tab from the OS connection, callers pass
+/// `_caller`; this guards against mistakes and is not a security boundary.
+pub fn check_read_only_caller_method(method: &str, params: &Value) -> Result<(), String> {
+    let access = CONTROL_METHODS_READ_ONLY_TABLE
+        .iter()
+        .find_map(|(name, acc)| (*name == method).then_some(*acc))
+        .unwrap_or(ReadOnlyAccess::Refused);
+    let allowed = match access {
+        ReadOnlyAccess::Allowed => true,
+        ReadOnlyAccess::AllowedIfReadOnly => match method {
+            "profile.roles" => params.get("action").is_none_or(Value::is_null),
+            "config.auto_nudge" => params.get("enabled").is_none_or(Value::is_null),
+            _ => false,
+        },
+        ReadOnlyAccess::Refused => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(format!(
+            "read-only tab cannot run {method}: read-only reviewers can send messages, ask questions, and read tabs, but cannot start programs, type into tabs, or change window state (#515)."
+        ))
+    }
+}
+
+/// Quotes one argument safely for a POSIX shell line using single quotes.
+pub fn shell_quote_single(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', r"'\''"))
+}
+
+/// Writes the Claude Code read-only `--settings` JSON into the channel's data
+/// folder (`<data_dir>/read-only/<hash>.json`, mode `0600`) so a resumed tab's
+/// typed line stays short and safe without touching user or agent settings
+/// (#515, Rule 8).
+pub fn write_claude_read_only_settings_file(
+    data_dir: &std::path::Path,
+    worktree: &std::path::Path,
+    control_socket: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let settings = claude_read_only_settings(worktree, control_socket);
+    let bytes = serde_json::to_vec(&settings).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let digest: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let dir = data_dir.join("read-only");
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder
+        .create(&dir)
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let path = dir.join(format!("{}.json", &digest[..24]));
+    let tmp = dir.join(format!(".{}.{}.tmp", &digest[..12], std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {err}", tmp.display()));
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot replace {}: {e}", path.display())
+    })?;
+    Ok(path)
+}
+
 /// Resolves the effective `read_only` value for `(role, agent, writable)`.
 /// Refuses `--writable` without `--role reviewer`, and refuses unsupported
 /// reviewer agents without `--writable`.

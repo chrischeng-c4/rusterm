@@ -331,6 +331,10 @@ pub(crate) struct SavedTab {
     /// Last known OSC 7501 task summary, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_summary: Option<String>,
+    /// Whether this tab's agent was launched read-only (`--role reviewer`, #515).
+    /// A file without this field loads as `false`; an older version drops it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     #[serde(default, skip_serializing_if = "FeatureOverrides::is_default")]
     pub features: FeatureOverrides,
 }
@@ -660,6 +664,7 @@ mod tests {
                         last_status: None,
                         task_summary: None,
                         claude_efforts: Default::default(),
+                        read_only: false,
                         features: FeatureOverrides::default(),
                     }],
                 }],
@@ -1109,6 +1114,27 @@ mod tests {
         assert_eq!(load(&file), Loaded::Saved(with_console));
 
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn saved_tab_read_only_defaults_false_omits_false_and_round_trips_true() {
+        let without: SavedTab = serde_json::from_value(serde_json::json!({
+            "folder": "/tmp"
+        }))
+        .expect("file without read_only loads");
+        assert!(!without.read_only);
+        let written_false = serde_json::to_value(&without).unwrap();
+        assert!(
+            written_false.get("read_only").is_none(),
+            "read_only=false should be omitted: {written_false}"
+        );
+
+        let mut ro = without;
+        ro.read_only = true;
+        let written_true = serde_json::to_value(&ro).unwrap();
+        assert_eq!(written_true["read_only"], true);
+        let back: SavedTab = serde_json::from_value(written_true).unwrap();
+        assert!(back.read_only);
     }
 
     #[test]

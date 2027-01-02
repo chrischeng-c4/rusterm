@@ -475,16 +475,16 @@ fn check_agent_options(
                 agent.name()
             ));
         };
-        let version_program = if agent == Agent::Claude && auth_source.is_some_and(|s| s != "native")
-        {
-            let real = crate::auth::binary()?;
-            if !crate::agent_catalog::is_executable(&real) {
-                return Err(format!("{} is not executable.", real.display()));
-            }
-            real
-        } else {
-            program
-        };
+        let version_program =
+            if agent == Agent::Claude && auth_source.is_some_and(|s| s != "native") {
+                let real = crate::auth::binary()?;
+                if !crate::agent_catalog::is_executable(&real) {
+                    return Err(format!("{} is not executable.", real.display()));
+                }
+                real
+            } else {
+                program
+            };
         if read_only == Some(true) {
             let Some(kind) = crate::agent_catalog::AgentKind::parse(agent.name()) else {
                 return Err(format!(
@@ -1170,6 +1170,9 @@ pub(crate) fn start(
         if request.background {
             params["focus"] = json!(false);
         }
+        if checked.read_only == Some(true) {
+            params["read_only"] = json!(true);
+        }
         let opened = ask(&env.socket, "tab.open", params, patience)?;
         // An older window does not know the name: then only `claude` has it.
         if !checked.agent.passes_session_name() && opened["session_name"].as_str().is_none() {
@@ -1771,6 +1774,9 @@ pub(crate) fn start_in_folder(
     }
     if let Some(name) = &request.session_name {
         params.insert("session_name".into(), json!(name));
+    }
+    if read_only == Some(true) {
+        params.insert("read_only".into(), json!(true));
     }
     if request.focus == Some(false) {
         params.insert("focus".into(), json!(false));

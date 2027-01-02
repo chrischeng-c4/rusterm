@@ -681,6 +681,7 @@ fn saved_tab_session(saved: &SavedTab, folder: String) -> Session {
     }
     session.path.clone_from(&saved.folder);
     session.auth_source = saved.auth_source;
+    session.read_only = saved.read_only;
     apply_saved_tab_settings(&mut session, saved);
     session.task_summary.clone_from(&saved.task_summary);
     session.resume_pending = saved.resume_pending && claude_session_id.is_some();
@@ -989,6 +990,8 @@ pub struct Session {
     pub status_since: Option<Instant>,
     /// Inline notice shown when Rusterm auto-nudged this Claude Code tab (#36).
     pub auto_nudge_notice: Option<auto_nudge::AutoNudgeNotice>,
+    /// Whether this tab's agent was launched read-only (`--role reviewer`, #515).
+    pub read_only: bool,
     /// Per-tab feature flag overrides (all default to `Inherit`).
     pub features: FeatureOverrides,
     /// How the program of the session ended.
@@ -1099,6 +1102,7 @@ impl Session {
             reported: false,
             status_since: None,
             auto_nudge_notice: None,
+            read_only: false,
             features: FeatureOverrides::default(),
             exit: None,
             pinned: false,
@@ -2787,6 +2791,7 @@ impl Rusterm {
                 &session.efforts,
                 Some(&session.conversations().collect::<Vec<_>>()),
             ),
+            read_only: session.read_only,
             features: session.features,
         };
         // The ids that wait for the disk are decided first, when they must be.
@@ -2879,6 +2884,7 @@ impl Rusterm {
                     last_status: None,
                     task_summary: None,
                     claude_efforts: Default::default(),
+                    read_only: false,
                     features: FeatureOverrides::default(),
                 };
                 sessions.push(tab(&default_tab));
@@ -7086,6 +7092,14 @@ fn handle_control_request(
     if !goes_on {
         return;
     }
+    if let Err(err) =
+        check_read_only_tab_access(shared, &envelope.request.method, &envelope.request.params)
+    {
+        let _ = envelope
+            .reply
+            .send(control::ControlResponse::err(envelope.request.id, err));
+        return;
+    }
     if envelope.request.method == "app.restart" {
         let id = envelope.request.id.clone();
         let ending = restart_window::ending(shared, sessions);
@@ -7143,6 +7157,46 @@ fn handle_control_request(
         call: envelope.call,
     };
     later::answer(shared, sessions, pending, result);
+}
+
+/// Single entry point checking whether `_caller` names a read-only tab and,
+/// if so, enforcing [`roles::CONTROL_METHODS_READ_ONLY_TABLE`] (#515, Rule 12).
+///
+/// Until #446 authenticates the caller tab from the OS connection, this uses
+/// `params["_caller"]` as a guard against mistakes (not a security boundary).
+/// Requests without a tab identity cannot be attributed and pass through.
+fn check_read_only_tab_access(
+    shared: Shared,
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<(), String> {
+    let Some(caller) = params.get("_caller") else {
+        return Ok(());
+    };
+    let Some(sid) = caller.get("session_id").and_then(serde_json::Value::as_u64) else {
+        return Ok(());
+    };
+    let is_read_only = shared.0.with(|h| {
+        let Some(p) = h.owner(sid) else {
+            return false;
+        };
+        if let Some(pid) = caller.get("profile_id").and_then(serde_json::Value::as_str) {
+            if pid != h.profiles[p].profile.id {
+                return false;
+            }
+        }
+        h.profiles[p]
+            .workspaces
+            .iter()
+            .flat_map(|w| &w.sessions)
+            .find(|s| s.live == Some(sid))
+            .is_some_and(|s| s.read_only)
+    });
+    if is_read_only {
+        roles::check_read_only_caller_method(method, params)
+    } else {
+        Ok(())
+    }
 }
 
 /// The profile of the tab that `params` name by its stable id.
@@ -9856,6 +9910,7 @@ mod tests {
                             last_status: None,
                             task_summary: None,
                             claude_efforts: Default::default(),
+                            read_only: false,
                             features: FeatureOverrides::default(),
                         },
                         SavedTab {
@@ -9876,6 +9931,7 @@ mod tests {
                             last_status: None,
                             task_summary: None,
                             claude_efforts: Default::default(),
+                            read_only: false,
                             features: FeatureOverrides::default(),
                         },
                     ],
@@ -10683,6 +10739,7 @@ mod tests {
                             last_status: None,
                             task_summary: None,
                             claude_efforts: Default::default(),
+                            read_only: false,
                             features: FeatureOverrides::default(),
                         },
                         SavedTab {
@@ -10703,6 +10760,7 @@ mod tests {
                             last_status: None,
                             task_summary: None,
                             claude_efforts: Default::default(),
+                            read_only: false,
                             features: FeatureOverrides::default(),
                         },
                         SavedTab {
@@ -10723,6 +10781,7 @@ mod tests {
                             last_status: None,
                             task_summary: None,
                             claude_efforts: Default::default(),
+                            read_only: false,
                             features: FeatureOverrides::default(),
                         },
                     ],
@@ -10780,6 +10839,7 @@ mod tests {
                             last_status: Some("waiting".to_owned()),
                             task_summary: Some("Approve migration".to_owned()),
                             claude_efforts: Default::default(),
+                            read_only: false,
                             features: FeatureOverrides::default(),
                         },
                         SavedTab {
@@ -10800,6 +10860,7 @@ mod tests {
                             last_status: Some("done".to_owned()),
                             task_summary: None,
                             claude_efforts: Default::default(),
+                            read_only: false,
                             features: FeatureOverrides::default(),
                         },
                     ],
