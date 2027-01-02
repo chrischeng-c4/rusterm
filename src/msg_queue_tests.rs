@@ -4590,3 +4590,201 @@ fn codex_with_background_terminal_reports_done_and_delivers_immediately() {
         .iter()
         .any(|e| matches!(e, StepEffect::SaveForHandover(_))));
 }
+
+#[test]
+fn single_saved_message_keeps_turn_over_through_saving() {
+    let mut tab = crate::Session::new("/tmp", None, Program::Claude, Status::Running);
+    tab.tab_id = "tab-single-bg".to_owned();
+    tab.reported = true;
+    tab.live = Some(10);
+    let mut rusterm = Rusterm::default();
+    rusterm.profiles = vec![crate::profiles::ProfileState {
+        workspaces: vec![crate::Workspace::new("demo", vec![tab])],
+        ..crate::profiles::ProfileState::default()
+    }];
+    let transport = Arc::new(FakeTransport {
+        calls: AtomicUsize::new(0),
+        working: AtomicBool::new(true),
+        flip_working_after_first: false,
+        answer: deliver::Answer::Not {
+            why: deliver::Why::NoBox,
+            stashed: false,
+        },
+    });
+    let (_harness, state, sessions) =
+        crate::resume_guard::tests::open_with(rusterm, None, move |_, _| {});
+    sessions.insert_test_transport(
+        10,
+        "tab-single-bg",
+        Arc::clone(&transport) as Arc<dyn SessionTransport>,
+    );
+
+    let msg = sample(1, "tab-single-bg", Some(1), "hello bg");
+    let confirmed = crate::turn_over::Confirmed {
+        over: crate::turn_over::OverSign {
+            t: crate::turn_over::now_ns() + 1_000_000_000,
+            pid: 999,
+            agent: "claude".to_owned(),
+            kinds: vec!["shell".to_owned()],
+        },
+        second: crate::turn_over::SecondSign::ClaudeShell,
+    };
+    state.1.update(|r| {
+        r.msg_queue.enqueue(msg).unwrap();
+        r.msg_queue
+            .turn_over_cache
+            .insert("tab-single-bg".to_owned(), confirmed);
+        // Move Ready -> Saving (pops the single message out of q.messages).
+        let tab_state = r.queue_tab_state("tab-single-bg", &sessions);
+        let effs = r
+            .msg_queue
+            .apply_event("tab-single-bg", StepEvent::Tick, tab_state, Instant::now());
+        assert!(effs
+            .iter()
+            .any(|e| matches!(e, StepEffect::SaveForHandover(_))));
+        assert!(r
+            .msg_queue
+            .tabs
+            .get("tab-single-bg")
+            .unwrap()
+            .messages
+            .is_empty());
+        assert!(matches!(
+            r.msg_queue.tabs.get("tab-single-bg").unwrap().phase,
+            Phase::Saving(_)
+        ));
+        r.sync_turn_over_watcher(&sessions);
+    });
+
+    assert!(
+        state
+            .0
+            .with(|r| r.msg_queue.turn_over_cache.contains_key("tab-single-bg")),
+        "turn_over_cache must stay while the single message is in Phase::Saving"
+    );
+    // Clean up watcher thread.
+    state.1.update(|r| {
+        r.msg_queue.tabs.clear();
+        r.sync_turn_over_watcher(&sessions);
+    });
+}
+
+#[test]
+fn withdrawing_last_message_marks_watcher_out_of_sync_and_stops_it() {
+    let mut tab = crate::Session::new("/tmp", None, Program::Claude, Status::Running);
+    tab.tab_id = "tab-wd-watch".to_owned();
+    tab.reported = true;
+    tab.live = Some(10);
+    let mut rusterm = Rusterm::default();
+    rusterm.profiles = vec![crate::profiles::ProfileState {
+        workspaces: vec![crate::Workspace::new("demo", vec![tab])],
+        ..crate::profiles::ProfileState::default()
+    }];
+    let transport = Arc::new(FakeTransport {
+        calls: AtomicUsize::new(0),
+        working: AtomicBool::new(true),
+        flip_working_after_first: false,
+        answer: deliver::Answer::Not {
+            why: deliver::Why::NoBox,
+            stashed: false,
+        },
+    });
+    let (_harness, state, sessions) =
+        crate::resume_guard::tests::open_with(rusterm, None, move |_, _| {});
+    sessions.insert_test_transport(
+        10,
+        "tab-wd-watch",
+        Arc::clone(&transport) as Arc<dyn SessionTransport>,
+    );
+
+    let msg = sample(1, "tab-wd-watch", Some(1), "cancel me");
+    state.1.update(|r| {
+        r.msg_queue.enqueue(msg).unwrap();
+        r.sync_turn_over_watcher(&sessions);
+    });
+    assert!(
+        !state
+            .0
+            .with(|r| r.msg_queue.watch_targets.lock().unwrap().is_empty()),
+        "watcher must be tracking tab-wd-watch"
+    );
+    state.1.update(|r| {
+        r.msg_queue.withdraw(1, Some(1)).unwrap();
+        // Clear any coincidental watcher result so we test withdrawal itself.
+        r.msg_queue.watch_results.lock().unwrap().clear();
+    });
+    assert!(
+        state.0.with(|r| r.msg_queue_is_due(&sessions)),
+        "after withdrawing the last message, msg_queue_is_due must trigger watcher sync"
+    );
+    state.1.update(|r| r.move_queued_messages(&sessions));
+    assert!(
+        state
+            .0
+            .with(|r| r.msg_queue.watch_targets.lock().unwrap().is_empty()),
+        "watcher targets must be cleared after withdraw"
+    );
+}
+
+#[test]
+fn restored_ready_queue_on_running_tab_starts_watcher() {
+    let dir = std::env::temp_dir().join(format!("rt-mq-restore-watch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let msg = sample(1, "tab-restored-bg", Some(1), "after restart");
+    let snap = PersistedSnapshot {
+        queued: vec![msg],
+        in_flight: Vec::new(),
+        gaps: Vec::new(),
+        holds: Vec::new(),
+    };
+    write_snapshot_atomic(&dir, &snap, 1).unwrap();
+
+    let mut tab = crate::Session::new("/tmp", None, Program::Claude, Status::Running);
+    tab.tab_id = "tab-restored-bg".to_owned();
+    tab.reported = true;
+    tab.live = Some(10);
+    let mut rusterm = Rusterm::default();
+    rusterm.profiles = vec![crate::profiles::ProfileState {
+        workspaces: vec![crate::Workspace::new("demo", vec![tab])],
+        ..crate::profiles::ProfileState::default()
+    }];
+    let transport = Arc::new(FakeTransport {
+        calls: AtomicUsize::new(0),
+        working: AtomicBool::new(true),
+        flip_working_after_first: false,
+        answer: deliver::Answer::Not {
+            why: deliver::Why::NoBox,
+            stashed: false,
+        },
+    });
+    let (_harness, state, sessions) =
+        crate::resume_guard::tests::open_with(rusterm, None, move |_, _| {});
+    sessions.insert_test_transport(
+        10,
+        "tab-restored-bg",
+        Arc::clone(&transport) as Arc<dyn SessionTransport>,
+    );
+
+    state.1.update(|r| {
+        let loaded = r.start_msg_queue_from_disk(&dir, Instant::now());
+        assert_eq!(loaded.queued.len(), 1);
+    });
+    assert!(
+        state.0.with(|r| r.msg_queue_is_due(&sessions)),
+        "restored Ready queue on a Running tab must trigger watcher start"
+    );
+    state.1.update(|r| r.move_queued_messages(&sessions));
+    assert!(
+        !state
+            .0
+            .with(|r| r.msg_queue.watch_targets.lock().unwrap().is_empty()),
+        "watcher must be tracking restored Ready tab"
+    );
+    // Clean up watcher thread and temp dir.
+    state.1.update(|r| {
+        r.msg_queue.tabs.clear();
+        r.sync_turn_over_watcher(&sessions);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

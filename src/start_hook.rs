@@ -956,4 +956,24 @@ mod tests {
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
         fs::remove_dir_all(data).unwrap();
     }
+
+    #[test]
+    fn agy_turn_hooks_have_five_second_timeout() {
+        let data = data("turn-timeout");
+        agent_args(&data).unwrap();
+        let file = data.join("agent-start/agy/.agents/hooks.json");
+        let parsed: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let ours = &parsed[CLI];
+        for event in ["PreInvocation", "Stop"] {
+            assert_eq!(
+                ours[event][0]["timeout"], 5,
+                "{event} must have timeout: 5 in agy hooks.json: {ours}"
+            );
+        }
+        assert!(
+            ours["SessionStart"][0].get("timeout").is_none(),
+            "SessionStart must stay unchanged: {ours}"
+        );
+        fs::remove_dir_all(data).unwrap();
+    }
 }

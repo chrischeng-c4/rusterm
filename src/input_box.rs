@@ -760,6 +760,9 @@ mod tests {
             "Press up to edit queued messages  auto · 1 task(s) · /tasks",
             "? for shortcuts  auto · 1 tas",
             "? for shortcuts  auto · 1 subag",
+            "? for shortcuts  auto · 1 task(s) · /tasks · 1 subag",
+            "? for shortcuts  auto · 1 task(s) · /tasks · extra",
+            "? for shortcuts  auto · 1 task(s) · /tasks · ",
             "? for shortcuts  auto · 0 task(s) · /tasks",
             "? for shortcuts",
         ] {

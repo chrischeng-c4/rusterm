@@ -756,3 +756,117 @@ fn hook_script_handles_claude_and_agy_orders_bad_input_and_missing_binary() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn turn_script_removes_over_when_helper_fails() {
+    let root = temp_dir("helper-fail");
+    let turn_dir = root.join("turn-over");
+    fs::create_dir_all(&turn_dir).unwrap();
+    fs::set_permissions(&turn_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let claude_script_dir = root.join("claude-plugin/hooks");
+    let agy_script_dir = root.join("agent-start");
+    fs::create_dir_all(&claude_script_dir).unwrap();
+    fs::create_dir_all(&agy_script_dir).unwrap();
+    let claude_script = claude_script_dir.join("turn");
+    let agy_script = agy_script_dir.join("turn");
+    fs::write(&claude_script, crate::start_hook::TURN_SCRIPT).unwrap();
+    fs::write(&agy_script, crate::start_hook::TURN_SCRIPT).unwrap();
+    fs::set_permissions(&claude_script, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&agy_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Executable helper that fails (simulates crash or unsupported binary).
+    let failing = root.join("fail-bin");
+    fs::write(&failing, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&failing, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (event, agent, script, body, expected_out) in [
+        (
+            "start",
+            "agy",
+            &agy_script,
+            &br#"{"conversationId":"a","rootConversationId":"a"}"#[..],
+            "{}",
+        ),
+        (
+            "stop",
+            "agy",
+            &agy_script,
+            &br#"{"conversationId":"a","rootConversationId":"a","fullyIdle":false}"#[..],
+            "{}",
+        ),
+        (
+            "stop",
+            "claude",
+            &claude_script,
+            &br#"{"background_tasks":[{"type":"shell"}]}"#[..],
+            "",
+        ),
+    ] {
+        let ppid = std::process::id();
+        let over_path = turn_dir.join(format!("42-{ppid}.over"));
+        fs::write(&over_path, b"{\"t\":1}").unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg(script)
+            .arg(event)
+            .arg(agent)
+            .alone()
+            .env("PATH", "/usr/bin:/bin")
+            .env("RUSTERM_SESSION_ID", "42")
+            .env("RUSTERM_SOCKET", "/tmp/fake.sock")
+            .env("RUSTERM_ASK_HOOK", &failing)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(body).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{event} {agent} must exit 0");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            expected_out,
+            "{event} {agent} stdout"
+        );
+        assert!(
+            !over_path.exists(),
+            "{event} {agent}: failing helper must remove stale .over"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn has_enter_matches_all_kitty_enter_forms() {
+    for bytes in [
+        &b"\r"[..],
+        b"\n",
+        b"\x1b[13u",
+        b"\x1b[13;1u",
+        b"\x1b[13;2u",
+        b"\x1b[13;1:1u",
+        b"\x1b[13;1:3u",
+        b"\x1b[13:13u",
+        b"\x1b[13;;13u",
+        b"abc\x1b[13;5:1uxyz",
+    ] {
+        assert!(
+            has_enter(bytes),
+            "expected Enter match for {:?}",
+            String::from_utf8_lossy(bytes)
+        );
+    }
+    for bytes in [
+        &b""[..],
+        b"hello",
+        b"\x1b[130u",
+        b"\x1b[113u",
+        b"\x1b[13A",
+        b"13u",
+    ] {
+        assert!(
+            !has_enter(bytes),
+            "expected no Enter match for {:?}",
+            String::from_utf8_lossy(bytes)
+        );
+    }
+}
