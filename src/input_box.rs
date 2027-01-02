@@ -286,48 +286,62 @@ fn has_agy_tasks_footer(footer: &str) -> bool {
     false
 }
 
-/// Returns the background kinds shown in `agy`'s resting footer (`? for shortcuts ...`),
-/// or `None` when the agent is working (`esc to cancel`), truncated, invalid, or has none.
-pub(crate) fn agy_resting_background(screen: &Snapshot) -> Option<Vec<&'static str>> {
+/// Returns the background kinds and counts shown in `agy`'s resting footer
+/// (`? for shortcuts ...`), or `None` when the agent is working (`esc to cancel`),
+/// truncated, contains unknown trailing text, is invalid, or has none.
+pub(crate) fn agy_resting_background(screen: &Snapshot) -> Option<Vec<(&'static str, usize)>> {
     let (_, low, list_low) = agy_edges(screen)?;
     let footer_start = list_low.unwrap_or(low);
     let footer = agy_footer(screen, footer_start);
-    if !footer.starts_with(AGY_RESTS) {
-        return None;
-    }
+    let after_rest = footer.strip_prefix(AGY_RESTS)?;
     if AGY_WORKS.iter().any(|w| footer.contains(w)) {
         return None;
     }
-    // Check for any truncated `task(s)` / `subagent` token without a valid `· /tasks` or `· /agents`.
-    let has_valid_counted = |label: &str, suffix: &str| -> Option<bool> {
-        let mut found = false;
-        let mut rest = footer.as_str();
-        while let Some(at) = rest.find(label) {
-            let before = rest[..at].trim_end();
-            let count = before
-                .rsplit(|c: char| !c.is_ascii_digit())
-                .next()
-                .unwrap_or("");
-            let after = rest[at + label.len()..].trim_start();
-            let has_suffix = after
-                .strip_prefix('·')
-                .is_some_and(|s| s.trim_start().starts_with(suffix));
-            if count.is_empty() || !count.parse::<usize>().is_ok_and(|n| n >= 1) || !has_suffix {
+    let parse_counted = |seg: &str| -> Option<(&'static str, usize, &'static str)> {
+        if let Some(num) = seg.strip_suffix("task(s)") {
+            let num = num.trim();
+            if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            found = true;
-            rest = &rest[at + label.len()..];
+            let n = num.parse::<usize>().ok().filter(|&n| n >= 1)?;
+            return Some(("task", n, "/tasks"));
         }
-        Some(found)
+        if let Some(num) = seg.strip_suffix("subagent") {
+            let num = num.trim();
+            if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let n = num.parse::<usize>().ok().filter(|&n| n >= 1)?;
+            return Some(("subagent", n, "/agents"));
+        }
+        None
     };
-    let has_task = has_valid_counted("task(s)", "/tasks")?;
-    let has_subagent = has_valid_counted("subagent", "/agents")?;
-    let mut kinds = Vec::new();
-    if has_task {
-        kinds.push("task");
+    let segs: Vec<&str> = after_rest.split('·').map(str::trim).collect();
+    let first = segs.iter().position(|s| parse_counted(s).is_some())?;
+    // Reject truncated/stray background tokens before the first valid pair.
+    for seg in &segs[..first] {
+        if seg.contains("task(s)")
+            || seg.contains("subagent")
+            || seg.contains("/tasks")
+            || seg.contains("/agents")
+            || seg.contains("tas")
+            || seg.contains("subag")
+        {
+            return None;
+        }
     }
-    if has_subagent {
-        kinds.push("subagent");
+    let mut kinds: Vec<(&'static str, usize)> = Vec::new();
+    let mut i = first;
+    while i < segs.len() {
+        let (kind, count, expected_suffix) = parse_counted(segs[i])?;
+        if segs.get(i + 1).copied() != Some(expected_suffix) {
+            return None;
+        }
+        if kinds.iter().any(|(k, _)| *k == kind) {
+            return None;
+        }
+        kinds.push((kind, count));
+        i += 2;
     }
     (!kinds.is_empty()).then_some(kinds)
 }
@@ -735,25 +749,25 @@ mod tests {
             agy_resting_background(&make(
                 "? for shortcuts  auto · … · medium · 1 task(s) · /tasks"
             )),
-            Some(vec!["task"])
+            Some(vec![("task", 1)])
         );
         assert_eq!(
             agy_resting_background(&make(
                 "? for shortcuts  auto · … · medium · 2 task(s) · /tasks"
             )),
-            Some(vec!["task"])
+            Some(vec![("task", 2)])
         );
         assert_eq!(
             agy_resting_background(&make(
                 "? for shortcuts  auto · … · medium · 1 subagent · /agents"
             )),
-            Some(vec!["subagent"])
+            Some(vec![("subagent", 1)])
         );
         assert_eq!(
             agy_resting_background(&make(
                 "? for shortcuts  auto · 1 task(s) · /tasks · 1 subagent · /agents"
             )),
-            Some(vec!["task", "subagent"])
+            Some(vec![("task", 1), ("subagent", 1)])
         );
         for bad in [
             "esc to cancel  auto · 1 task(s) · /tasks",

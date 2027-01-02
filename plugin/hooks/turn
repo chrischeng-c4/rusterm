@@ -42,7 +42,10 @@ if [ "$agent" = claude ] && [ "$event" = start ]; then
     exit 0
 fi
 if [ -x "$RUSTERM_ASK_HOOK" ]; then
-    "$RUSTERM_ASK_HOOK" turn-hook "$event" "$agent" "$dir" "$PPID" >/dev/null 2>&1
+    if ! "$RUSTERM_ASK_HOOK" turn-hook "$event" "$agent" "$dir" "$PPID" >/dev/null 2>&1; then
+        [ -t 0 ] || /bin/cat >/dev/null 2>&1
+        [ -d "$dir" ] && [ ! -L "$dir" ] && /bin/rm -f -- "$over" 2>/dev/null
+    fi
 else
     [ -t 0 ] || /bin/cat >/dev/null 2>&1
     [ -d "$dir" ] && [ ! -L "$dir" ] && /bin/rm -f -- "$over" 2>/dev/null

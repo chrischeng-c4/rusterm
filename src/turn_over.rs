@@ -45,9 +45,33 @@ pub(crate) fn now_ns() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
-/// Whether `bytes` contain an Enter key (`\r`, `\n`, or Kitty `CSI 13 u`).
+/// Whether `bytes` contain an Enter key (`\r`, `\n`, or any Kitty `CSI 13 ... u`).
 pub(crate) fn has_enter(bytes: &[u8]) -> bool {
-    bytes.contains(&b'\r') || bytes.contains(&b'\n') || bytes.windows(5).any(|w| w == b"\x1b[13u")
+    if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
+        return true;
+    }
+    let mut i = 0;
+    while i + 5 <= bytes.len() {
+        if bytes[i..].starts_with(b"\x1b[13") {
+            let next = bytes[i + 4];
+            if next == b'u' {
+                return true;
+            }
+            if next == b';' || next == b':' {
+                let mut j = i + 5;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_digit() || matches!(bytes[j], b';' | b':'))
+                {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'u' {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Lock-free per-session timestamps for rules 4 and 5.
@@ -148,7 +172,7 @@ pub(crate) struct OverSign {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SecondSign {
     ClaudeShell,
-    AgyFooter(Vec<String>),
+    AgyFooter(Vec<(String, usize)>),
 }
 
 /// Both signs agreeing at one instant.
@@ -183,8 +207,8 @@ pub(crate) struct LiveProcEnv {
 }
 
 impl LiveProcEnv {
-    pub(crate) fn snapshot(shell: Option<u32>) -> Self {
-        let sessions_dir = claude_session::default_sessions_dir();
+    pub(crate) fn snapshot(shell: Option<u32>, sessions_dir: Option<PathBuf>) -> Self {
+        let sessions_dir = sessions_dir.or_else(claude_session::default_sessions_dir);
         let table = claude_session::list_pid_ppid();
         let children = Children::of(&table);
         let folder = sessions_dir
@@ -436,7 +460,7 @@ pub(crate) fn run_cli(args: &[String], stdin: &mut impl Read) -> i32 {
     }
     let dir = Path::new(dir_raw);
     if verify_dir(dir).is_err() {
-        return 0;
+        return 1;
     }
     let start_name = format!("{session_id}-{ppid}.start");
     let over_name = format!("{session_id}-{ppid}.over");
@@ -488,7 +512,10 @@ pub(crate) fn run_cli(args: &[String], stdin: &mut impl Read) -> i32 {
                         kinds,
                     };
                     if let Ok(body) = serde_json::to_vec(&sign) {
-                        let _ = write_regular_atomic(dir, &over_name, &body);
+                        if write_regular_atomic(dir, &over_name, &body).is_err() {
+                            remove_over(&over_path);
+                            return 1;
+                        }
                     }
                 }
                 None => remove_over(&over_path),
@@ -526,7 +553,10 @@ pub(crate) fn run_cli(args: &[String], stdin: &mut impl Read) -> i32 {
                     kinds: Vec::new(),
                 };
                 if let Ok(body) = serde_json::to_vec(&sign) {
-                    let _ = write_regular_atomic(dir, &over_name, &body);
+                    if write_regular_atomic(dir, &over_name, &body).is_err() {
+                        remove_over(&over_path);
+                        return 1;
+                    }
                 }
             } else {
                 remove_over(&over_path);
@@ -665,10 +695,10 @@ pub(crate) fn evaluate(
         }
         Program::Agy => {
             let kinds = input_box::agy_resting_background(screen)?;
-            if kinds.is_empty() || !kinds.iter().all(|k| AGY_ALLOWED_KINDS.contains(k)) {
+            if kinds.is_empty() || !kinds.iter().all(|(k, _)| AGY_ALLOWED_KINDS.contains(k)) {
                 return None;
             }
-            SecondSign::AgyFooter(kinds.into_iter().map(str::to_owned).collect())
+            SecondSign::AgyFooter(kinds.into_iter().map(|(k, n)| (k.to_owned(), n)).collect())
         }
         Program::Codex | Program::Shell => return None,
     };

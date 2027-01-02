@@ -713,6 +713,7 @@ impl Rusterm {
             came: Instant::now(),
             whom,
             met: deliver::Met::default(),
+            guard: deliver::TurnGuard::default(),
         };
         awaits.into = Some((into, message.call.clone()));
         let before = awaits.before.replace(message.call.clone());

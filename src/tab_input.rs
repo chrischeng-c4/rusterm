@@ -316,6 +316,11 @@ impl Queue {
     pub(crate) fn half_written(&self) -> bool {
         self.0.half_written.load(Ordering::Acquire)
     }
+
+    #[cfg(test)]
+    pub(crate) fn waiting_len(&self) -> usize {
+        lock(&self.0.waiting).changes.len()
+    }
 }
 
 impl Drop for Queue {
@@ -464,7 +469,28 @@ impl Shared {
                     course,
                     lost: Ok(()),
                 };
-                let answer = try_now(&mut tab, &message);
+                // Re-check background-handover guard with live state and marks
+                // right when this message gets its turn in the input queue.
+                let answer = if let Some(check) = &message.guard.before_send {
+                    match tab.look() {
+                        Ok(now) => match check(&now) {
+                            Some(why) => Answer::Not {
+                                why,
+                                stashed: false,
+                            },
+                            None => try_now(&mut tab, &message),
+                        },
+                        Err(error) => {
+                            tab.lost = Err(error);
+                            Answer::Not {
+                                why: deliver::Why::NoAnswer,
+                                stashed: false,
+                            }
+                        }
+                    }
+                } else {
+                    try_now(&mut tab, &message)
+                };
                 let lost = tab.lost;
                 let _ = reply.send(answer);
                 lost
@@ -933,6 +959,7 @@ mod tests {
             came: Instant::now(),
             whom: Default::default(),
             met: Default::default(),
+            guard: Default::default(),
         };
         queue.put(Change::Message { message, reply }).unwrap();
         let deadline = end();
@@ -980,6 +1007,7 @@ mod tests {
             came: Instant::now(),
             whom: Default::default(),
             met: Default::default(),
+            guard: Default::default(),
         };
         queue.put(Change::Message { message, reply }).unwrap();
         let deadline = end();

@@ -108,6 +108,29 @@ pub(crate) trait Tab {
     }
 }
 
+/// Optional last-moment guard carried with a background-handover message (#567).
+/// Normal delivery leaves both fields unset.
+#[derive(Clone, Default)]
+pub(crate) struct TurnGuard {
+    /// Wait instead of scrolling to bottom, pressing Ctrl+S, or typing beside
+    /// a stashed draft.
+    pub(crate) empty_only: bool,
+    /// Called inside the input queue right before typing, with fresh `Now`.
+    /// Returning `Some(why)` aborts without typing.
+    pub(crate) before_send: Option<BeforeSend>,
+}
+
+pub(crate) type BeforeSend = Arc<dyn Fn(&Now) -> Option<Why> + Send + Sync>;
+
+impl std::fmt::Debug for TurnGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnGuard")
+            .field("empty_only", &self.empty_only)
+            .field("before_send", &self.before_send.is_some())
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Message {
     pub text: String,
@@ -120,6 +143,8 @@ pub struct Message {
     pub(crate) whom: For,
     /// Each tab has its own. Clones share it, so it lasts for all tries.
     pub(crate) met: Met,
+    /// Background-handover guard (#567); unset for normal delivery.
+    pub(crate) guard: TurnGuard,
 }
 
 /// The program that a message has met first: a Claude Code, or an agent that
@@ -257,6 +282,10 @@ pub enum Why {
     EndedBlank,
     Gone,
     NoAnswer,
+    /// The tab is scrolled up (background handover waits instead of scrolling).
+    ScrolledUp,
+    /// The agent is working and background-handover confirmation no longer holds.
+    Working,
     /// The connection was lost after something was typed.
     Unknown,
 }
@@ -280,6 +309,8 @@ impl Why {
                 | Self::NotReported(_)
                 | Self::UnknownJob
                 | Self::Slow
+                | Self::ScrolledUp
+                | Self::Working
         )
     }
 
@@ -377,6 +408,8 @@ impl Why {
                  the message may have been sent with that"
             }
             Self::StillThere => "the message is still in the input box after Enter",
+            Self::ScrolledUp => "the tab is scrolled up",
+            Self::Working => "the agent is working",
             Self::Ended => "the program has ended, or the tab was closed",
             Self::EndedTyped => {
                 "the program has ended, or the tab was closed, so Enter was not pressed; \
@@ -767,6 +800,9 @@ fn attempt(
         }
         if !asks(&now) {
             if now.screen.scroll_offset > 0 {
+                if message.guard.empty_only {
+                    return Ok(Err(Why::ScrolledUp));
+                }
                 tab.to_bottom();
             }
             match settled(tab, message)? {
@@ -844,6 +880,16 @@ fn attempt(
         (Content::Shell, _) => return Ok(Err(Why::ShellMode)),
         // The letters could be there by then, and a Backspace would take them.
         _ if missing && blanks.is_some_and(|n| n > 0) => return Ok(Err(Why::NotDrawn)),
+        // Background handover waits on any draft, stashed draft, or open menu
+        // instead of pressing Ctrl+S or typing beside a stash.
+        (Content::Draft(_), true) if message.guard.empty_only => {
+            return Ok(Err(Why::TwoDrafts));
+        }
+        (Content::Empty, true) if message.guard.empty_only => return Ok(Err(Why::HasDraft)),
+        (Content::Draft(_), false) if message.guard.empty_only && found.menu => {
+            return Ok(Err(Why::Menu));
+        }
+        (Content::Draft(_), false) if message.guard.empty_only => return Ok(Err(Why::HasDraft)),
         // `Ctrl+S` does nothing for them, or brings an older stash back.
         _ if blanks.is_some() => {}
         (Content::Draft(_), true) => return Ok(Err(Why::TwoDrafts)),
@@ -1711,6 +1757,7 @@ mod tests {
             came: Instant::now(),
             whom: For::Anyone,
             met: Met::default(),
+            guard: TurnGuard::default(),
         }
     }
 
@@ -3871,5 +3918,63 @@ mod tests {
             assert!(after(&[b"a", report]));
             assert!(!after(&[b"a", b"\r", report]));
         }
+    }
+
+    #[test]
+    fn background_handover_waits_for_scrolled_up_draft_and_stashed_draft() {
+        let bg = |text: &str| Message {
+            guard: TurnGuard {
+                empty_only: true,
+                before_send: None,
+            },
+            ..message(text)
+        };
+
+        // 1. Scrolled up: waits with Why::ScrolledUp and never scrolls to bottom.
+        let mut tab = Model::new(FakeClaude::default());
+        tab.scrolled = 5;
+        assert_eq!(try_now(&mut tab, &bg("hello")), not(Why::ScrolledUp));
+        assert_eq!(tab.scrolled, 5, "background handover must not scroll");
+        assert!(tab.writes.is_empty());
+
+        // 2. Draft in box: waits with Why::HasDraft and never presses Ctrl+S.
+        let mut c = FakeClaude::default();
+        c.text = "wip".into();
+        let mut tab = Model::new(c);
+        assert_eq!(try_now(&mut tab, &bg("hello")), not(Why::HasDraft));
+        assert!(
+            tab.writes.is_empty(),
+            "background handover must not press Ctrl+S: {:?}",
+            tab.writes
+        );
+
+        // 3. Empty box beside a stashed draft: waits with Why::HasDraft and writes nothing.
+        let mut c = FakeClaude::default();
+        c.stash = Some(("old".into(), false));
+        let mut tab = Model::new(c);
+        assert_eq!(try_now(&mut tab, &bg("hello")), not(Why::HasDraft));
+        assert!(tab.writes.is_empty());
+
+        // 4. Empty box, no stash, not scrolled: delivers normally.
+        let mut tab = Model::new(FakeClaude::default());
+        assert_eq!(try_now(&mut tab, &bg("hello")), Answer::Sent(Draft::None));
+        assert_eq!(tab.claude.sent, ["hello"]);
+
+        // 5. Normal delivery stays unchanged: scrolls, stashes, and types beside a stash.
+        let mut normal = Model::new(FakeClaude::default());
+        normal.scrolled = 5;
+        assert_eq!(normal.send("hello"), Answer::Sent(Draft::None));
+        assert_eq!(normal.scrolled, 0);
+
+        let mut c = FakeClaude::default();
+        c.text = "wip".into();
+        let mut normal_draft = Model::new(c);
+        assert_eq!(normal_draft.send("hello"), Answer::Sent(Draft::Restored));
+        assert_eq!(normal_draft.writes[0], CTRL_S);
+
+        let mut c = FakeClaude::default();
+        c.stash = Some(("old".into(), false));
+        let mut normal_stashed = Model::new(c);
+        assert_eq!(normal_stashed.send("hello"), Answer::Sent(Draft::None));
     }
 }

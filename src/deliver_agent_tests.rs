@@ -80,6 +80,7 @@ impl CodexTab {
             came: self.time,
             whom: For::Anyone,
             met: Met::default(),
+            guard: TurnGuard::default(),
         };
         try_now(self, &message)
     }
@@ -519,6 +520,7 @@ fn a_message_for_codex_reuses_the_shared_agent_target_rule() {
         came: tab.time,
         whom: For::Agent(Program::Codex),
         met: Met::default(),
+        guard: TurnGuard::default(),
     };
     assert_eq!(try_now(&mut tab, &message), Answer::Sent(Draft::None));
     assert_eq!(tab.codex.sent, ["hi"]);
@@ -531,6 +533,7 @@ fn a_message_for_codex_reuses_the_shared_agent_target_rule() {
         came: tab.time,
         whom: For::Agent(Program::Agy),
         met: Met::default(),
+        guard: TurnGuard::default(),
     };
     assert_eq!(try_now(&mut tab, &message), not(Why::Ended));
     assert!(tab.writes.is_empty(), "{:?}", tab.writes);
@@ -566,6 +569,7 @@ fn codex_front_rules_refuse_shell_unknown_and_wrong_agent_but_allow_other() {
             came: tab.time,
             whom: For::Agent(Program::Codex),
             met: Met::default(),
+            guard: TurnGuard::default(),
         };
         assert_eq!(try_now(&mut tab, &message), not(Why::Ended), "{front:?}");
         assert!(tab.writes.is_empty(), "{front:?}: {:?}", tab.writes);
@@ -581,6 +585,7 @@ fn codex_front_rules_refuse_shell_unknown_and_wrong_agent_but_allow_other() {
         came: tab.time,
         whom: For::Agent(Program::Codex),
         met: Met::default(),
+        guard: TurnGuard::default(),
     };
     assert_eq!(try_now(&mut tab, &message), Answer::Sent(Draft::None));
     assert_eq!(tab.codex.sent, ["hi"]);
@@ -598,6 +603,7 @@ fn codex_front_rules_refuse_shell_unknown_and_wrong_agent_but_allow_other() {
         came: tab.time,
         whom: For::Agent(Program::Codex),
         met: Met::default(),
+        guard: TurnGuard::default(),
     };
     assert_eq!(try_now(&mut tab, &message), not(Why::Ended));
     assert!(tab.writes.is_empty());
@@ -620,6 +626,7 @@ fn codex_front_rules_refuse_shell_unknown_and_wrong_agent_but_allow_other() {
             came: tab.time,
             whom: For::Agent(Program::Codex),
             met: Met::default(),
+            guard: TurnGuard::default(),
         };
         assert_eq!(
             try_now(&mut tab, &message),

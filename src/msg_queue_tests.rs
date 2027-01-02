@@ -1080,6 +1080,7 @@ fn review3_3_deliver_until_if_stops_at_short_deadline() {
         came: Instant::now(),
         whom: For::Claude,
         met: deliver::Met::default(),
+        guard: deliver::TurnGuard::default(),
     };
     let started = Instant::now();
     let res = deliver::deliver_until_if(
@@ -1113,6 +1114,7 @@ fn review3_3_deliver_until_if_rechecks_stop_before_every_try() {
         came: Instant::now(),
         whom: For::Claude,
         met: deliver::Met::default(),
+        guard: deliver::TurnGuard::default(),
     };
     let res = deliver::deliver_until_if(
         &transport,
@@ -3203,6 +3205,7 @@ fn agy_queue_delivers_with_tasks_and_tall_message_without_stalling() {
         came: now,
         whom: For::Anyone,
         met: deliver::Met::default(),
+        guard: deliver::TurnGuard::default(),
     };
     let ans1 = deliver::deliver_until_if(&transport, &msg1, now + Duration::from_secs(5), || false);
     assert_eq!(
@@ -3234,6 +3237,7 @@ fn agy_queue_delivers_with_tasks_and_tall_message_without_stalling() {
         came: now + Duration::from_secs(2),
         whom: For::Anyone,
         met: deliver::Met::default(),
+        guard: deliver::TurnGuard::default(),
     };
     let ans2 = deliver::deliver_until_if(&transport, &msg2, now + Duration::from_secs(7), || false);
     assert_eq!(
@@ -4597,11 +4601,13 @@ fn single_saved_message_keeps_turn_over_through_saving() {
     tab.tab_id = "tab-single-bg".to_owned();
     tab.reported = true;
     tab.live = Some(10);
-    let mut rusterm = Rusterm::default();
-    rusterm.profiles = vec![crate::profiles::ProfileState {
-        workspaces: vec![crate::Workspace::new("demo", vec![tab])],
-        ..crate::profiles::ProfileState::default()
-    }];
+    let rusterm = Rusterm {
+        profiles: vec![crate::profiles::ProfileState {
+            workspaces: vec![crate::Workspace::new("demo", vec![tab])],
+            ..crate::profiles::ProfileState::default()
+        }],
+        ..Rusterm::default()
+    };
     let transport = Arc::new(FakeTransport {
         calls: AtomicUsize::new(0),
         working: AtomicBool::new(true),
@@ -4636,9 +4642,9 @@ fn single_saved_message_keeps_turn_over_through_saving() {
             .insert("tab-single-bg".to_owned(), confirmed);
         // Move Ready -> Saving (pops the single message out of q.messages).
         let tab_state = r.queue_tab_state("tab-single-bg", &sessions);
-        let effs = r
-            .msg_queue
-            .apply_event("tab-single-bg", StepEvent::Tick, tab_state, Instant::now());
+        let effs =
+            r.msg_queue
+                .apply_event("tab-single-bg", StepEvent::Tick, tab_state, Instant::now());
         assert!(effs
             .iter()
             .any(|e| matches!(e, StepEffect::SaveForHandover(_))));
@@ -4675,11 +4681,13 @@ fn withdrawing_last_message_marks_watcher_out_of_sync_and_stops_it() {
     tab.tab_id = "tab-wd-watch".to_owned();
     tab.reported = true;
     tab.live = Some(10);
-    let mut rusterm = Rusterm::default();
-    rusterm.profiles = vec![crate::profiles::ProfileState {
-        workspaces: vec![crate::Workspace::new("demo", vec![tab])],
-        ..crate::profiles::ProfileState::default()
-    }];
+    let rusterm = Rusterm {
+        profiles: vec![crate::profiles::ProfileState {
+            workspaces: vec![crate::Workspace::new("demo", vec![tab])],
+            ..crate::profiles::ProfileState::default()
+        }],
+        ..Rusterm::default()
+    };
     let transport = Arc::new(FakeTransport {
         calls: AtomicUsize::new(0),
         working: AtomicBool::new(true),
@@ -4744,11 +4752,13 @@ fn restored_ready_queue_on_running_tab_starts_watcher() {
     tab.tab_id = "tab-restored-bg".to_owned();
     tab.reported = true;
     tab.live = Some(10);
-    let mut rusterm = Rusterm::default();
-    rusterm.profiles = vec![crate::profiles::ProfileState {
-        workspaces: vec![crate::Workspace::new("demo", vec![tab])],
-        ..crate::profiles::ProfileState::default()
-    }];
+    let rusterm = Rusterm {
+        profiles: vec![crate::profiles::ProfileState {
+            workspaces: vec![crate::Workspace::new("demo", vec![tab])],
+            ..crate::profiles::ProfileState::default()
+        }],
+        ..Rusterm::default()
+    };
     let transport = Arc::new(FakeTransport {
         calls: AtomicUsize::new(0),
         working: AtomicBool::new(true),
@@ -4787,4 +4797,269 @@ fn restored_ready_queue_on_running_tab_starts_watcher() {
         r.sync_turn_over_watcher(&sessions);
     });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tab_claude_sessions_dir_uses_profile_config_dir() {
+    let profile_id = "0123456789abcdef0123456789abcdef";
+    let mut tab = crate::Session::new("/tmp", None, Program::Claude, Status::Running);
+    tab.tab_id = "tab-other-profile".to_owned();
+    let rusterm = Rusterm {
+        profiles: vec![crate::profiles::ProfileState {
+            profile: crate::profiles::Profile {
+                id: profile_id.to_owned(),
+                name: "Work".to_owned(),
+                source: crate::profiles::AuthSource::OAuth,
+                ..crate::profiles::Profile::default()
+            },
+            workspaces: vec![crate::Workspace::new("demo", vec![tab])],
+            ..crate::profiles::ProfileState::default()
+        }],
+        ..Rusterm::default()
+    };
+    let expected = crate::profiles::Binding {
+        profile_id: profile_id.to_owned(),
+        auth_source: crate::profiles::AuthSource::OAuth,
+    }
+    .directory()
+    .map(|d| d.join("sessions"));
+    assert_eq!(
+        rusterm.tab_claude_sessions_dir("tab-other-profile"),
+        expected
+    );
+    if let Some(dir) = expected {
+        assert!(
+            dir.to_string_lossy().contains(profile_id),
+            "expected profile-specific sessions dir, got {dir:?}"
+        );
+    }
+}
+
+/// Re-executed by the shell wrapper passed as `RUSTERM_ASK_HOOK` in
+/// `background_handover_end_to_end_single_saved_msg_for_claude_and_agy` so the
+/// real `plugin/hooks/turn` script calls the real `crate::turn_over::run_cli`.
+#[test]
+#[ignore = "helper process invoked by background_handover_end_to_end tests"]
+fn turn_hook_cli_helper() {
+    let raw = std::env::var("RT_HOOK_ARGS").unwrap_or_default();
+    let args: Vec<String> = raw.split('\n').map(str::to_owned).collect();
+    if args.first().map(String::as_str) != Some("turn-hook") {
+        std::process::exit(1);
+    }
+    let code = crate::turn_over::run_cli(&args[1..], &mut std::io::stdin().lock());
+    std::process::exit(code);
+}
+
+fn run_end_to_end_single_saved_msg(agent: Program) {
+    use crate::home::Alone;
+    use std::os::unix::fs::PermissionsExt;
+
+    let label = match agent {
+        Program::Claude => "claude",
+        Program::Agy => "agy",
+        _ => unreachable!(),
+    };
+    let root = std::env::temp_dir().join(format!("rt-bg-e2e-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let store_dir = root.join("store");
+    let turn_dir = root.join("turn-over");
+    let sessions_dir = root.join("sessions");
+    let hook_dir = match agent {
+        Program::Claude => root.join("claude-plugin/hooks"),
+        Program::Agy => root.join("agent-start"),
+        _ => unreachable!(),
+    };
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::create_dir_all(&turn_dir).unwrap();
+    std::fs::set_permissions(&turn_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    std::fs::create_dir_all(&hook_dir).unwrap();
+
+    // Install the real plugin/hooks/turn script and a wrapper invoking the real run_cli.
+    let turn_script = hook_dir.join("turn");
+    std::fs::write(&turn_script, crate::start_hook::TURN_SCRIPT).unwrap();
+    std::fs::set_permissions(&turn_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let wrapper = root.join("ask-hook-wrapper");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nRT_HOOK_ARGS=\"$(printf '%s\\n' \"$@\")\" exec \"{}\" --exact msg_queue::tests::turn_hook_cli_helper --ignored --nocapture\n",
+            exe.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Spawn a real PTY running a stand-in agent that stays in Working with a
+    // background program (never emits done/idle) and invokes the real turn script.
+    let edge = "─".repeat(80);
+    let session_id: u64 = 10;
+    let received_path = root.join("received.txt");
+    let script = match agent {
+        Program::Claude => format!(
+            "stty raw -echo; \
+             printf '\\033[?2004h\\033[2J\\033[H  effort\\r\\n{edge}\\r\\n❯ \\0337\\r\\n{edge}\\r\\n  status\\0338'; \
+             printf '\\033]7501;state=working:app=claude-code\\007'; \
+             printf '{{\"pid\":%s,\"status\":\"shell\",\"startedAt\":%s}}' \"$$\" \"$(date +%s)000\" > \"$SESSIONS_DIR/$$.json\"; \
+             /bin/sh \"$TURN_SCRIPT\" start claude </dev/null >/dev/null 2>&1; \
+             sleep 0.05; \
+             printf '{{\"background_tasks\":[{{\"type\":\"shell\"}}]}}' | /bin/sh \"$TURN_SCRIPT\" stop claude >/dev/null 2>&1; \
+             exec /usr/bin/tee \"$RECEIVED\""
+        ),
+        Program::Agy => format!(
+            "stty raw -echo; \
+             printf '\\033[?2004h\\033[2J\\033[Hhint\\r\\n{edge}\\r\\n>\\r\\n{edge}\\r\\n● [00:00:01] sleep running\\r\\n{edge}\\r\\n? for shortcuts  auto · 1 task(s) · /tasks\\033[3;3H'; \
+             printf '\\033]7501;state=working:app=antigravity\\007'; \
+             /bin/sh \"$TURN_SCRIPT\" start agy </dev/null >/dev/null 2>&1; \
+             sleep 0.05; \
+             printf '{{\"conversationId\":\"c1\",\"rootConversationId\":\"c1\",\"fullyIdle\":false}}' | /bin/sh \"$TURN_SCRIPT\" stop agy >/dev/null 2>&1; \
+             exec /usr/bin/tee \"$RECEIVED\""
+        ),
+        _ => unreachable!(),
+    };
+    let mut opts = crate::terminal::SpawnOptions::new("/bin/sh", &root)
+        .args(["-c", &script])
+        .env("PATH", "/usr/bin:/bin")
+        .env("RUSTERM_SESSION_ID", session_id.to_string())
+        .env("RUSTERM_SOCKET", "/tmp/fake-e2e.sock")
+        .env("RUSTERM_ASK_HOOK", &wrapper)
+        .env("TURN_SCRIPT", &turn_script)
+        .env("SESSIONS_DIR", &sessions_dir)
+        .env("RECEIVED", &received_path);
+    opts.alone();
+    let term = crate::terminal::Terminal::spawn(opts, || {}).unwrap();
+    let transport = Arc::new(crate::transport::InProcessTransport::new(term));
+
+    // Wait for OSC 7501 Working + .over file written by the real turn script.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, status) = transport.program_status();
+        let has_over = std::fs::read_dir(&turn_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".over"));
+        if status.as_ref().is_some_and(|s| s.state == State::Working) && has_over {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{label}: timed out waiting for Working + .over; status={status:?}, has_over={has_over}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut tab = crate::Session::new(root.to_str().unwrap(), None, agent, Status::Running);
+    tab.tab_id = format!("tab-e2e-{label}");
+    tab.reported = true;
+    tab.live = Some(session_id);
+    let mut rusterm = Rusterm {
+        profiles: vec![crate::profiles::ProfileState {
+            workspaces: vec![crate::Workspace::new("demo", vec![tab])],
+            ..crate::profiles::ProfileState::default()
+        }],
+        ..Rusterm::default()
+    };
+    rusterm.msg_queue.turn_over_dir_override = Some(turn_dir.clone());
+    rusterm.msg_queue.sessions_dir_override = Some(sessions_dir.clone());
+    // Enable REAL asynchronous save to disk by giving store_dir a valid owner.
+    let _ = rusterm.start_msg_queue_from_disk(&store_dir, Instant::now());
+    rusterm.msg_queue.store.candidate_dir = Some(store_dir.clone());
+
+    let woke = Arc::new(AtomicUsize::new(0));
+    let woke_tx = Arc::clone(&woke);
+    let (mut harness, state, sessions) =
+        crate::resume_guard::tests::open_with(rusterm, None, move |cx, state| {
+            let (tx, rx) = cx.channel();
+            cx.receive(rx, move |told| {
+                if matches!(told, Told::TextsAreLate) {
+                    woke_tx.fetch_add(1, Ordering::AcqRel);
+                }
+            });
+            state.1.update(|r| r.starts.tx = Some(tx));
+        });
+    sessions.insert_test_transport(
+        session_id,
+        &format!("tab-e2e-{label}"),
+        Arc::clone(&transport) as Arc<dyn SessionTransport>,
+    );
+
+    let mut msg = sample(1, &format!("tab-e2e-{label}"), Some(99), "BG_MSG_UNIQUE");
+    msg.expected_program = match agent {
+        Program::Claude => ProgramKind::Claude,
+        Program::Agy => ProgramKind::Agy,
+        _ => unreachable!(),
+    };
+    state.1.update(|r| {
+        r.msg_queue.enqueue(msg).unwrap();
+    });
+
+    // Drive the real window loop: watcher wakes -> real async save -> delivery -> settle.
+    let delivery_deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < delivery_deadline {
+        let _ = harness.take_wake(Duration::from_millis(25));
+        if state.0.with(|r| r.msg_queue_is_due(&sessions)) {
+            state.1.update(|r| r.move_queued_messages(&sessions));
+        }
+        let received = std::fs::read_to_string(&received_path).unwrap_or_default();
+        let count = received.matches("BG_MSG_UNIQUE").count();
+        let settled = state.0.with(|r| {
+            r.msg_queue
+                .tabs
+                .get(&format!("tab-e2e-{label}"))
+                .is_some_and(|q| {
+                    q.messages.is_empty()
+                        && matches!(
+                            q.phase,
+                            Phase::AwaitStart { .. } | Phase::Working | Phase::Ready
+                        )
+                })
+        });
+        if count >= 1 && settled {
+            assert_eq!(
+                count, 1,
+                "{label}: message must arrive exactly once: {received:?}"
+            );
+            // Agent never sent done/idle; it must still report Working.
+            assert_eq!(
+                transport.program_status().1.map(|s| s.state),
+                Some(State::Working),
+                "{label}: tab must remain Working"
+            );
+            // Verify real async save ran with a locked store dir.
+            assert!(
+                state.0.with(|r| r.msg_queue.store_dir().is_some()),
+                "{label}: test must use real async save with store dir"
+            );
+            transport.terminate();
+            transport.wait();
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+    }
+    let received = std::fs::read_to_string(&received_path).unwrap_or_default();
+    let text = transport.tail_lines(40).join("");
+    let queue_dbg = state.0.with(|r| {
+        r.msg_queue
+            .tabs
+            .get(&format!("tab-e2e-{label}"))
+            .map(|q| format!("phase={:?} len={}", q.phase, q.messages.len()))
+            .unwrap_or_else(|| "none".to_owned())
+    });
+    transport.terminate();
+    transport.wait();
+    let _ = std::fs::remove_dir_all(&root);
+    panic!("{label}: single saved message never arrived while Running; received={received:?}; tail={text:?}; queue={queue_dbg}");
+}
+
+#[test]
+fn background_handover_end_to_end_single_saved_msg_claude() {
+    run_end_to_end_single_saved_msg(Program::Claude);
+}
+
+#[test]
+fn background_handover_end_to_end_single_saved_msg_agy() {
+    run_end_to_end_single_saved_msg(Program::Agy);
 }

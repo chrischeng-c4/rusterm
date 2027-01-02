@@ -572,6 +572,20 @@ impl SessionTransport for InProcessTransport {
             keys_are_drawn: Some(&keys_are_drawn),
             write: &write,
         };
+        if let Some(check) = &message.guard.before_send {
+            let now = Now {
+                screen: self.terminal.snapshot(),
+                exit: self.terminal.exit_status(),
+                status: self.terminal.program_status(),
+                typed: self.user_input_seq(),
+            };
+            if let Some(why) = check(&now) {
+                return Answer::Not {
+                    why,
+                    stashed: false,
+                };
+            }
+        }
         let answer = try_now(&mut tab, &message);
         if matches!(answer, Answer::Sent(_)) || crate::msg_queue::is_unclear_delivery(answer) {
             self.turn_marks.note_enter(crate::turn_over::now_ns());

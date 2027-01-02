@@ -1672,6 +1672,7 @@ mod tests {
             came: Instant::now(),
             whom: Default::default(),
             met: Default::default(),
+            guard: Default::default(),
         }
     }
 
@@ -1915,6 +1916,61 @@ mod tests {
         client.write_user(tab.id, b"b").unwrap();
         readers.mark(tab.id);
         until("the key of another", || tab.user_input_seq() == start + 1);
+        server.shutdown();
+    }
+
+    #[test]
+    fn background_message_behind_hold_rechecks_state_and_enter_before_typing() {
+        let (server, client, _readers, tab) = attached("bg-guard");
+        let tab = Arc::new(tab);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        tab.hold_input(Box::new(move |_| {
+            let _ = held.recv();
+        }));
+        let checked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let checked_in = Arc::clone(&checked);
+        let marks = tab.turn_marks();
+        let before = marks.last_enter_ns();
+        let msg = Message {
+            guard: crate::deliver::TurnGuard {
+                empty_only: true,
+                before_send: Some(Arc::new(move |now| {
+                    checked_in.fetch_add(1, Ordering::AcqRel);
+                    if now.status.is_none() || marks.last_enter_ns() > before {
+                        Some(crate::deliver::Why::Working)
+                    } else {
+                        None
+                    }
+                })),
+            },
+            ..message("should not land".into())
+        };
+        let delivery_tab = Arc::clone(&tab);
+        let handle = std::thread::spawn(move || delivery_tab.deliver(msg));
+        // Wait until the message is actually queued behind the hold.
+        until("message queued", || tab.input.waiting_len() > 0);
+        // Simulate an Enter while the earlier hold delays the message.
+        client.write_user(tab.id, b"x").unwrap();
+        tab.turn_marks()
+            .note_enter(crate::turn_over::now_ns().max(before + 1));
+        release.send(()).unwrap();
+        let answer = handle.join().unwrap();
+        assert_eq!(
+            checked.load(Ordering::Acquire),
+            1,
+            "before_send must run inside tab_input when the message gets its turn"
+        );
+        assert_eq!(
+            answer,
+            Answer::Not {
+                why: crate::deliver::Why::Working,
+                stashed: false,
+            }
+        );
+        assert!(
+            !tab.tail_lines(5).concat().contains("should not land"),
+            "guarded message must not be typed after Enter arrived behind hold"
+        );
         server.shutdown();
     }
 }

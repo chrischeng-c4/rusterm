@@ -465,12 +465,20 @@ fn evaluate_checks_agy_footer_and_rejects_esc_or_subagent_or_cut_off() {
     let resting = agy_resting_screen("? for shortcuts  auto · 1 task(s) · /tasks");
     let ok = evaluate(&dir, 9, Program::Agy, &st, &marks, &resting, &env, t_now)
         .expect("agy resting with 1 task passes");
-    assert_eq!(ok.second, SecondSign::AgyFooter(vec!["task".to_owned()]));
+    assert_eq!(
+        ok.second,
+        SecondSign::AgyFooter(vec![("task".to_owned(), 1)])
+    );
+    let two_tasks = agy_resting_screen("? for shortcuts  auto · 2 task(s) · /tasks");
+    let ok_two = evaluate(&dir, 9, Program::Agy, &st, &marks, &two_tasks, &env, t_now)
+        .expect("agy resting with 2 tasks passes");
+    assert_ne!(ok.second, ok_two.second, "task count must be kept");
 
     for bad_footer in [
         "esc to cancel  auto · 1 task(s) · /tasks",
         "? for shortcuts  auto · 1 subagent · /agents",
         "? for shortcuts  auto · 1 task(s) · /tasks · 1 subagent · /agents",
+        "? for shortcuts  auto · 1 task(s) · /tasks · 1 subag",
         "? for shortcuts  auto · 1 tas",
         "? for shortcuts  auto · 0 task(s) · /tasks",
         "? for shortcuts",
@@ -731,14 +739,16 @@ fn hook_script_handles_claude_and_agy_orders_bad_input_and_missing_binary() {
     call_cli(&["start", "agy", dir_s, "6666"], b"{}");
     assert!(!agy_over.exists());
 
-    // Unwritable folder -> exit 0, no panic.
+    // Unwritable folder -> helper returns non-zero (so script removes .over), no panic.
     let ro = root.join("ro");
     fs::create_dir_all(&ro).unwrap();
     fs::set_permissions(&ro, fs::Permissions::from_mode(0o500)).unwrap();
-    call_cli(
-        &["stop", "claude", ro.to_str().unwrap(), "7777"],
-        br#"{"background_tasks":[{"type":"shell"}]}"#,
-    );
+    let mut cursor = std::io::Cursor::new(&br#"{"background_tasks":[{"type":"shell"}]}"#[..]);
+    let owned: Vec<String> = ["stop", "claude", ro.to_str().unwrap(), "7777"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    assert_eq!(run_cli(&owned, &mut cursor), 1);
     fs::set_permissions(&ro, fs::Permissions::from_mode(0o700)).unwrap();
 
     // Missing RUSTERM_ASK_HOOK -> script still removes .over and exits 0.

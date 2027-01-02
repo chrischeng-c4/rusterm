@@ -107,6 +107,7 @@ impl AgyTab {
             came: self.time,
             whom: For::Anyone,
             met: Met::default(),
+            guard: TurnGuard::default(),
         }
     }
 }

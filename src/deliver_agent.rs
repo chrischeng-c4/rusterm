@@ -284,6 +284,9 @@ pub(super) fn attempt(
         return Ok(Err(why));
     }
     if first.screen.scroll_offset > 0 {
+        if message.guard.empty_only {
+            return Ok(Err(Why::ScrolledUp));
+        }
         tab.to_bottom();
     }
     let strict = message.whom != For::Anyone;

@@ -20,12 +20,14 @@ the channel data folder, without calling the window or touching user settings:
 | Agent | Hooks added | Script location | Output |
 |---|---|---|---|
 | Claude Code | `UserPromptSubmit` (`timeout: 5`), `Stop` (`timeout: 5`) | `plugin/hooks/turn` (`claude-plugin/hooks/turn`) | Nothing (exit `0`) |
-| `agy` | `PreInvocation`, `Stop` | `agent-start/turn` (outside `agy/`) | `{}` (exit `0`) |
+| `agy` | `PreInvocation` (`timeout: 5`), `Stop` (`timeout: 5`) | `agent-start/turn` (outside `agy/`) | `{}` (exit `0`) |
 
 - Existing `SessionStart` and `PreToolUse` hook commands stay byte for byte unchanged.
 - Each agent process writes its own `0600` files named `<session_id>-<ppid>.start` and `<session_id>-<ppid>.over`, keeping only timestamps (nanoseconds since epoch), process number, agent name, and Claude Code background task `type` values. No conversation text is logged or stored, and nothing is written through a symlink.
 - The scripts exit `0` outside a Rusterm tab or with `RUSTERM_AGENT_CONTEXT=0`, and do **not** require `RUSTERM_START_HOOK` (so `wt exec` tabs still get them).
 - On turn start (`UserPromptSubmit`, or `PreInvocation` when the ids match, are missing, or cannot be read), the script removes `.over` directly with `/bin/rm -f` (working on a full disk and without Rusterm's binary) before invoking `turn-hook` to record `.start`. On Claude Code `UserPromptSubmit`, stdin is not parsed.
+- If `turn-hook` is missing, cannot start, or exits non-zero (for example on a crash, unsupported binary, or write error), `plugin/hooks/turn` drains stdin and removes `.over` directly with `/bin/rm -f` while still exiting `0`.
+- `agy` `PreInvocation` and `Stop` set `"timeout": 5` (seconds, per the `agy` `hooks.json` schema; omitted defaults to 30 s). Existing `SessionStart` stays unchanged.
 - On `Stop`, `turn-hook` parses JSON up to `1 MiB` (never substring-matching text) and writes `.over` with the timestamp captured when `turn-hook` began only when allowed background work remains (`background_tasks` for Claude Code; `conversationId == rootConversationId` and `fullyIdle: false` for `agy`). Otherwise it removes `.over`. Subagent events of `agy` (differing ids) do nothing.
 - Full paths are used for system tools (`/bin/rm`, `/bin/cat`) so a tab's `PATH` cannot hijack them.
 - `rustermd` and Rush need no changes. Tabs started before the update, older agents, and disabled hooks have no files and wait as before.

@@ -172,10 +172,10 @@ pub(crate) fn agent_args(data: &Path) -> io::Result<String> {
             {"type": "command", "command": agy_command},
         ],
         "PreInvocation": [
-            {"type": "command", "command": agy_pre_command},
+            {"type": "command", "command": agy_pre_command, "timeout": 5},
         ],
         "Stop": [
-            {"type": "command", "command": agy_stop_command},
+            {"type": "command", "command": agy_stop_command, "timeout": 5},
         ],
     }});
     let codex_hook = codex_hook_config(&script_path)?;
