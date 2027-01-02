@@ -444,6 +444,15 @@ fn with_suffix(file: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
+/// Serializes `saved` with the current file format version.
+pub(crate) fn serialize_saved(saved: &Saved) -> io::Result<Vec<u8>> {
+    let document = Document {
+        version: VERSION,
+        saved,
+    };
+    serde_json::to_vec_pretty(&document).map_err(io::Error::other)
+}
+
 /// Replaces the file in one step: a temporary file beside it, of this process
 /// alone, is filled, flushed to the disk and then renamed over it. So the
 /// file is always a whole one, also with two windows.
@@ -453,11 +462,7 @@ pub(crate) fn write(file: &Path, saved: &Saved) -> io::Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(folder)?;
-    let document = Document {
-        version: VERSION,
-        saved,
-    };
-    replace(file, &serde_json::to_vec_pretty(&document)?)
+    replace(file, &serialize_saved(saved)?)
 }
 
 /// The step of [`write`] that puts `bytes` in the place of `file`, which is in a

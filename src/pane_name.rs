@@ -120,25 +120,46 @@ pub(crate) fn follow(
     }
 }
 
-/// Whether `name` holds a character that shows nothing, so that two names can
-/// look the same. A zero width joiner holds the signs of one picture together,
-/// so only one beside plain text or at an end counts; a non-joiner between two
-/// letters that are not ASCII changes how they look, so it does not count.
-fn looks_like_another(name: &str) -> bool {
+/// Returns `name` with characters that show nothing removed, so two names
+/// that differ only by invisible characters compare equal. A zero width joiner
+/// holds the signs of one picture together, so only one beside plain text or
+/// at an end counts; a non-joiner between two letters that are not ASCII
+/// changes how they look, so it stays.
+pub(crate) fn strip_invisible(name: &str) -> String {
     let chars: Vec<char> = name.chars().collect();
     let plain = |i: Option<usize>| i.and_then(|i| chars.get(i)).is_none_or(|c| c.is_ascii());
     let letter = |i: Option<usize>| {
         i.and_then(|i| chars.get(i))
             .is_some_and(|c| c.is_alphabetic() && !c.is_ascii())
     };
-    chars.iter().enumerate().any(|(i, c)| match c {
-        '\u{ad}' | '\u{180e}' | '\u{200b}' | '\u{3164}' | '\u{feff}' => true,
-        '\u{2060}'..='\u{2064}' | '\u{e0000}'..='\u{e007f}' => true,
-        // Persian writes it between two letters.
-        '\u{200c}' => !letter(i.checked_sub(1)) || !letter(Some(i + 1)),
-        '\u{200d}' => plain(i.checked_sub(1)) || plain(Some(i + 1)),
-        _ => false,
-    })
+    chars
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| {
+            !matches!(
+                c,
+                '\u{ad}'
+                    | '\u{180e}'
+                    | '\u{200b}'
+                    | '\u{3164}'
+                    | '\u{feff}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{e0000}'..='\u{e007f}'
+            ) && match c {
+                // Persian writes it between two letters.
+                '\u{200c}' => letter(i.checked_sub(1)) && letter(Some(i + 1)),
+                '\u{200d}' => !plain(i.checked_sub(1)) && !plain(Some(i + 1)),
+                _ => true,
+            }
+        })
+        .map(|(_, c)| *c)
+        .collect()
+}
+
+/// Whether `name` holds a character that shows nothing, so that two names can
+/// look the same.
+fn looks_like_another(name: &str) -> bool {
+    strip_invisible(name) != name
 }
 
 /// Cleans an explicit sender label so it stays on one line with no control

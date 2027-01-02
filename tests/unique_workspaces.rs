@@ -227,16 +227,10 @@ fn given_workspace_names_are_refused_without_side_effects() {
     let c = dir.folder("gamma");
     let mut win = ControlWin::open("uw-given", None);
 
-    let created = win.rpc(
-        "workspace.create",
-        json!({ "folder": a, "name": "Docs" }),
-    );
+    let created = win.rpc("workspace.create", json!({ "folder": a, "name": "Docs" }));
     assert_eq!(created["name"], "Docs");
 
-    let created_b = win.rpc(
-        "workspace.create",
-        json!({ "folder": b, "name": "Beta" }),
-    );
+    let created_b = win.rpc("workspace.create", json!({ "folder": b, "name": "Beta" }));
     let b_idx = created_b["index"].as_u64().unwrap();
 
     // Taken in same profile (case-insensitive & invisible char).
@@ -387,12 +381,15 @@ fn first_start_repairs_duplicates_and_colons_with_backup_and_names_changed() {
         .iter()
         .map(|w| w["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["api", "API-2", "api-2-2", "a-b", "a-b-2", &long_name]);
+    assert_eq!(
+        names,
+        vec!["api", "API-3", "api-2", "a-b-2", "a-b", &long_name]
+    );
 
     // Older profile duplicate gets a free number.
     win.rpc("profile.select", json!({ "profile": "Work" }));
     let work_listed = win.rpc("workspace.list", json!({}));
-    assert_eq!(work_listed["workspaces"][0]["name"], "api-3");
+    assert_eq!(work_listed["workspaces"][0]["name"], "api-4");
 
     // names-changed.json exists with mode 0600 and version 1.
     let changed_path = store_dir.0.join("names-changed.json");
@@ -415,8 +412,7 @@ fn first_start_repairs_duplicates_and_colons_with_backup_and_names_changed() {
         })
         .collect();
     assert_eq!(backups.len(), 1, "expected one backup copy: {backups:?}");
-    let backup_json: Value =
-        serde_json::from_slice(&fs::read(backups[0].path()).unwrap()).unwrap();
+    let backup_json: Value = serde_json::from_slice(&fs::read(backups[0].path()).unwrap()).unwrap();
     assert_eq!(backup_json["workspaces"][1]["name"], "API");
     drop(win);
 
@@ -480,7 +476,10 @@ fn running_tab_workspace_from_env_tracks_renamed_workspace() {
         .to_owned();
 
     // Rename `old` -> `new`, then create another workspace named `old`.
-    win.rpc("workspace.update", json!({ "workspace": "old", "name": "new" }));
+    win.rpc(
+        "workspace.update",
+        json!({ "workspace": "old", "name": "new" }),
+    );
     win.rpc("workspace.create", json!({ "folder": f2, "name": "old" }));
 
     // A command from the running tab with workspace_from_env resolves to `new`, NOT the new `old`.
@@ -546,14 +545,21 @@ fn dialog_refuses_taken_name_and_disables_save_until_changed() {
     assert_eq!(field_value(&win.harness, "workspace-name"), "docs");
     let all = texts(&win.harness);
     assert!(
-        all.iter().any(|t| t == "Another workspace is called “docs”."),
+        all.iter()
+            .any(|t| t == "Another workspace is called “docs”."),
         "missing error text in {all:?}"
     );
-    assert!(is_disabled(&win.harness, "workspace-settings-dialog-confirm"));
+    assert!(is_disabled(
+        &win.harness,
+        "workspace-settings-dialog-confirm"
+    ));
 
     // Changing text clears the error and re-enables confirm.
     replace_text(&mut win.harness, "workspace-name", "checkout-2");
-    assert!(!is_disabled(&win.harness, "workspace-settings-dialog-confirm"));
+    assert!(!is_disabled(
+        &win.harness,
+        "workspace-settings-dialog-confirm"
+    ));
 
     // Escape cancels without changing.
     let _ = win.harness.runtime_mut().dispatch(Event::Cancel);

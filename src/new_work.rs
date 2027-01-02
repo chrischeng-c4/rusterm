@@ -136,6 +136,7 @@ pub(crate) use {group, verb};
 pub struct Request {
     pub name: String,
     pub workspace: Option<String>,
+    pub workspace_from_env: bool,
     pub branch: Option<String>,
     pub base: Option<String>,
     pub role: Option<String>,
@@ -550,6 +551,20 @@ fn workspace(listed: &Value, asked: Option<&str>) -> Result<Workspace, String> {
         Some(asked) => all
             .iter()
             .position(|w| w["name"] == asked)
+            .or_else(|| {
+                let key = crate::unique_names::compare_key(asked);
+                let hits: Vec<usize> = all
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| {
+                        w["name"]
+                            .as_str()
+                            .is_some_and(|n| crate::unique_names::compare_key(n) == key)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                (hits.len() == 1).then(|| hits[0])
+            })
             .or_else(|| asked.parse().ok().filter(|index| *index < all.len())),
     };
     let entry = found.map(|i| &all[i]).ok_or_else(|| match asked {
@@ -945,7 +960,28 @@ pub(crate) fn start(
         params
     };
     let workspaces = ask(&env.socket, "workspace.list", pin(json!({})), patience)?;
-    let workspace = workspace(&workspaces, request.workspace.as_deref())?;
+    let caller_ws = if request.workspace_from_env
+        && crate::is_tab_owner(&env.socket, crate::names::var!("TAB_SOCKET"))
+    {
+        std::env::var(crate::names::var!("SESSION_ID"))
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .and_then(|sid| {
+                let tabs = ask(&env.socket, "tab.list", pin(json!({})), patience).ok()?;
+                tabs["tabs"].as_array().and_then(|arr| {
+                    arr.iter()
+                        .find(|t| t["session_id"].as_u64() == Some(sid))
+                        .and_then(|t| t["workspace"].as_str())
+                        .map(str::to_owned)
+                })
+            })
+    } else {
+        None
+    };
+    let workspace = workspace(
+        &workspaces,
+        caller_ws.as_deref().or(request.workspace.as_deref()),
+    )?;
     let repo = repository(&env.cwd, &workspace, &request.name)?;
     let in_repo = |why: String| format!("{why}\nRepository: {}", repo.display());
 
@@ -1228,6 +1264,7 @@ pub struct TabOpenRequest {
     pub role: Option<String>,
     pub agent: Option<String>,
     pub workspace: Option<Value>,
+    pub workspace_from_env: bool,
     pub auth_source: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -1450,6 +1487,9 @@ pub(crate) fn start_in_folder(
     }
     if let Some(ws) = &request.workspace {
         params.insert("workspace".into(), ws.clone());
+    }
+    if request.workspace_from_env {
+        params.insert("workspace_from_env".into(), json!(true));
     }
     match &local_cwd {
         Some(dir) => params.insert("cwd".into(), json!(dir)),

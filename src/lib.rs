@@ -173,6 +173,7 @@ pub mod transport;
 mod tty;
 mod turn_count;
 mod typed_ahead;
+mod unique_names;
 pub mod update;
 mod update_cli;
 #[cfg(test)]
@@ -2333,8 +2334,10 @@ impl Rusterm {
         }
         self.close_confirm = None;
         if self.workspaces.is_empty() && self.profile.native() {
+            let taken = unique_names::taken_workspaces(self, self.profile_index, None);
+            let name = unique_names::decide_workspace_auto(&taken, "~");
             let home = Session::new("~", None, Program::Shell, Status::Idle);
-            self.workspaces.push(Workspace::new("~", vec![home]));
+            self.workspaces.push(Workspace::new(&name, vec![home]));
             self.selected = 0;
             self.filter.clear();
         } else {
@@ -2562,8 +2565,13 @@ impl Rusterm {
                 });
             let mut attached = sessions.attach_existing(info);
             names.give(&mut attached);
-            let list = &mut self.profiles[index].workspaces;
-            if let Some(ws) = list.iter_mut().find(|w| w.name == info.workspace) {
+            let cleaned_ws = unique_names::clean_auto(&info.workspace);
+            let matched = unique_names::match_unlisted_workspace(
+                &self.profiles[index].workspaces,
+                &info.workspace,
+            );
+            if let Some(ws_idx) = matched {
+                let ws = &mut self.profiles[index].workspaces[ws_idx];
                 // A daemon that keeps no tab ids: the file's tab in the same folder.
                 if by_folder && info.tab_id.is_none() {
                     if let Some(tab) = ws.sessions.iter_mut().find(|t| {
@@ -2583,20 +2591,18 @@ impl Rusterm {
                 }
                 ws.sessions.push(attached);
             } else {
-                let name = if info.workspace.is_empty() {
-                    "home"
-                } else {
-                    &info.workspace
-                };
-                let mut ws = Workspace::new(name, vec![attached]);
+                let taken = unique_names::taken_workspaces(self, index, None);
+                let name = unique_names::decide_workspace_auto(&taken, &cleaned_ws);
+                let mut ws = Workspace::new(&name, vec![attached]);
                 ws.folder = Some(info.folder.clone());
-                if let Some(saved) = kept
-                    .filter(|_| index == 0)
-                    .and_then(|k| kept_workspace(Some(k), name))
-                {
+                if let Some(saved) = kept.filter(|_| index == 0).and_then(|k| {
+                    kept_workspace(Some(k), &name)
+                        .or_else(|| kept_workspace(Some(k), &cleaned_ws))
+                        .or_else(|| kept_workspace(Some(k), &info.workspace))
+                }) {
                     apply_saved_workspace_settings(&mut ws, saved);
                 }
-                list.push(ws);
+                self.profiles[index].workspaces.push(ws);
             }
         }
         if self.profiles[0].workspaces.is_empty() {
@@ -3951,6 +3957,7 @@ fn window(
             .as_deref()
             .and_then(Path::parent)
             .map(Path::to_path_buf);
+        let ws_file = file.clone();
         let (kept, saver) = match file {
             Some(file) => keeper(file),
             None => (None, None),
@@ -4017,6 +4024,8 @@ fn window(
         sessions.apply_claude_switch(&rusterm.saved());
         let (start_tx, starts) = cx.channel();
         rusterm.starts.tx = Some(start_tx);
+        // Before any tab starts a shell, repair duplicate or colon workspace names.
+        unique_names::apply_first_start_repair(&mut rusterm, ws_file.as_deref(), saver.as_deref());
         rusterm.sort_out_saved_tabs(&sessions);
         rusterm.start_shown(&sessions);
         rusterm.start_next_group(&sessions);
@@ -5068,6 +5077,9 @@ fn type_folder((_, set_state): Shared, ui: &Ui, text: String) {
     }
     set_state.update(|rusterm| {
         if let Some(form) = &mut rusterm.form {
+            if form.name.is_none() {
+                form.name_error = None;
+            }
             form.type_folder(text);
         }
     });
@@ -5080,6 +5092,9 @@ fn take_folder((_, set_state): Shared, ui: &Ui, path: String) {
     }
     set_state.update(|rusterm| {
         if let Some(form) = &mut rusterm.form {
+            if form.name.is_none() {
+                form.name_error = None;
+            }
             form.take_folder(path);
         }
     });
@@ -5098,6 +5113,9 @@ fn browse_into_folder((_, set_state): Shared, ui: &Ui, path: String) {
     }
     set_state.update(|rusterm| {
         if let Some(form) = &mut rusterm.form {
+            if form.name.is_none() {
+                form.name_error = None;
+            }
             form.take_folder(path);
         }
     });
@@ -5145,7 +5163,41 @@ fn submit_workspace((state, set_state): Shared, ui: &Ui) {
         Some(sessions) => {
             set_state.update(|rusterm| {
                 // One look at a time: a second submit while it goes on adds nothing.
-                if let Some(form) = rusterm.form.as_mut().filter(|form| !form.checking) {
+                if rusterm
+                    .form
+                    .as_ref()
+                    .is_none_or(|form| form.checking || form.name_error.is_some())
+                {
+                    return;
+                }
+                let explicit = rusterm.form.as_ref().and_then(|form| {
+                    let raw = form
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)?;
+                    let editing = form.editing.map(|wi| (rusterm.profile_index, wi));
+                    let current = form
+                        .editing
+                        .and_then(|wi| rusterm.workspaces.get(wi))
+                        .map(|ws| ws.name.clone());
+                    Some((raw, editing, current))
+                });
+                if let Some((raw, editing, current)) = explicit {
+                    let taken =
+                        unique_names::taken_workspaces(rusterm, rusterm.profile_index, editing);
+                    if let Err(msg) =
+                        unique_names::decide_workspace_given(&taken, &raw, current.as_deref())
+                    {
+                        if let Some(form) = &mut rusterm.form {
+                            form.name_error = Some(msg);
+                            form.checking = false;
+                        }
+                        return;
+                    }
+                }
+                if let Some(form) = rusterm.form.as_mut() {
                     form.error = None;
                     form.checking = true;
                     sessions.check(form.folder.clone());
@@ -5166,9 +5218,43 @@ fn submit_workspace((state, set_state): Shared, ui: &Ui) {
             };
             match new_workspace::usable(&text, home.as_deref()) {
                 Ok(folder) => {
+                    let default_name = discover::real_name(&folder);
                     set_state.update(|rusterm| {
-                        if let Some(form) = rusterm.form.take() {
-                            let final_name = form.name_or(&discover::real_name(&folder));
+                        let Some((current_name, raw_name)) = rusterm.form.as_ref().and_then(|f| {
+                            let cur = rusterm.workspaces.get(index)?.name.clone();
+                            let raw = f
+                                .name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            Some((cur, raw))
+                        }) else {
+                            return;
+                        };
+                        let taken = unique_names::taken_workspaces(
+                            rusterm,
+                            rusterm.profile_index,
+                            Some((rusterm.profile_index, index)),
+                        );
+                        let final_name = match raw_name {
+                            Some(raw) => match unique_names::decide_workspace_given(
+                                &taken,
+                                &raw,
+                                Some(&current_name),
+                            ) {
+                                Ok(ok) => ok,
+                                Err(msg) => {
+                                    if let Some(form) = &mut rusterm.form {
+                                        form.name_error = Some(msg);
+                                        form.checking = false;
+                                    }
+                                    return;
+                                }
+                            },
+                            None => unique_names::decide_workspace_auto(&taken, &default_name),
+                        };
+                        if rusterm.form.take().is_some() {
                             rusterm.update_workspace(index, Some(folder), Some(&final_name));
                         }
                     });
@@ -5272,10 +5358,33 @@ fn create_workspace(
     folder: &Path,
     start: &new_workspace::Start,
 ) {
-    let Some(ws_name) =
-        state.with(|rusterm| rusterm.form.as_ref().map(|form| form.name_or(&start.name)))
-    else {
+    let checked = state.with(|rusterm| {
+        let form = rusterm.form.as_ref()?;
+        let taken = unique_names::taken_workspaces(rusterm, rusterm.profile_index, None);
+        let raw = form
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        Some(match raw {
+            Some(raw) => unique_names::decide_workspace_given(&taken, raw, None),
+            None => Ok(unique_names::decide_workspace_auto(&taken, &start.name)),
+        })
+    });
+    let Some(checked) = checked else {
         return;
+    };
+    let ws_name = match checked {
+        Ok(name) => name,
+        Err(msg) => {
+            set_state.update(|rusterm| {
+                if let Some(form) = &mut rusterm.form {
+                    form.name_error = Some(msg);
+                    form.checking = false;
+                }
+            });
+            return;
+        }
     };
     let ui = Some(Rc::clone(sessions));
     let binding = state.with(|h| h.profile.binding());
@@ -5303,18 +5412,53 @@ fn save_workspace_settings(
     default_name: &str,
 ) {
     let mut shown = None;
+    let mut saved_ok = false;
     set_state.update(|rusterm| {
+        let Some((current_name, raw_name)) = rusterm.form.as_ref().and_then(|form| {
+            let current = rusterm.workspaces.get(index)?.name.clone();
+            let raw = form
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            Some((current, raw))
+        }) else {
+            return;
+        };
+        let taken = unique_names::taken_workspaces(
+            rusterm,
+            rusterm.profile_index,
+            Some((rusterm.profile_index, index)),
+        );
+        let final_name = match raw_name {
+            Some(raw) => {
+                match unique_names::decide_workspace_given(&taken, &raw, Some(&current_name)) {
+                    Ok(ok) => ok,
+                    Err(msg) => {
+                        if let Some(form) = &mut rusterm.form {
+                            form.name_error = Some(msg);
+                            form.checking = false;
+                        }
+                        return;
+                    }
+                }
+            }
+            None => unique_names::decide_workspace_auto(&taken, default_name),
+        };
         let Some(form) = rusterm.form.take() else {
             return;
         };
-        let final_name = form.name_or(default_name);
         if let Some(ws) = rusterm.workspaces.get_mut(index) {
             ws.worktree_layout = form.layout();
         }
         rusterm.update_workspace(index, Some(folder.to_path_buf()), Some(&final_name));
         shown = rusterm.shown_live();
+        saved_ok = true;
     });
-    sessions.focus(shown);
+    if saved_ok {
+        sessions.focus(shown);
+    }
 }
 
 /// A new tab: a shell in `folder`, or a sample one when nothing runs. With
@@ -7802,6 +7946,17 @@ fn resolve_workspace_index(
         if let Some(pos) = rusterm.workspaces.iter().position(|w| w.name == name) {
             return Ok(pos);
         }
+        let key = unique_names::compare_key(name);
+        let hits: Vec<usize> = rusterm
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| unique_names::compare_key(&w.name) == key)
+            .map(|(i, _)| i)
+            .collect();
+        if hits.len() == 1 {
+            return Ok(hits[0]);
+        }
         if let Ok(idx) = name.parse::<usize>() {
             if idx < rusterm.workspaces.len() {
                 return Ok(idx);
@@ -7810,6 +7965,55 @@ fn resolve_workspace_index(
         return Err(format!("workspace not found: {name:?}"));
     }
     Err("workspace selector must be a name string or 0-based index".to_owned())
+}
+
+fn caller_session_workspace_index(rusterm: &Rusterm, params: &serde_json::Value) -> Option<usize> {
+    let sid = params
+        .get("_caller")
+        .and_then(|c| c.get("session_id"))
+        .and_then(serde_json::Value::as_u64)?;
+    find_session_location(rusterm, sid).map(|(ws_idx, _)| ws_idx)
+}
+
+/// Resolves the target workspace for a request that may carry
+/// `workspace_from_env = true` (set by the CLI when the workspace came from
+/// `RUSTERM_WORKSPACE` rather than an explicit flag). When true and `_caller`
+/// points to a tab in this window, uses the workspace currently holding that
+/// tab so renamed workspaces keep working for running tabs (`#561`).
+fn resolve_request_workspace_index(
+    rusterm: &Rusterm,
+    params: &serde_json::Value,
+) -> Result<usize, String> {
+    if params
+        .get("workspace_from_env")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        if let Some(ws_idx) = caller_session_workspace_index(rusterm, params) {
+            return Ok(ws_idx);
+        }
+    }
+    resolve_workspace_index(rusterm, params.get("workspace"))
+}
+
+/// Resolves `caller_workspace`, preferring the tab's current workspace when
+/// `caller_workspace_from_env = true` and `_caller.session_id` is present.
+fn resolve_caller_workspace_name(rusterm: &Rusterm, params: &serde_json::Value) -> Option<String> {
+    if params
+        .get("caller_workspace_from_env")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        if let Some(ws_idx) = caller_session_workspace_index(rusterm, params) {
+            return rusterm.workspaces.get(ws_idx).map(|w| w.name.clone());
+        }
+    }
+    params
+        .get("caller_workspace")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn find_session_location(rusterm: &Rusterm, session_id: SessionId) -> Option<(usize, usize)> {
@@ -7887,11 +8091,20 @@ fn requested_layout(
 }
 
 fn rpc_workspace_update(
-    (state, set_state): Shared,
+    shared: Shared,
     sessions: &Rc<Sessions>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let index = state.with(|rusterm| resolve_workspace_index(rusterm, params.get("workspace")))?;
+    rpc_workspace_update_inner(shared, sessions, params, false)
+}
+
+fn rpc_workspace_update_inner(
+    (state, set_state): Shared,
+    sessions: &Rc<Sessions>,
+    params: &serde_json::Value,
+    auto_name: bool,
+) -> Result<serde_json::Value, String> {
+    let index = state.with(|rusterm| resolve_request_workspace_index(rusterm, params))?;
     let new_folder = match params.get("folder") {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(raw)) => Some(expand_dir_path(raw, sessions.home(), None)?),
@@ -7917,8 +8130,37 @@ fn rpc_workspace_update(
         );
     }
 
-    let mut next_index = index;
+    let mut result: Result<usize, String> = Ok(index);
     set_state.update(|rusterm| {
+        let Some(ws) = rusterm.workspaces.get(index) else {
+            result = Err("updated workspace not found".to_owned());
+            return;
+        };
+        let current_name = ws.name.clone();
+        let effective_folder = new_folder.clone().or_else(|| ws.folder.clone());
+        let validated_name = if let Some(raw_name) = new_name {
+            let taken = unique_names::taken_workspaces(
+                rusterm,
+                rusterm.profile_index,
+                Some((rusterm.profile_index, index)),
+            );
+            if auto_name {
+                Some(unique_names::decide_workspace_auto(&taken, raw_name))
+            } else if raw_name.trim().is_empty() {
+                let derived = discover::default_name(effective_folder.as_deref());
+                Some(unique_names::decide_workspace_auto(&taken, &derived))
+            } else {
+                match unique_names::decide_workspace_given(&taken, raw_name, Some(&current_name)) {
+                    Ok(ok) => Some(ok),
+                    Err(msg) => {
+                        result = Err(msg);
+                        return;
+                    }
+                }
+            }
+        } else {
+            None
+        };
         if let Some(value) = layout {
             rusterm.workspaces[index].worktree_layout = value;
         }
@@ -7927,15 +8169,18 @@ fn rpc_workspace_update(
                 ws.features.auto_nudge = flag;
             }
         }
-        if new_folder.is_some() || new_name.is_some() {
-            if let Some(moved) =
-                rusterm.update_workspace_tracking(index, new_folder.clone(), new_name)
-            {
-                next_index = moved;
+        if new_folder.is_some() || validated_name.is_some() {
+            if let Some(moved) = rusterm.update_workspace_tracking(
+                index,
+                new_folder.clone(),
+                validated_name.as_deref(),
+            ) {
+                result = Ok(moved);
             }
         }
     });
 
+    let next_index = result?;
     state
         .with(|rusterm| workspace_info_json(rusterm, next_index))
         .ok_or_else(|| "updated workspace not found".to_owned())
@@ -8117,7 +8362,7 @@ fn rpc_workspace_discover(
     params: &serde_json::Value,
 ) -> Result<Reply, String> {
     let (ws_index, ws_name, root, open_paths) = state.with(|rusterm| {
-        let idx = resolve_workspace_index(rusterm, params.get("workspace"))?;
+        let idx = resolve_request_workspace_index(rusterm, params)?;
         let ws = &rusterm.workspaces[idx];
         let root = ws
             .folder
@@ -8308,7 +8553,7 @@ fn rpc_tab_sort(
 ) -> Result<serde_json::Value, String> {
     let order = parse_sort_order_param(params)?;
     let (ws_idx, was_selected_ws) = state.with(|rusterm| {
-        let idx = resolve_workspace_index(rusterm, params.get("workspace"))?;
+        let idx = resolve_request_workspace_index(rusterm, params)?;
         Ok::<_, String>((idx, rusterm.selected == idx))
     })?;
     if was_selected_ws {
@@ -8636,18 +8881,20 @@ fn locate(
     if let Some(found) = by_id(target) {
         return Ok(found);
     }
-    let caller_ws = params
-        .get("caller_workspace")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let caller_ws = resolve_caller_workspace_name(rusterm, params);
     let (ws_filter, tab_name) = match target.split_once(':') {
-        Some((ws, tab)) => (Some(ws), tab),
+        Some((ws, tab)) => (Some(ws.to_owned()), tab),
         None => (caller_ws, target),
     };
+    let filter_key = ws_filter.as_deref().map(unique_names::compare_key);
     let mut matches: Vec<(usize, usize, Option<SessionId>, String)> = Vec::new();
     for (ws_idx, ws) in rusterm.workspaces.iter().enumerate() {
-        let in_scope = ws_filter.is_none_or(|filter| ws.name == filter);
+        let in_scope = match (&ws_filter, &filter_key) {
+            (Some(filter), Some(fkey)) => {
+                ws.name == *filter || unique_names::compare_key(&ws.name) == *fkey
+            }
+            _ => true,
+        };
         for (tab_idx, tab) in ws.sessions.iter().enumerate() {
             // A whole name finds its pane in any workspace.
             if tab.session_name.as_deref() == Some(target)
@@ -8864,17 +9111,28 @@ fn rpc_msg_send(
             state.with(|rusterm| sender_tab_name(rusterm, sessions, sid))
         })
         .unwrap_or_else(|| crate::names::CLI.to_owned());
-    let caller_ws = params
-        .get("caller_workspace")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let caller_ws = state.with(|rusterm| resolve_caller_workspace_name(rusterm, params));
 
     let mut skipped = 0;
     let targets: Vec<Target> = if to == "@all" {
         state.with(|rusterm| {
             let ws = caller_ws
-                .and_then(|name| rusterm.workspaces.iter().find(|w| w.name == name))
+                .as_deref()
+                .and_then(|name| {
+                    rusterm
+                        .workspaces
+                        .iter()
+                        .find(|w| w.name == name)
+                        .or_else(|| {
+                            let key = unique_names::compare_key(name);
+                            let mut hits = rusterm
+                                .workspaces
+                                .iter()
+                                .filter(|w| unique_names::compare_key(&w.name) == key);
+                            let first = hits.next()?;
+                            hits.next().is_none().then_some(first)
+                        })
+                })
                 .or_else(|| rusterm.current());
             let Some(ws) = ws else {
                 return Vec::new();

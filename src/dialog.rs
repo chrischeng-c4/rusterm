@@ -66,6 +66,38 @@ pub(crate) fn theme() -> &'static Theme {
     desktop_theme().theme()
 }
 
+/// Theme variant where the outlined field error outline uses Rusterm's amber
+/// (`WAITING`) token for refused workspace names (`#561`).
+fn name_warning_theme() -> &'static Theme {
+    static THEME: OnceLock<DesktopTheme> = OnceLock::new();
+    THEME
+        .get_or_init(|| {
+            DesktopTheme::dark(Density::Compact).with_colors(|colors| {
+                colors.primary = WAITING;
+                colors.on_primary = SURFACE_LOWEST;
+                colors.primary_container = WARNING_CONTAINER;
+                colors.on_primary_container = WAITING;
+                colors.secondary = WAITING;
+                colors.secondary_container = WARNING_CONTAINER;
+                colors.on_secondary_container = WAITING;
+                colors.tertiary = WAITING;
+                colors.tertiary_container = WARNING_CONTAINER;
+                colors.on_tertiary_container = WAITING;
+                colors.surface = DIALOG;
+                colors.surface_container = SURFACE_HIGH;
+                colors.surface_container_high = DIALOG;
+                colors.on_surface = ON_SURFACE;
+                colors.on_surface_variant = ON_SURFACE_VARIANT;
+                colors.outline = OUTLINE;
+                colors.outline_variant = OUTLINE;
+                colors.error = WAITING;
+                colors.error_container = WARNING_CONTAINER;
+                colors.on_error_container = WAITING;
+            })
+        })
+        .theme()
+}
+
 /// Where a new worktree of the main checkout `repo` goes, from the folder that
 /// holds it. It is drawn, so it does not read the disk.
 pub(crate) fn worktree_preview(
@@ -178,15 +210,27 @@ pub(crate) fn workspace_dialog(
     );
 
     let home = ui.as_ref().and_then(|sessions| sessions.home());
-    let name = form.name_shown(home);
+    let name = state.0.with(|rusterm| {
+        let editing = form.editing.map(|wi| (rusterm.profile_index, wi));
+        let taken = crate::unique_names::taken_workspaces(rusterm, rusterm.profile_index, editing);
+        form.name_shown(home, &taken)
+    });
     let enter = submit.clone();
-    let name = theme.outlined_text_field_with_submit(
-        OutlinedTextFieldOptions::new("workspace-name", "Name", &name),
+    let mut name_opts = OutlinedTextFieldOptions::new("workspace-name", "Name", &name);
+    let field_theme = if form.name_error.is_some() {
+        name_opts.error = form.name_error.as_deref();
+        name_warning_theme()
+    } else {
+        theme
+    };
+    let name = field_theme.outlined_text_field_with_submit(
+        name_opts,
         move |text| {
             action(move || {
                 state.1.update(|rusterm| {
                     if let Some(form) = &mut rusterm.form {
                         form.name = Some(text.clone());
+                        form.name_error = None;
                     }
                 });
             })
@@ -344,7 +388,7 @@ pub(crate) fn workspace_dialog(
         },
         BasicDialogConfirmOptions {
             style: BasicDialogConfirmStyle::Filled,
-            disabled: form.checking,
+            disabled: form.checking || form.name_error.is_some(),
         },
     )
 }

@@ -1043,6 +1043,7 @@ fn the_tool_takes_the_same_request() {
     let wanted = Request {
         name: "fix".into(),
         workspace: Some("ws".into()),
+        workspace_from_env: false,
         branch: Some("b".into()),
         base: Some("main".into()),
         agent: Some("claude".into()),
