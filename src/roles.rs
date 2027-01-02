@@ -188,39 +188,41 @@ fn toml_basic_string(text: &str) -> String {
 /// Short list of `decision = "allow"` prefixes permitted in Codex `.rules`
 /// files when launching a read-only reviewer (#515, #578).
 ///
-/// For Codex, `allow` means "run outside of the sandbox", and a prefix rule
-/// matches trailing flags too (for example `git diff --output=<file>`). Only
-/// read-only `gh` commands and `rusterm` message/question/reading commands are
-/// permitted here; Codex needs no rule for reading with `git`. Keep this as the
-/// single source of truth so `setup_permission.rs` can reuse it (#578).
+/// Matches the owner-approved 27-entry Codex list from #578 (nothing more and
+/// nothing less). A rule passes when it is the same as or narrower than an
+/// entry (for example `rusterm msg send` passes under `rusterm msg`); wider
+/// rules such as `rusterm`, `gh`, or `gh pr` are refused. Rule 12 still guards
+/// against mutating control-socket calls from a read-only tab.
 pub const CODEX_READ_ONLY_ALLOW_PREFIXES: &[&[&str]] = &[
+    // rusterm (12)
+    &[crate::names::CLI, "msg"],
+    &[crate::names::CLI, "ask"],
+    &[crate::names::CLI, "help"],
+    &[crate::names::CLI, "inside"],
+    &[crate::names::CLI, "agent", "models"],
+    &[crate::names::CLI, "tab", "list"],
+    &[crate::names::CLI, "tab", "status"],
+    &[crate::names::CLI, "tab", "read"],
+    &[crate::names::CLI, "tab", "wait"],
+    &[crate::names::CLI, "ws", "list"],
+    &[crate::names::CLI, "ws", "discover"],
+    &[crate::names::CLI, "profile", "current"],
+    // gh (15)
     &["gh", "pr", "view"],
+    &["gh", "pr", "list"],
     &["gh", "pr", "diff"],
     &["gh", "pr", "checks"],
-    &["gh", "pr", "list"],
     &["gh", "pr", "status"],
     &["gh", "issue", "view"],
     &["gh", "issue", "list"],
     &["gh", "issue", "status"],
     &["gh", "run", "view"],
     &["gh", "run", "list"],
-    &["gh", "release", "view"],
-    &["gh", "release", "list"],
+    &["gh", "run", "watch"],
     &["gh", "search"],
-    &[crate::names::CLI, "msg", "send"],
-    &[crate::names::CLI, "msg", "queue"],
-    &[crate::names::CLI, "msg", "next"],
-    &[crate::names::CLI, "msg", "history"],
-    &[crate::names::CLI, "msg", "withdraw"],
-    &[crate::names::CLI, "ask"],
-    &[crate::names::CLI, "tab", "list"],
-    &[crate::names::CLI, "tab", "status"],
-    &[crate::names::CLI, "tab", "read"],
-    &[crate::names::CLI, "ws", "list"],
-    &[crate::names::CLI, "ws", "discover"],
-    &[crate::names::CLI, "profile", "current"],
-    &[crate::names::CLI, "profile", "roles"],
-    &[crate::names::CLI, "help"],
+    &["gh", "release", "list"],
+    &["gh", "release", "view"],
+    &["gh", "repo", "view"],
 ];
 
 /// Tools exposed through Codex's per-session read-only MCP server: messages,
@@ -738,7 +740,7 @@ impl<'a> RulesParser<'a> {
 
 fn is_safe_read_only_codex_prefix(tokens: &[String]) -> bool {
     CODEX_READ_ONLY_ALLOW_PREFIXES.iter().any(|allowed| {
-        allowed.len() == tokens.len()
+        tokens.len() >= allowed.len()
             && allowed
                 .iter()
                 .zip(tokens.iter())

@@ -1332,6 +1332,89 @@ fn codex_reviewer_allowed_with_only_prompt_or_read_only_rules() {
 }
 
 #[test]
+fn codex_allow_list_matches_approved_27_entries_and_prefix_rules() {
+    use rusterm::roles::{codex_rules_refusal, CODEX_READ_ONLY_ALLOW_PREFIXES};
+
+    let expected: &[&[&str]] = &[
+        &["rusterm", "msg"],
+        &["rusterm", "ask"],
+        &["rusterm", "help"],
+        &["rusterm", "inside"],
+        &["rusterm", "agent", "models"],
+        &["rusterm", "tab", "list"],
+        &["rusterm", "tab", "status"],
+        &["rusterm", "tab", "read"],
+        &["rusterm", "tab", "wait"],
+        &["rusterm", "ws", "list"],
+        &["rusterm", "ws", "discover"],
+        &["rusterm", "profile", "current"],
+        &["gh", "pr", "view"],
+        &["gh", "pr", "list"],
+        &["gh", "pr", "diff"],
+        &["gh", "pr", "checks"],
+        &["gh", "pr", "status"],
+        &["gh", "issue", "view"],
+        &["gh", "issue", "list"],
+        &["gh", "issue", "status"],
+        &["gh", "run", "view"],
+        &["gh", "run", "list"],
+        &["gh", "run", "watch"],
+        &["gh", "search"],
+        &["gh", "release", "list"],
+        &["gh", "release", "view"],
+        &["gh", "repo", "view"],
+    ];
+    assert_eq!(expected.len(), 27);
+    assert_eq!(CODEX_READ_ONLY_ALLOW_PREFIXES, expected);
+
+    let check_rules = |body: &str| {
+        let w = World::new();
+        let ch = w.dir.join("codex-home");
+        fs::create_dir_all(ch.join("rules")).unwrap();
+        fs::write(ch.join("rules/test.rules"), body).unwrap();
+        codex_rules_refusal(&ch)
+    };
+    let rule_line = |tokens: &[&str]| {
+        let items: Vec<String> = tokens.iter().map(|t| format!("\"{t}\"")).collect();
+        format!(
+            "prefix_rule(pattern = [{}], decision = \"allow\")\n",
+            items.join(", ")
+        )
+    };
+
+    // Every single approved entry passes.
+    for entry in expected {
+        let res = check_rules(&rule_line(entry));
+        assert!(res.is_none(), "entry {entry:?} refused: {res:?}");
+    }
+
+    // Narrower rules pass (e.g. `rusterm msg send` under `rusterm msg`).
+    for narrower in [
+        &["rusterm", "msg", "send"][..],
+        &["gh", "pr", "view", "--json"][..],
+    ] {
+        let res = check_rules(&rule_line(narrower));
+        assert!(res.is_none(), "narrower {narrower:?} refused: {res:?}");
+    }
+
+    // Wider rules, disallowed commands, removed `profile roles`, and #546 list refuse.
+    for refused in [
+        &["rusterm"][..],
+        &["gh"][..],
+        &["gh", "pr"][..],
+        &["git", "diff"][..],
+        &["gh", "pr", "comment"][..],
+        &["rusterm", "profile", "roles"][..],
+    ] {
+        let res = check_rules(&rule_line(refused));
+        assert!(res.is_some(), "expected refusal for {refused:?}");
+    }
+
+    let res546 = check_rules(&rusterm::setup_permission::codex_rules_text());
+    assert!(res546.is_some(), "#546 list must be refused");
+}
+
+#[test]
 fn codex_rules_allow_missing_or_empty_codex_home() {
     let w = World::new();
     let missing = w.dir.join("missing-codex-home");
