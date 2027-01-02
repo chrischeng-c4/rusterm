@@ -1228,4 +1228,153 @@ mod tests {
         assert_eq!(seq, 2, "both k1 and k2 must arrive in order");
         server.shutdown();
     }
+
+    #[test]
+    fn transient_second_snapshot_error_during_settling_preserves_key_bytes_in_order() {
+        let root = std::env::temp_dir().join(format!("rt-in-2nd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let received = root.join("received.bin");
+        let real = root.join("real.sock");
+        let path = root.join("proxy.sock");
+        let server = DaemonServer::start(&real).unwrap();
+
+        // Fail only the 2nd snapshot request (inside settled()/rests()), not the 1st.
+        let snap_count = Arc::new(AtomicUsize::new(0));
+        let snap_count_in = Arc::clone(&snap_count);
+        let listener = UnixListener::bind(&path).unwrap();
+        let real_for_listener = real.clone();
+        thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let real = real_for_listener.clone();
+                let snap_count = Arc::clone(&snap_count_in);
+                thread::spawn(move || {
+                    let Ok(mut upstream) = UnixStream::connect(&real) else {
+                        return;
+                    };
+                    let mut from_client = BufReader::new(client.try_clone().unwrap());
+                    let mut from_server = BufReader::new(upstream.try_clone().unwrap());
+                    let mut client = client;
+                    let (mut req, mut resp) = (String::new(), String::new());
+                    loop {
+                        if from_client.read_line(&mut req).unwrap() == 0 {
+                            return;
+                        }
+                        if req.contains(r#""op":"snapshot""#) {
+                            let n = snap_count.fetch_add(1, Ordering::AcqRel) + 1;
+                            if n == 2 {
+                                let err = "{\"ok\":false,\"error\":\"second snapshot failed\"}\n";
+                                if client.write_all(err.as_bytes()).is_err() {
+                                    return;
+                                }
+                                req.clear();
+                                continue;
+                            }
+                        }
+                        if upstream.write_all(req.as_bytes()).is_err() {
+                            return;
+                        }
+                        if from_server.read_line(&mut resp).unwrap() == 0
+                            || client.write_all(resp.as_bytes()).is_err()
+                        {
+                            return;
+                        }
+                        req.clear();
+                        resp.clear();
+                    }
+                });
+            }
+        });
+
+        let client = Arc::new(DaemonClient::connect(&path).unwrap());
+        let edge = "─".repeat(80);
+        let script = format!(
+            "stty raw -echo; \
+             printf '\\033[?2004h  effort\\r\\n{edge}\\r\\n❯ \\0337\\r\\n{edge}\\r\\n  status\\0338'; \
+             printf '\\033]7501;state=working:app=claude-code\\007'; \
+             exec /usr/bin/tee \"$RECEIVED\""
+        );
+        let request = SpawnSessionRequest::from_options(
+            "w".into(),
+            SpawnOptions::new("/bin/sh", &root)
+                .args(["-c", &script])
+                .env("RECEIVED", &received),
+            false,
+        );
+        let id = client.spawn_session(request).unwrap().id;
+        let deadline = end();
+        while !client
+            .program_status(id)
+            .ok()
+            .and_then(|s| s.status)
+            .is_some_and(|s| s.state == crate::terminal::State::Working)
+        {
+            assert!(Instant::now() < deadline, "stand-in never reported Working");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Reset snapshot counter so the guarded message sees #1 ok and #2 fail.
+        snap_count.store(0, Ordering::Release);
+        let told = Arc::<Told>::default();
+        let queue = Queue::new(&client, id, Arc::clone(&told) as Arc<dyn Heard>);
+
+        let (go, wait_rx) = sync_channel::<()>(1);
+        queue
+            .put(Change::Hold(Box::new(move |_| {
+                let _ = wait_rx.recv();
+            })))
+            .unwrap();
+        let (reply, answer_rx) = sync_channel(1);
+        let message = Message {
+            text: "hi".to_owned(),
+            paste: false,
+            call: Default::default(),
+            came: Instant::now(),
+            whom: deliver::For::Claude,
+            met: Default::default(),
+            guard: deliver::TurnGuard {
+                empty_only: true,
+                before_send: Some(Arc::new(|_| None)),
+            },
+        };
+        queue.put(Change::Message { message, reply }).unwrap();
+        queue.put(Change::Write(b"abc".to_vec())).unwrap();
+        queue.put(Change::Write(b"def".to_vec())).unwrap();
+        drop(go);
+
+        let answer = answer_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(queue.flush(end()));
+        assert_eq!(
+            answer,
+            Answer::Not {
+                why: deliver::Why::Slow,
+                stashed: false,
+            },
+            "2nd snapshot failure during settling must retry with Why::Slow, got {answer:?}"
+        );
+        assert!(
+            lock(&told.0).is_empty(),
+            "queued user keys must not be dropped: {:?}",
+            *lock(&told.0)
+        );
+        let deadline = end();
+        loop {
+            let bytes = std::fs::read(&received).unwrap_or_default();
+            if bytes.len() >= 6 {
+                assert_eq!(
+                    bytes, b"abcdef",
+                    "user keys must arrive in exact byte order"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected exact bytes b\"abcdef\"; got {:?}",
+                String::from_utf8_lossy(&bytes)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

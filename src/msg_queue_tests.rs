@@ -5311,3 +5311,226 @@ fn handover_that_already_saw_running_then_idle_does_not_wait_30s() {
         "background handover that only saw turn_over=true must stay in AwaitStart"
     );
 }
+
+#[test]
+fn spawn_queued_delivery_fixes_recipient_for_agy_and_codex() {
+    struct CaptureWhom {
+        seen: Mutex<Option<For>>,
+    }
+    impl SessionTransport for CaptureWhom {
+        fn write_user(&self, _: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn send_control_input(&self, _: &str, _: bool) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn resize(&self, _: u16, _: u16, _: u16, _: u16) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn scroll(&self, _: i32) {}
+        fn scroll_to_bottom(&self) {}
+        fn snapshot(&self) -> Arc<Snapshot> {
+            Arc::new(crate::terminal::snapshot_from_vt(80, 24, b"$ "))
+        }
+        fn fresh_snapshot(&self) -> std::io::Result<Arc<Snapshot>> {
+            Ok(self.snapshot())
+        }
+        fn tail_lines(&self, _: usize) -> Vec<String> {
+            Vec::new()
+        }
+        fn text_between(
+            &self,
+            _: crate::terminal::Position,
+            _: crate::terminal::Position,
+        ) -> String {
+            String::new()
+        }
+        fn copy_between(
+            &self,
+            _: crate::terminal::Position,
+            _: crate::terminal::Position,
+            done: CopyDone,
+        ) {
+            done(Some(String::new()));
+        }
+        fn program_status(&self) -> (Option<ExitStatus>, Option<ProgramStatus>) {
+            (None, None)
+        }
+        fn acknowledge_status(&self) {}
+        fn prompt(&self) -> Prompt {
+            Prompt::Ready
+        }
+        fn type_at_prompt(&self, _: &str) -> std::io::Result<Prompt> {
+            Ok(Prompt::Ready)
+        }
+        fn pid(&self) -> Option<u32> {
+            Some(1)
+        }
+        fn terminate(&self) {}
+        fn wait(&self) {}
+        fn user_input_seq(&self) -> u64 {
+            0
+        }
+        fn user_keys(&self) -> u64 {
+            0
+        }
+        fn note_user_key(&self) {}
+        fn search(&self, _: &str, done: SearchDone) {
+            done(Some(Vec::new()));
+        }
+        fn scroll_to_match(
+            &self,
+            _: &str,
+            found: crate::terminal::SearchMatch,
+        ) -> Option<crate::terminal::SearchMatch> {
+            Some(found)
+        }
+        fn clear_scrollback(&self) -> bool {
+            true
+        }
+        fn follow_match(&self, _: &str, _: crate::terminal::SearchMatch, done: FollowDone) {
+            done(None);
+        }
+        fn clear_later(&self, done: ClearDone) {
+            done(true);
+        }
+        fn write_checked(&self, _: usize, _: MakeSteps, done: SentDone) -> std::io::Result<()> {
+            done(false);
+            Ok(())
+        }
+        fn deliver(&self, message: Message) -> deliver::Answer {
+            *self.seen.lock().unwrap() = Some(message.whom);
+            deliver::Answer::Not {
+                why: deliver::Why::Ended,
+                stashed: false,
+            }
+        }
+        fn hold_input(&self, _: Hold) {}
+        fn drop_input(&self) {}
+        fn flush(&self, _: Instant) -> bool {
+            true
+        }
+        fn logical_line(&self, _: usize) -> Option<LogicalLine> {
+            None
+        }
+        fn set_shown(&self, _: bool) {}
+        fn sync_state(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn is_current(&self) -> bool {
+            true
+        }
+        fn last_keys(&self) -> LastKeys {
+            LastKeys::default()
+        }
+        fn turn_marks(&self) -> crate::turn_over::TurnMarks {
+            crate::turn_over::TurnMarks::new()
+        }
+    }
+
+    for (program, kind, expected_whom) in [
+        (Program::Claude, ProgramKind::Claude, For::Claude),
+        (Program::Agy, ProgramKind::Agy, For::Agent(Program::Agy)),
+        (
+            Program::Codex,
+            ProgramKind::Codex,
+            For::Agent(Program::Codex),
+        ),
+    ] {
+        let tab_id = format!("tab-whom-{program:?}");
+        let mut tab = crate::Session::new("/tmp", None, program, Status::Idle);
+        tab.tab_id = tab_id.clone();
+        tab.reported = true;
+        tab.live = Some(10);
+        let rusterm = Rusterm {
+            profiles: vec![crate::profiles::ProfileState {
+                workspaces: vec![crate::Workspace::new("demo", vec![tab])],
+                ..crate::profiles::ProfileState::default()
+            }],
+            ..Rusterm::default()
+        };
+        let transport = Arc::new(CaptureWhom {
+            seen: Mutex::new(None),
+        });
+        let (_harness, state, sessions) =
+            crate::resume_guard::tests::open_with(rusterm, None, move |_, _| {});
+        sessions.insert_test_transport(
+            10,
+            &tab_id,
+            Arc::clone(&transport) as Arc<dyn SessionTransport>,
+        );
+        let mut msg = sample(1, &tab_id, Some(1), "echo PWNED");
+        msg.expected_program = kind;
+        let tab_state = TabState {
+            exists: true,
+            program,
+            reported: true,
+            status: Status::Idle,
+            exited: false,
+            live: Some(10),
+            turn_over: false,
+        };
+        state.1.update(|r| {
+            r.spawn_queued_delivery(msg, tab_state, &sessions, Instant::now());
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while transport.seen.lock().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "{program:?}: deliver not called");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            *transport.seen.lock().unwrap(),
+            Some(expected_whom),
+            "spawn_queued_delivery must fix whom={expected_whom:?} for {program:?}"
+        );
+    }
+}
+
+#[test]
+fn foreign_turn_before_first_enter_does_not_release_second_message() {
+    let now = Instant::now();
+    let m1 = sample(1, "tab-foreign", Some(1), "one");
+    let m2 = sample(2, "tab-foreign", Some(1), "two");
+    let mut q = MsgQueue::default();
+    q.enqueue(m1).unwrap();
+    q.enqueue(m2).unwrap();
+
+    let idle = idle_claude();
+    let running = TabState {
+        status: Status::Running,
+        ..idle
+    };
+    let _ = start_next(&mut q, "tab-foreign", idle, now).unwrap();
+    assert!(matches!(
+        q.tabs.get("tab-foreign").unwrap().phase,
+        Phase::HandingOver(_)
+    ));
+
+    // Foreign turn runs and finishes BEFORE message 1's Enter is ever sent!
+    q.apply_event("tab-foreign", StepEvent::Tick, running, now);
+    q.apply_event("tab-foreign", StepEvent::Tick, idle, now);
+
+    // Message 1's delivery finishes without having recorded an Enter before the foreign turn.
+    q.apply_event(
+        "tab-foreign",
+        StepEvent::Delivered {
+            msg_id: 1,
+            delivered: true,
+            retryable: false,
+            unclear: false,
+            reason: None,
+            to_session_id: Some(10),
+            reply_json: serde_json::json!({ "status": "delivered" }),
+        },
+        idle,
+        now,
+    );
+    assert!(
+        matches!(
+            q.tabs.get("tab-foreign").unwrap().phase,
+            Phase::AwaitStart { .. }
+        ),
+        "a foreign turn before m1's Enter must NOT release m2; got {:?}",
+        q.tabs.get("tab-foreign").unwrap().phase
+    );
+}

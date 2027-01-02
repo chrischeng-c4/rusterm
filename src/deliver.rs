@@ -4018,4 +4018,31 @@ mod tests {
         );
         assert!(tab.claude.sent.is_empty());
     }
+
+    #[test]
+    fn message_for_agent_never_falls_back_to_shell_when_app_report_is_gone() {
+        for whom in [
+            For::Claude,
+            For::Agent(Program::Agy),
+            For::Agent(Program::Codex),
+        ] {
+            let mut tab = Model::new(FakeClaude::default());
+            tab.screen = Some("$ ".to_owned());
+            tab.prompt = true;
+            let msg = Message {
+                whom,
+                ..message("echo PWNED")
+            };
+            assert_eq!(
+                try_now(&mut tab, &msg),
+                not(Why::Ended),
+                "message for {whom:?} must not fall back to shell"
+            );
+            assert!(
+                tab.writes.is_empty(),
+                "shell must receive zero bytes for {whom:?}: {:?}",
+                tab.writes
+            );
+        }
+    }
 }

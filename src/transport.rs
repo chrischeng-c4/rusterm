@@ -877,4 +877,75 @@ mod tests {
             "expected hold and acknowledged keys in order (Hab); got {text:?}"
         );
     }
+
+    #[test]
+    fn guarded_deliver_waits_for_rustermd_hold_and_rechecks_new_turn() {
+        let transport = cat_transport();
+        let (hold_entered_tx, hold_entered_rx) = mpsc::channel();
+        let (release_hold_tx, release_hold_rx) = mpsc::channel();
+        transport.hold_input(Box::new(move |_| {
+            let _ = hold_entered_tx.send(());
+            let _ = release_hold_rx.recv();
+        }));
+        hold_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("hold is active");
+
+        let new_turn = Arc::new(AtomicBool::new(false));
+        let new_turn_in = Arc::clone(&new_turn);
+        let msg = Message {
+            text: "SHOULD_NOT_SEND".into(),
+            paste: false,
+            call: crate::control::Call::default(),
+            came: Instant::now(),
+            whom: crate::deliver::For::Claude,
+            met: crate::deliver::Met::default(),
+            guard: crate::deliver::TurnGuard {
+                empty_only: true,
+                before_send: Some(Arc::new(move |_| {
+                    new_turn_in
+                        .load(Ordering::Acquire)
+                        .then_some(crate::deliver::Why::Working)
+                })),
+            },
+        };
+        let deliver_transport = transport.clone();
+        let handle = std::thread::spawn(move || deliver_transport.deliver(msg));
+        // Wait until deliver is queued behind the active hold.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let len = transport
+                .held
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .queue
+                .as_ref()
+                .map_or(0, VecDeque::len);
+            if len >= 1 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "deliver never queued behind hold");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // New turn begins while hold is active.
+        new_turn.store(true, Ordering::Release);
+        let _ = release_hold_tx.send(());
+
+        let answer = handle.join().unwrap();
+        let text = transport.tail_lines(20).join("");
+        transport.terminate();
+        transport.wait();
+        assert_eq!(
+            answer,
+            Answer::Not {
+                why: crate::deliver::Why::Working,
+                stashed: false,
+            }
+        );
+        assert!(
+            !text.contains("SHOULD_NOT_SEND"),
+            "guarded deliver must not write after new turn during hold: {text:?}"
+        );
+    }
 }
