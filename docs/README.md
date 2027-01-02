@@ -105,4 +105,5 @@ Not written yet (listed without links to avoid broken references):
 
 - [rename.md](rename.md) — `historical` (`read_by_code`) — Rename migration record and trial notes (0.7.1); editing it runs macOS CI.
 - [ember-bridge.md](ember-bridge.md) — `historical` — Unimplemented Ember task-bridge proposal (0.7.0 era).
+- [task-tabs.md](task-tabs.md) — `historical` — Proposed task-tab marking, "not delivered" checks, and evidence deltas (proposed, not approved, not built; addition to #503).
 - [upgrading-to-profiles.md](upgrading-to-profiles.md) — `historical` (`zh-Hant`) — Legacy v1-to-v2 profile upgrade guide (note: `CLAUDE_CONFIG_DIR` isolation and `.stopping` behavior still apply).
