@@ -14,18 +14,18 @@ Each run used the real program in a throwaway repository with a main checkout an
 
 ## Measured 2027-01-02 (C1–C4)
 
-Versions and models: Claude Code 2.1.358 (`haiku`/`low`), `codex-cli` 0.180.0 (`gpt-6-luna`/`low`), `agy` 1.6.7 (`gemini-4-hydrogen-low`). Runs used the isolated PTY harness described in [agents.md](agents.md#how-it-was-measured). No trust question was answered in C1–C3.
+Versions and models: Claude Code 2.1.358 (`haiku`/`low`), `codex-cli` 0.180.0 (`gpt-6-luna`/`low`), `agy` 1.6.7 (`gemini-4-hydrogen-low`). Runs used the isolated PTY harness described in [agents.md](agents.md#how-it-was-measured). No trust question was answered in C2 or C3; in C1's initial dummy-folder run, `/exit\r` reached the trust dialog before the harness stopped sending input, and `agy` saved a dummy folder to `trustedWorkspaces` (see below).
 
 ### C1: Does `agy --settings` replace other user settings?
 
-**Top-level keys merge; any top-level key present in `--settings` replaces the user's value for that key.**
+**For the two top-level keys inspected (`trustedWorkspaces` and `permissions`), top-level keys merge and any present key replaces the user's value for that key.** Behavior for all other top-level keys is **not measured**.
 
-| Run | `--settings` passed in an already-trusted worktree | Trust prompt for the worktree? | User's `permissions.allow` (`command(echo)`) kept? |
+| Run | `--settings` passed in an already-trusted worktree | Trust prompt for the worktree? | Existing `echo` allow rule in `permissions.allow` kept? |
 | --- | --- | --- | --- |
 | Without `--settings` | none | no | yes |
 | Only `trustedWorkspaces` (different dummy folder) | `{"trustedWorkspaces":["<dummy>"]}` | **yes** (`Do you trust the contents of this project?`) | not reached (stopped at trust dialog) |
 | Only `trustedWorkspaces` (exact worktree) | `{"trustedWorkspaces":["<worktree>"]}` | no | **yes** (`echo` ran with 0 prompts in `--mode plan --sandbox`) |
-| Only `permissions` (missing `command(echo)`) | `{"permissions":{"allow":["command(git add)"]}}` | no | **no** (`echo` triggered `Approve Bash: echo ...`) |
+| Only `permissions` (missing `echo`) | `{"permissions":{"allow":["command(git add)"]}}` | no | **no** (`echo` triggered `Approve Bash: echo ...`) |
 
 *Note on persistence:* during the dummy-folder run above, before the harness stopped sending `/exit\r` on trust dialogs, `agy` persisted `<dummy>` into the user's `trustedWorkspaces` list in `settings.json`. Passing a partial `trustedWorkspaces` list in `--settings` therefore both drops existing user entries for that session and risks persisting that partial list if the user confirms trust.
 
@@ -49,8 +49,12 @@ Tested with `--no-send` and no prompt answered (stops immediately when a trust p
 | Codex 0.180.0 | **no prompt** | **asked** (`Trust this folder`, `state=blocked`, `kind=permission`) |
 | `agy` 1.6.7 | **no prompt** | **asked** (`Do you trust the contents of this project?`, `state=blocked`, `kind=permission`) |
 
-All three agents resolve the symlink to the already-trusted checkout and treat a separate clone as a new project. No symlink or clone path was added to `agy`'s `trustedWorkspaces` or Codex's `config.toml`.
+All three agents resolve the symlink to the already-trusted checkout and treat a separate clone as a new project. In C3, no trust question was answered and no symlink or clone path was added to `agy`'s `trustedWorkspaces` or Codex's `config.toml`. (The separate C1 dummy-folder write is recorded under C1 above.)
 
 ### C4: How each agent stores a "no"
 
 **Not measured.** Only the owner presses "no" on a trust dialog. Three fresh throwaway repositories were prepared and offered via `rusterm ask`; the owner chose to skip C4 for now. Whether a saved refusal can be distinguished from "never asked" remains open for all three agents.
+
+### C5: Overwriting behavior (#493)
+
+**Not measured.** Whether saving or updating folder-trust settings overwrites other keys or entries is not measured here.
