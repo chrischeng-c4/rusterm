@@ -27,7 +27,7 @@ while [ "$i" -le "$TURNS" ]; do
   until [ -e "$GO.$i" ]; do sleep 0.02; done
   printf '\033]7501;state=working:app=claude-code\007'
   until [ -e "$GO.$i.done" ]; do sleep 0.02; done
-  printf '\033[2J\033[H  effort\r\n%s\r\n❯ \0337\r\n%s\r\n  status\0338' "$EDGE" "$EDGE"
+  printf '\033[?2004h\033[2J\033[H  effort\r\n%s\r\n❯ \0337\r\n%s\r\n  status\0338' "$EDGE" "$EDGE"
   printf '\033]7501;state=done:app=claude-code\007'
   i=$((i+1))
 done

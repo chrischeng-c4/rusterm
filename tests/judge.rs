@@ -841,7 +841,7 @@ impl Desk {
              printf '\\033]7501;state=working:app=claude-code\\007'; \
              until [ -e \"$GO.done\" ]; do sleep 0.02; done; \
              printf '{screen}\\r\\n'; \
-             printf '  effort\\r\\n{edge}\\r\\n❯ {draft}\\0337\\r\\n{edge}\\r\\n  status\\0338'; \
+             printf '\\033[?2004h  effort\\r\\n{edge}\\r\\n❯ {draft}\\0337\\r\\n{edge}\\r\\n  status\\0338'; \
              printf '\\033]7501;state=done:app=claude-code\\007'; exec cat"
         );
         let mut opts = SpawnOptions::new("/bin/sh", &cwd)
@@ -1103,6 +1103,29 @@ fn a_failure_is_told_also_when_nothing_can_be_typed() {
     let (tab, reason) = desk.notices.recv_timeout(PATIENCE).expect("a notice");
     assert_eq!(tab, id);
     assert_eq!(Notice::of(&reason), Notice::Failed(JudgeFailure::SignedOut));
+}
+
+#[test]
+fn a_failure_warning_is_not_replaced_by_the_fallback_notice() {
+    let desk = Desk::new("warn-stays");
+    let id = desk.tab("one", ASKS);
+    desk.asked.recv_timeout(PATIENCE).expect("asked");
+    desk.answer.send(Err(JudgeFailure::SignedOut)).unwrap();
+    // Wait until the fallback line has been typed and submitted (after the 35 ms pause).
+    desk.shows(id, "AskUserQuestion");
+    let (tab, first) = desk.notices.recv_timeout(PATIENCE).expect("a notice");
+    assert_eq!(tab, id);
+    let mut kept = first;
+    while let Ok((notice_tab, reason)) = desk.notices.recv_timeout(Duration::from_millis(100)) {
+        if notice_tab == id {
+            kept = reason;
+        }
+    }
+    assert_eq!(
+        Notice::of(&kept),
+        Notice::Failed(JudgeFailure::SignedOut),
+        "fallback notice replaced the judge failure warning: {kept:?}"
+    );
 }
 
 #[test]
