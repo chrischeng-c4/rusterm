@@ -1116,3 +1116,465 @@ fn repeated_empty_args_on_claude_ancestor_retries_once_then_remembers_and_recove
 
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn missing_transcript_for_claude_attach_is_not_remembered_and_recovers_on_periodic() {
+    let home = scratch("missing-transcript-attach");
+    let sessions_a = home.join("a/.claude/sessions");
+    let sessions_b = home.join("b/.claude/sessions");
+    fs::create_dir_all(&sessions_a).unwrap();
+    fs::create_dir_all(&sessions_b).unwrap();
+    // Tab 1: readable `claude attach aaaa`, job file exists, transcript does NOT yet exist.
+    fs::write(
+        sessions_a.join("111.json"),
+        r#"{"sessionId":"bg-a","kind":"bg","jobId":"aaaa","startedAt":9}"#,
+    )
+    .unwrap();
+    // Tab 2 (mixed-pass check): unreadable ancestor name (stable Unknown) in the same pass.
+    fs::write(
+        sessions_b.join("402.json"),
+        r#"{"sessionId":"inner-b","startedAt":200}"#,
+    )
+    .unwrap();
+
+    let mut scanner = Scanner::new(
+        Arc::new(|| {
+            Some(HashMap::from([
+                (
+                    1,
+                    Shell {
+                        pid: 300,
+                        ended: false,
+                    },
+                ),
+                (
+                    2,
+                    Shell {
+                        pid: 400,
+                        ended: false,
+                    },
+                ),
+            ]))
+        }),
+        Arc::new(|| {
+            vec![
+                (300, 1),
+                (301, 300),
+                (111, 1),
+                (400, 1),
+                (401, 400),
+                (402, 401),
+            ]
+        }),
+    );
+    scanner.set_names(Arc::new(|pid| match pid {
+        300 => Some(b"zsh".to_vec()),
+        301 => Some(b"claude".to_vec()),
+        400 => Some(b"zsh".to_vec()),
+        _ => None, // 401 unreadable
+    }));
+    scanner.set_args(Arc::new(|pid| {
+        if pid == 301 {
+            vec![
+                "/x/bin/claude".to_owned(),
+                "attach".to_owned(),
+                "aaaa".to_owned(),
+            ]
+        } else {
+            Vec::new()
+        }
+    }));
+    scanner.rewalk = Duration::from_millis(1);
+    let prev_1 = super::tests::info("sess-prev-1", None);
+    let prev_2 = super::tests::info("sess-prev-2", None);
+    let s1 = super::tests::slot(Some(prev_1.clone()));
+    let s2 = super::tests::slot(Some(prev_2.clone()));
+
+    // First check tab 1 alone.
+    scanner.register_in(1, Arc::clone(&s1), Some(sessions_a.clone()));
+    assert!(scanner.scan().is_empty());
+    assert!(scanner.periodic().is_empty());
+    assert_eq!(super::tests::value(&s1), Some(prev_1.clone()));
+
+    // Add ONLY the transcript file (no session JSON change, no wake).
+    let projects_a = home.join("a/.claude/projects/-p");
+    fs::create_dir_all(&projects_a).unwrap();
+    fs::write(projects_a.join("bg-a.jsonl"), "{}").unwrap();
+    assert_eq!(
+        scanner.periodic(),
+        vec![1],
+        "missing transcript must not be remembered; periodic() must pick up bg-a"
+    );
+    assert_eq!(
+        super::tests::value(&s1).map(|i| i.id),
+        Some("bg-a".to_owned())
+    );
+
+    // Mixed pass: tab 1 has missing transcript again, tab 2 has stable unknown ancestry.
+    fs::remove_file(projects_a.join("bg-a.jsonl")).unwrap();
+    *s1.lock().unwrap() = Some(prev_1.clone());
+    scanner.register_in(2, Arc::clone(&s2), Some(sessions_b.clone()));
+    assert!(scanner.scan().is_empty());
+    assert!(scanner.periodic().is_empty());
+    fs::write(projects_a.join("bg-a.jsonl"), "{}").unwrap();
+    assert_eq!(
+        scanner.periodic(),
+        vec![1],
+        "one missing-transcript tab in a mixed pass must prevent remembering the pass"
+    );
+    assert_eq!(
+        super::tests::value(&s1).map(|i| i.id),
+        Some("bg-a".to_owned())
+    );
+    assert_eq!(
+        super::tests::value(&s2),
+        Some(prev_2),
+        "tab 2 with unreadable ancestor must keep its saved id"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn ancestry_table_as_data_for_window_save_and_move() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Node {
+        Plain,
+        UnreadableName,
+        UnreadableFile,
+        AgentName,
+        AgentFile,
+        EmptyArgsClaude,
+        ClaudeAttach,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Kind {
+        No,
+        Yes,
+        UnknownStable,
+        UnknownTransient,
+    }
+
+    const NODES: [Node; 7] = [
+        Node::Plain,
+        Node::UnreadableName,
+        Node::UnreadableFile,
+        Node::AgentName,
+        Node::AgentFile,
+        Node::EmptyArgsClaude,
+        Node::ClaudeAttach,
+    ];
+
+    fn node_kind(n: Node) -> Kind {
+        match n {
+            Node::Plain => Kind::No,
+            Node::UnreadableName | Node::UnreadableFile => Kind::UnknownStable,
+            Node::AgentName | Node::AgentFile | Node::ClaudeAttach => Kind::Yes,
+            Node::EmptyArgsClaude => Kind::UnknownTransient,
+        }
+    }
+
+    fn combine(a: Kind, b: Kind) -> Kind {
+        if a == Kind::Yes || b == Kind::Yes {
+            Kind::Yes
+        } else if a == Kind::UnknownTransient || b == Kind::UnknownTransient {
+            Kind::UnknownTransient
+        } else if a == Kind::UnknownStable || b == Kind::UnknownStable {
+            Kind::UnknownStable
+        } else {
+            Kind::No
+        }
+    }
+
+    struct ResetNames;
+    impl Drop for ResetNames {
+        fn drop(&mut self) {
+            claude_session::set_test_process_names(None);
+        }
+    }
+    let _reset = ResetNames;
+
+    let mut cases: Vec<(Option<(Node, Node)>, Kind, &'static str)> = Vec::new();
+    for &p1 in &NODES {
+        for &p2 in &NODES {
+            cases.push((
+                Some((p1, p2)),
+                combine(node_kind(p1), node_kind(p2)),
+                "connected",
+            ));
+        }
+    }
+    cases.push((None, Kind::UnknownStable, "broken-link"));
+
+    for lower_is_attach in [false, true] {
+        for (pair, expected, label) in &cases {
+            let tag = format!(
+                "tbl-{}-{label}-{}",
+                if lower_is_attach { "attach" } else { "file" },
+                match pair {
+                    Some((a, b)) => format!("{a:?}-{b:?}"),
+                    None => "broken".to_owned(),
+                }
+            );
+            let home = scratch(&tag);
+            let sessions = home.join(".claude/sessions");
+            if lower_is_attach {
+                fs::write(
+                    sessions.join("111.json"),
+                    r#"{"sessionId":"bg-new","name":"New Name","kind":"bg","jobId":"jjjj","startedAt":9}"#,
+                )
+                .unwrap();
+                fs::write(home.join(".claude/projects/-p/bg-new.jsonl"), "{}").unwrap();
+            } else {
+                fs::write(
+                    sessions.join("103.json"),
+                    r#"{"sessionId":"new-id","name":"New Name","startedAt":300}"#,
+                )
+                .unwrap();
+            }
+
+            let mut names_map: HashMap<u32, Vec<u8>> = HashMap::from([(100, b"zsh".to_vec())]);
+            let mut args_map: HashMap<u32, Vec<String>> = HashMap::new();
+            let mut edges = vec![(100, 1)];
+            if lower_is_attach {
+                edges.push((111, 1));
+                names_map.insert(103, b"claude".to_vec());
+                args_map.insert(
+                    103,
+                    vec![
+                        "/x/bin/claude".to_owned(),
+                        "attach".to_owned(),
+                        "jjjj".to_owned(),
+                    ],
+                );
+            }
+            if let Some((p1, p2)) = pair {
+                edges.extend([(101, 100), (102, 101), (103, 102)]);
+                for (pid, node) in [(101_u32, *p1), (102_u32, *p2)] {
+                    match node {
+                        Node::Plain => {
+                            names_map.insert(pid, b"bash".to_vec());
+                        }
+                        Node::UnreadableName => {}
+                        Node::UnreadableFile => {
+                            names_map.insert(pid, b"bash".to_vec());
+                            fs::write(sessions.join(format!("{pid}.json")), "{not json").unwrap();
+                        }
+                        Node::AgentName => {
+                            names_map.insert(pid, b"agy".to_vec());
+                        }
+                        Node::AgentFile => {
+                            names_map.insert(pid, b"bash".to_vec());
+                            fs::write(
+                                sessions.join(format!("{pid}.json")),
+                                format!(r#"{{"sessionId":"outer-{pid}","startedAt":100}}"#),
+                            )
+                            .unwrap();
+                        }
+                        Node::EmptyArgsClaude => {
+                            names_map.insert(pid, b"claude".to_vec());
+                        }
+                        Node::ClaudeAttach => {
+                            names_map.insert(pid, b"claude".to_vec());
+                            args_map.insert(
+                                pid,
+                                vec![
+                                    "/x/bin/claude".to_owned(),
+                                    "attach".to_owned(),
+                                    "outerjob".to_owned(),
+                                ],
+                            );
+                        }
+                    }
+                }
+            } else {
+                // Broken link: 103 does not reach shell 100, and 101 is omitted from edges.
+                edges.push((103, 102));
+                names_map.insert(102, b"bash".to_vec());
+            }
+
+            // Expected results when walking up from 103.
+            let has_agent_file_101 = matches!(pair, Some((Node::AgentFile, _)));
+            let has_agent_file_102 = matches!(pair, Some((_, Node::AgentFile)));
+            let has_attach_101 = matches!(pair, Some((Node::ClaudeAttach, _)));
+            let has_attach_102 = matches!(pair, Some((_, Node::ClaudeAttach)));
+
+            // Helper: run saved-file check (`save_ids_at` or `save_ids_at_keeping_names`).
+            let run_save = |for_move: bool| -> Value {
+                let target = home.join(if for_move { "move.json" } else { "save.json" });
+                fs::write(
+                    &target,
+                    serde_json::to_vec(&serde_json::json!({
+                        "version": 1,
+                        "selected": 0,
+                        "workspaces": [{
+                            "name": "ws",
+                            "tabs": [{
+                                "folder": "/p",
+                                "claude_session_id": "old-id",
+                                "session_name": "Old Name"
+                            }]
+                        }]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                let status: DaemonStatus = serde_json::from_value(serde_json::json!({
+                    "protocol_version": 1,
+                    "daemon_pid": 1,
+                    "uptime_secs": 1,
+                    "sessions": [{
+                        "id": 1,
+                        "workspace": "ws",
+                        "folder": "/p",
+                        "branch": null,
+                        "fallback": null,
+                        "pid": 100,
+                        "exit": null,
+                        "status": null,
+                        "user_input_seq": 0
+                    }],
+                    "layout": null
+                }))
+                .unwrap();
+                let places = HashMap::from([(1, (0, 0, 0))]);
+                claude_session::set_test_process_names(Some(names_map.clone()));
+                let edges_c = edges.clone();
+                let args_c = args_map.clone();
+                let res = if for_move {
+                    save_ids_at_keeping_names(
+                        &status,
+                        &target,
+                        &|_| places.clone(),
+                        &|_| Some(sessions.clone()),
+                        Arc::new(move || edges_c.clone()),
+                        &|pid| args_c.get(&pid).cloned().unwrap_or_default(),
+                        Arc::new(|_| Some(0)),
+                    )
+                } else {
+                    save_ids_at(
+                        &status,
+                        &target,
+                        &|_| places.clone(),
+                        &|_| Some(sessions.clone()),
+                        Arc::new(move || edges_c.clone()),
+                        &|pid| args_c.get(&pid).cloned().unwrap_or_default(),
+                        Arc::new(|_| Some(0)),
+                    )
+                };
+                assert!(res.is_ok(), "{tag} for_move={for_move}: {res:?}");
+                serde_json::from_slice(&fs::read(&target).unwrap()).unwrap()
+            };
+
+            let target_id = if lower_is_attach { "bg-new" } else { "new-id" };
+            let old_owner = serde_json::json!({
+                "conversation": "old-id",
+                "name": "Old Name",
+                "source": "given"
+            });
+
+            // Skip exact multi-agent cases where an outer AgentFile or ClaudeAttach above
+            // 103 becomes the selected conversation itself (tested individually below).
+            let pure_lower = !has_agent_file_101
+                && !has_agent_file_102
+                && !has_attach_101
+                && !has_attach_102;
+
+            if pure_lower {
+                let save_tab = run_save(false)["workspaces"][0]["tabs"][0].clone();
+                let move_tab = run_save(true)["workspaces"][0]["tabs"][0].clone();
+
+                // Window scanner with `OnUnknown::Keep`.
+                let scanner = Scanner::new(
+                    Arc::new(|| {
+                        Some(HashMap::from([(
+                            1,
+                            Shell {
+                                pid: 100,
+                                ended: false,
+                            },
+                        )]))
+                    }),
+                    Arc::new({
+                        let edges_c = edges.clone();
+                        move || edges_c.clone()
+                    }),
+                );
+                let names_c = names_map.clone();
+                let args_c = args_map.clone();
+                scanner.set_names(Arc::new(move |pid| names_c.get(&pid).cloned()));
+                scanner.set_args(Arc::new(move |pid| {
+                    args_c.get(&pid).cloned().unwrap_or_default()
+                }));
+                let prev = super::tests::info("old-id", Some("Old Name"));
+                let slot = super::tests::slot(Some(prev.clone()));
+                scanner.register_in(1, Arc::clone(&slot), Some(sessions.clone()));
+                let _ = scanner.scan();
+                let win_val = super::tests::value(&slot);
+
+                match expected {
+                    Kind::No => {
+                        assert_eq!(save_tab["claude_session_id"], target_id, "{tag} save id");
+                        assert_eq!(save_tab["session_name"], "New Name", "{tag} save name");
+                        assert_eq!(
+                            save_tab["claude_name"]["conversation"], target_id,
+                            "{tag} save owner"
+                        );
+                        assert_eq!(move_tab["claude_session_id"], target_id, "{tag} move id");
+                        assert_eq!(move_tab["session_name"], "New Name", "{tag} move name");
+                        assert_eq!(
+                            move_tab["claude_name"]["conversation"], target_id,
+                            "{tag} move owner"
+                        );
+                        assert_eq!(
+                            win_val.as_ref().map(|i| i.id.as_str()),
+                            Some(target_id),
+                            "{tag} win id"
+                        );
+                        assert_eq!(
+                            win_val.as_ref().and_then(|i| i.name.as_deref()),
+                            Some("New Name"),
+                            "{tag} win name"
+                        );
+                    }
+                    Kind::Yes => {
+                        assert_eq!(save_tab["claude_session_id"], "old-id", "{tag} save id");
+                        assert_eq!(save_tab["session_name"], "Old Name", "{tag} save name");
+                        assert_eq!(move_tab["claude_session_id"], "old-id", "{tag} move id");
+                        assert_eq!(move_tab["session_name"], "Old Name", "{tag} move name");
+                        assert_eq!(
+                            win_val.as_ref().map(|i| i.id.as_str()),
+                            Some("old-id"),
+                            "{tag} win id"
+                        );
+                    }
+                    Kind::UnknownStable | Kind::UnknownTransient => {
+                        // Window & save_ids_at: nothing changes.
+                        assert_eq!(save_tab["claude_session_id"], "old-id", "{tag} save id");
+                        assert_eq!(save_tab["session_name"], "Old Name", "{tag} save name");
+                        assert_eq!(
+                            win_val.as_ref().map(|i| i.id.as_str()),
+                            Some("old-id"),
+                            "{tag} win id"
+                        );
+                        // Move: conversation IS taken, name & owner stay as for inner!
+                        assert_eq!(move_tab["claude_session_id"], target_id, "{tag} move id");
+                        assert_eq!(move_tab["session_name"], "Old Name", "{tag} move name");
+                        assert_eq!(move_tab["claude_name"], old_owner, "{tag} move owner");
+                    }
+                }
+            } else {
+                // When an outer AgentFile or ClaudeAttach is present above 103, the lower
+                // `target_id` must ALWAYS be skipped (never taken) in save, move, and window.
+                let move_tab = run_save(true)["workspaces"][0]["tabs"][0].clone();
+                assert_ne!(
+                    move_tab["claude_session_id"], target_id,
+                    "{tag} move must never take inner {target_id} past outer agent"
+                );
+            }
+
+            let _ = fs::remove_dir_all(&home);
+        }
+    }
+}
