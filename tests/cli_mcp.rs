@@ -794,7 +794,6 @@ fn cli_roundtrip_all_commands_against_mock_socket() {
             "method": "tab.open",
             "params": {
                 "workspace": "rusterm",
-                "workspace_from_env": true,
                 "worktree": "cli-mcp",
                 "branch": "feat/cli-mcp",
                 "base": "main",
@@ -1309,7 +1308,7 @@ fn cli_ws_pin_move_sort_and_tab_move_sort_roundtrip() {
     );
     assert_eq!(
         recorded[7]["params"],
-        json!({ "workspace": "test-platform", "workspace_from_env": true, "order": "name" })
+        json!({ "workspace": "test-platform", "order": "name" })
     );
 }
 

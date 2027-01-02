@@ -1263,7 +1263,7 @@ mod tests {
         assert_eq!(after2.changes[0].new, "exact-2");
 
         // Ambiguous case: two workspaces in the matching profile both fit [t3] -> dropped.
-        let mut amb_app = Rusterm::new(vec![
+        let amb_app = Rusterm::new(vec![
             Workspace::new("amb-2", vec![mk_tab(t3)]),
             Workspace::new("amb-2", vec![mk_tab(t3)]),
         ]);
@@ -1282,7 +1282,6 @@ mod tests {
             amb_changes.is_empty(),
             "ambiguous matching workspaces must drop pending entry: {amb_changes:?}"
         );
-        let _ = &mut amb_app;
     }
 
     fn json_pending_list(entries: &[serde_json::Value]) -> serde_json::Value {

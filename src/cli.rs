@@ -72,6 +72,32 @@ pub(crate) fn add_caller(socket: &Path, params: &mut Value) -> Result<(), String
     Ok(())
 }
 
+/// Sends a CLI RPC request: attaches `_caller` when running inside a tab of
+/// `socket`, or omits `*_from_env` flags when running in an external shell so
+/// the window resolves the workspace name as before.
+fn send_cli_request(
+    socket: &Path,
+    method: &str,
+    mut params: Value,
+    patience: &mut Patience,
+) -> Result<Value, Failed> {
+    if let Some(obj) = params.as_object_mut() {
+        // Session scope comes from the client process, not arguments.
+        obj.remove("_caller");
+        // Another instance must treat this tab as an external client.
+        if let Some((id, profile)) = crate::caller_identity(socket)? {
+            obj.insert(
+                "_caller".into(),
+                json!({"session_id": id, "profile_id": profile}),
+            );
+        } else {
+            obj.remove("workspace_from_env");
+            obj.remove("caller_workspace_from_env");
+        }
+    }
+    crate::caller::ask(socket, method, params, patience)
+}
+
 /// [`request`] for a command that a person or a script started: it says once
 /// on `stderr` that it still waits.
 fn ask_and_say<T>(stderr: &mut impl Write, ask: impl FnOnce(&mut Patience) -> T) -> T {
@@ -3110,7 +3136,7 @@ fn execute_rpc<W: Write, E: Write>(
 ) -> i32 {
     let params = call.params.clone();
     let answer = ask_and_say(stderr, |patience| {
-        request(socket, call.method, params, patience)
+        send_cli_request(socket, call.method, params, patience)
     });
     match answer {
         Ok(result) => {

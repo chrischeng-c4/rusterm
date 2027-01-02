@@ -8073,8 +8073,6 @@ fn caller_session_workspace_index(rusterm: &Rusterm, params: &serde_json::Value)
     find_session_location(rusterm, sid).map(|(ws_idx, _)| ws_idx)
 }
 
-/// Resolves the target workspace for a request that may carry
-/// `workspace_from_env = true` (set by the CLI/MCP when the workspace came from
 /// Resolves the target workspace index for a control request.
 ///
 /// `workspace_from_env = true` (set by the CLI/MCP when the workspace came from

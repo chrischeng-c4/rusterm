@@ -1993,7 +1993,13 @@ esac
     );
     // A caller that disconnects during a sign-in still cancels its terminal.
     let parent = two.as_u64().unwrap();
-    let mut child = start_tty_in(&w, root.path(), parent, &id, "touch tty-ready; read x");
+    let mut child = start_tty_in(
+        &w,
+        root.path(),
+        parent,
+        id.as_str().unwrap(),
+        "touch tty-ready; read x",
+    );
     let tty = wait_for_tty(&mut w, &root.path().join("tty-ready"));
     click(&mut w, "profile-menu-button");
     click(&mut w, "profile-manage");

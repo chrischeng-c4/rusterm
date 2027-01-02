@@ -877,8 +877,7 @@ pub(crate) fn start(
 ) -> Result<Started, Failed> {
     // Without `--role`, keep exact `origin/main` check order:
     // agent -> worktree name -> branch -> base -> agent_catalog -> session_name -> prompt -> caller -> git check-ref-format.
-    let mut caller_id = None;
-    let checked = if request.role.is_none() {
+    let (checked, caller_id) = if request.role.is_none() {
         let name = request.agent.as_deref().unwrap_or(AGENTS[0]);
         let agent = Agent::parse(name)
             .ok_or_else(|| format!("unknown agent {name:?}. Supported: {}.", AGENTS.join(", ")))?;
@@ -908,7 +907,7 @@ pub(crate) fn start(
         if let Some(prompt) = &prompt {
             check_prompt(agent, prompt)?;
         }
-        caller_id = if request.workspace_from_env {
+        let caller_id = if request.workspace_from_env {
             crate::caller_identity(&env.socket)?
         } else {
             None
@@ -920,16 +919,19 @@ pub(crate) fn start(
         if !valid.success() {
             return Err(format!("{branch:?} is not a valid branch name.").into());
         }
-        Checked {
-            agent,
-            model: request.model.clone(),
-            effort: request.effort.clone(),
-            role: None,
-            pinned_profile_id: None,
-            branch: branch.to_owned(),
-            prompt,
-            warnings: validation.warnings,
-        }
+        (
+            Checked {
+                agent,
+                model: request.model.clone(),
+                effort: request.effort.clone(),
+                role: None,
+                pinned_profile_id: None,
+                branch: branch.to_owned(),
+                prompt,
+                warnings: validation.warnings,
+            },
+            caller_id,
+        )
     } else {
         // With `--role`, run offline checks before `profile.current`, `git`, or any mutating RPC.
         discover::validate_worktree_name(&request.name)?;
@@ -949,7 +951,7 @@ pub(crate) fn start(
             request.prompt.as_deref(),
             request.prompt_file.as_deref(),
         )?;
-        caller_id = if request.workspace_from_env {
+        let caller_id = if request.workspace_from_env {
             crate::caller_identity(&env.socket)?
         } else {
             None
@@ -962,7 +964,7 @@ pub(crate) fn start(
             env,
             patience,
         )?;
-        check(request, selection, prompt, &env.catalog)?
+        (check(request, selection, prompt, &env.catalog)?, caller_id)
     };
     let pin = |mut params: Value| {
         if let Some(id) = &checked.pinned_profile_id {
@@ -1439,7 +1441,7 @@ pub(crate) fn start_in_folder(
     }
     // Without `--role`, keep exact `origin/main` order and require `--agent`
     // (never auto-default to `claude`).
-    let (selection, prompt, warnings, local_cwd) = if request.role.is_none() {
+    let (selection, prompt, warnings, local_cwd, from_caller) = if request.role.is_none() {
         let Some(agent_name) = request.agent.as_deref() else {
             return Err("'agent' or 'role' is required.".into());
         };
@@ -1475,8 +1477,19 @@ pub(crate) fn start_in_folder(
         if let Some(prompt) = &prompt {
             check_prompt(agent, prompt)?;
         }
+        let from_caller = if request.workspace_from_env {
+            crate::caller_identity(&env.socket)?.is_some()
+        } else {
+            false
+        };
         let local_cwd = validate_and_resolve_tab_cwd(&request.cwd)?;
-        (selection, prompt, validation.warnings, local_cwd)
+        (
+            selection,
+            prompt,
+            validation.warnings,
+            local_cwd,
+            from_caller,
+        )
     } else {
         let prompt = check_offline_agent_inputs(
             request.role.as_deref(),
@@ -1487,6 +1500,11 @@ pub(crate) fn start_in_folder(
             request.prompt.as_deref(),
             request.prompt_file.as_deref(),
         )?;
+        let from_caller = if request.workspace_from_env {
+            crate::caller_identity(&env.socket)?.is_some()
+        } else {
+            false
+        };
         // Resolve cwd ONCE before querying `profile.current` so a symlink flipped
         // while waiting cannot redirect the launch to another folder.
         let local_cwd = validate_and_resolve_tab_cwd(&request.cwd)?;
@@ -1504,7 +1522,7 @@ pub(crate) fn start_in_folder(
             prompt.as_deref(),
             &env.catalog,
         )?;
-        (selection, prompt, warnings, local_cwd)
+        (selection, prompt, warnings, local_cwd, from_caller)
     };
     let agent = selection.agent;
     let args = agent.build_args(
@@ -1526,7 +1544,7 @@ pub(crate) fn start_in_folder(
     if let Some(ws) = &request.workspace {
         params.insert("workspace".into(), ws.clone());
     }
-    if request.workspace_from_env {
+    if from_caller {
         params.insert("workspace_from_env".into(), json!(true));
     }
     match &local_cwd {
