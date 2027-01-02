@@ -3844,6 +3844,10 @@ mod tests {
         }))
         .unwrap();
         let places = HashMap::from([(1, (0, 0, 0))]);
+        crate::claude_session::set_test_process_names(Some(HashMap::from([(
+            100,
+            b"zsh".to_vec(),
+        )])));
         let res = save_move_ids(
             &status,
             &target,
@@ -3853,6 +3857,7 @@ mod tests {
             &|_| Vec::new(),
             Arc::new(|_| Some(0)),
         );
+        crate::claude_session::set_test_process_names(None);
         assert_eq!(res, Ok(Vec::new()));
         let after: serde_json::Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
         let tab = &after["workspaces"][0]["tabs"][0];

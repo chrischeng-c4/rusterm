@@ -105,12 +105,21 @@ fn places(home: &Path) -> Places {
     }
 }
 
-fn what_starts_next(home: &Path, saved_tab: &Value, daemon_alive: bool) -> String {
-    if daemon_alive {
-        return "reattach live shell (no resume typed)".to_owned();
-    }
+fn what_starts_next(
+    home: &Path,
+    saved_tab: &Value,
+    daemon_status: Option<&DaemonStatus>,
+) -> String {
     let parsed: crate::SavedTab = serde_json::from_value(saved_tab.clone()).unwrap();
     let tab = crate::saved_tab_session(&parsed, "/p".to_owned());
+    let live_shell = daemon_status.is_some_and(|st| {
+        st.sessions
+            .iter()
+            .any(|s| s.id == 1 && s.pid.is_some() && s.exit.is_none())
+    });
+    if live_shell {
+        return "reattach live shell (no resume typed)".to_owned();
+    }
     let mut guards = HashMap::new();
     let p = places(home);
     let binding = Binding::default();
@@ -308,7 +317,7 @@ fn inner_claude_matrix_preserves_own_conversation_and_start() {
             app: Some("claude-code"),
             initial_claude: Some("sess-outer"),
             initial_agy: None,
-            names: &[],
+            names: &[(100, "zsh")],
             while_edges: &[(100, 1), (101, 100), (102, 101)],
             after_edges: &[(100, 1), (101, 100)],
             inner_pid: 102,
@@ -324,7 +333,7 @@ fn inner_claude_matrix_preserves_own_conversation_and_start() {
             app: Some("agy"),
             initial_claude: None,
             initial_agy: Some(AGY_ID),
-            names: &[(101, "agy"), (102, "zsh")],
+            names: &[(100, "zsh"), (101, "agy"), (102, "zsh")],
             while_edges: &[(100, 1), (101, 100), (102, 101), (103, 102)],
             after_edges: &[(100, 1), (101, 100), (102, 101)],
             inner_pid: 103,
@@ -337,7 +346,7 @@ fn inner_claude_matrix_preserves_own_conversation_and_start() {
             app: Some("codex"),
             initial_claude: None,
             initial_agy: None,
-            names: &[(101, "codex")],
+            names: &[(100, "zsh"), (101, "codex")],
             while_edges: &[(100, 1), (101, 100), (102, 101)],
             after_edges: &[(100, 1), (101, 100)],
             inner_pid: 102,
@@ -380,6 +389,26 @@ fn inner_claude_matrix_preserves_own_conversation_and_start() {
             };
 
             let timing = if after_ended { "after" } else { "while" };
+
+            // Assert the exact detection BEFORE saving so a stale Unknown cannot mask a bug.
+            let det_while = detect_with(&sessions_dir, 100, case.while_edges.to_vec(), case.names);
+            match case.initial_claude {
+                Some(outer_id) => {
+                    assert!(
+                        matches!(&det_while, Detection::Found(info) if info.id == outer_id),
+                        "{} / {timing}: expected Found({outer_id}), got {det_while:?}",
+                        case.label
+                    );
+                }
+                None => {
+                    assert_eq!(
+                        det_while,
+                        Detection::Gone,
+                        "{} / {timing}: expected Gone, got {det_while:?}",
+                        case.label
+                    );
+                }
+            }
 
             // Window path (covers "window ends" and "both end" from window's saved()).
             let win_saved = if after_ended {
@@ -484,12 +513,13 @@ fn inner_claude_matrix_preserves_own_conversation_and_start() {
                     .unwrap_or_else(|| "none".to_owned())
             };
 
-            for (what_ends, tab, daemon_alive) in [
-                ("window ends", &win_saved, true),
-                ("rustermd ends", &save_saved, false),
-                ("both end", &win_saved, false),
+            let live_daemon = daemon_status(100, case.app);
+            for (what_ends, tab, daemon_state) in [
+                ("window ends", &win_saved, Some(&live_daemon)),
+                ("rustermd ends", &save_saved, None),
+                ("both end", &win_saved, None),
             ] {
-                let next = what_starts_next(&home, tab, daemon_alive);
+                let next = what_starts_next(&home, tab, daemon_state);
                 let ok = reachable(tab, case.initial_claude, case.initial_agy);
                 println!(
                     "| {} | {} | {} | {} | {} | {} | {} |",
@@ -513,7 +543,7 @@ fn inner_claude_matrix_preserves_own_conversation_and_start() {
                     "{} / {what_ends} / {timing}: other_agent",
                     case.label
                 );
-                let expected = if daemon_alive {
+                let expected = if daemon_state.is_some() {
                     "reattach live shell (no resume typed)"
                 } else {
                     case.expected_next
@@ -672,7 +702,7 @@ fn waiting_conversations_are_unchanged_by_inner_claude() {
             initial_tab,
             while_edges.clone(),
             after_edges.clone(),
-            &[],
+            &[(100, "zsh")],
             false,
         );
         assert_eq!(res, Ok(Vec::new()), "{flag}");

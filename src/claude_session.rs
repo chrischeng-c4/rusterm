@@ -1213,8 +1213,17 @@ fn classify_inner(
         let Some(proc_name) = names(ancestor) else {
             return Inner::UnknownStable;
         };
-        if is_agent_process_name(&proc_name) || attached_to(&args(ancestor)).is_some() {
+        if is_agent_process_name(&proc_name) {
             return Inner::Yes;
+        }
+        let anc_args = args(ancestor);
+        if attached_to(&anc_args).is_some() {
+            return Inner::Yes;
+        }
+        // A `claude` ancestor with no session file whose arguments could not
+        // be read once may be `claude attach` (which writes no session file).
+        if anc_args.is_empty() && proc_name == b"claude" {
+            return Inner::UnknownTransient;
         }
     }
     Inner::No
