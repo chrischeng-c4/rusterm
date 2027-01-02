@@ -337,25 +337,25 @@ fn given_workspace_names_are_refused_without_side_effects() {
     let c = dir.folder("gamma");
     let mut win = ControlWin::open("uw-given", None);
 
-    let created = win.rpc("workspace.create", json!({ "folder": a, "name": "Docs" }));
-    assert_eq!(created["name"], "Docs");
+    let created = win.rpc("workspace.create", json!({ "folder": a, "name": "Notes" }));
+    assert_eq!(created["name"], "Notes");
 
     let created_b = win.rpc("workspace.create", json!({ "folder": b, "name": "Beta" }));
     let b_idx = created_b["index"].as_u64().unwrap();
 
     // Taken in same profile (case-insensitive & invisible char).
     let err = win
-        .rpc_raw("workspace.create", json!({ "folder": c, "name": "docs" }))
+        .rpc_raw("workspace.create", json!({ "folder": c, "name": "notes" }))
         .unwrap_err();
-    assert_eq!(err, "Another workspace is called “Docs”.");
+    assert_eq!(err, "Another workspace is called “Notes”.");
 
     let err_invis = win
         .rpc_raw(
             "workspace.create",
-            json!({ "folder": c, "name": "do\u{200b}cs" }),
+            json!({ "folder": c, "name": "no\u{200b}tes" }),
         )
         .unwrap_err();
-    assert_eq!(err_invis, "Another workspace is called “Docs”.");
+    assert_eq!(err_invis, "Another workspace is called “Notes”.");
 
     // Colon refused.
     let err_colon = win
@@ -377,23 +377,23 @@ fn given_workspace_names_are_refused_without_side_effects() {
             "workspace.update",
             json!({
                 "workspace": b_idx,
-                "name": "docs",
+                "name": "notes",
                 "folder": c,
                 "worktree_layout": "alongside",
                 "auto_nudge": "on"
             }),
         )
         .unwrap_err();
-    assert_eq!(upd_err, "Another workspace is called “Docs”.");
+    assert_eq!(upd_err, "Another workspace is called “Notes”.");
     let after = win.rpc("workspace.list", json!({}));
     assert_eq!(after, before);
 
     // Case-only rename on self works.
     let renamed = win.rpc(
         "workspace.update",
-        json!({ "workspace": "Docs", "name": "docs" }),
+        json!({ "workspace": "Notes", "name": "notes" }),
     );
-    assert_eq!(renamed["name"], "docs");
+    assert_eq!(renamed["name"], "notes");
 }
 
 #[test]
@@ -622,11 +622,11 @@ fn running_tab_workspace_from_env_tracks_renamed_workspace() {
 #[test]
 fn dialog_refuses_taken_name_and_disables_save_until_changed() {
     let dir = Scratch::new("uw-dlg");
-    let f1 = dir.folder("docs");
+    let f1 = dir.folder("notes");
     let f2 = dir.folder("checkout");
     let mut win = ControlWin::open("uw-dlg", None);
 
-    win.rpc("workspace.create", json!({ "folder": f1, "name": "docs" }));
+    win.rpc("workspace.create", json!({ "folder": f1, "name": "notes" }));
     win.rpc(
         "workspace.create",
         json!({ "folder": f2, "name": "checkout" }),
@@ -641,8 +641,8 @@ fn dialog_refuses_taken_name_and_disables_save_until_changed() {
         .by_id("workspace-settings-dialog")
         .is_some());
 
-    // Type taken name `docs` and submit.
-    replace_text(&mut win.harness, "workspace-name", "docs");
+    // Type taken name `notes` and submit.
+    replace_text(&mut win.harness, "workspace-name", "notes");
     click(&mut win.harness, "workspace-settings-dialog-confirm");
 
     // Dialog stays open, typed text stays, exact error shown, confirm disabled.
@@ -652,11 +652,11 @@ fn dialog_refuses_taken_name_and_disables_save_until_changed() {
         .dom()
         .by_id("workspace-settings-dialog")
         .is_some());
-    assert_eq!(field_value(&win.harness, "workspace-name"), "docs");
+    assert_eq!(field_value(&win.harness, "workspace-name"), "notes");
     let all = texts(&win.harness);
     assert!(
         all.iter()
-            .any(|t| t == "Another workspace is called “docs”."),
+            .any(|t| t == "Another workspace is called “notes”."),
         "missing error text in {all:?}"
     );
     assert!(is_disabled(

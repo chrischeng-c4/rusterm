@@ -645,7 +645,7 @@ mod tests {
     #[test]
     fn given_name_rule_table() {
         let existing = vec![
-            taken("Docs", "Default", true, false),
+            taken("Notes", "Default", true, false),
             taken("WorkApi", "Work", false, false),
             taken(&"z".repeat(70), "Default", true, true),
         ];
@@ -656,13 +656,13 @@ mod tests {
         );
         // Taken same profile, case-insensitive.
         assert_eq!(
-            decide_workspace_given(&existing, "docs", None).unwrap_err(),
-            "Another workspace is called “Docs”."
+            decide_workspace_given(&existing, "notes", None).unwrap_err(),
+            "Another workspace is called “Notes”."
         );
         // Taken invisible char.
         assert_eq!(
-            decide_workspace_given(&existing, "do\u{200b}cs", None).unwrap_err(),
-            "Another workspace is called “Docs”."
+            decide_workspace_given(&existing, "no\u{200b}tes", None).unwrap_err(),
+            "Another workspace is called “Notes”."
         );
         // Taken other profile.
         assert_eq!(
