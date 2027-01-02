@@ -17,7 +17,7 @@ description: 在 macOS 建置、安裝、升版、打包 DMG 或整理重複的 
 
 GitHub Actions 的 workflow `dmg` 建置發行用的 DMG，不在本機建置。簽章設定在 `.github/workflows/dmg.yml` 開頭的 `RUSTERM_SIGN_IDENTITY`。細節見 [docs/release-dmg.md](../../docs/release-dmg.md)。
 
-1. 確認 `Cargo.toml` 的版本與 `rush.pair` 相符，而且要發行的 commit 在 `main` 上、CI 已通過。先用 `gh workflow run dmg --ref main` 確認這個 commit 做得出 DMG。
+1. 確認 `Cargo.toml` 的版本與 `rush.pair` 相符，而且要發行的 commit 在 `main` 上、已跑過完整的 clippy 與測試（`./scripts/check-local.sh` 或 `gh workflow run ci --ref main`，見 [docs/ci.md](../../docs/ci.md)）。先用 `gh workflow run dmg --ref main` 確認這個 commit 做得出 DMG。
 2. 使用者同意後，建立並推送標籤 `v<版本>`。不要自己建立 release：先發佈的 release 不會得到 DMG。
 3. 等 workflow 完成。它檢查 DMG 內的 App，然後建立草稿 release。失敗時不要移動標籤，依 [推送標籤後失敗時](../../docs/release-dmg.md#推送標籤後失敗時) 處理；重跑會換掉草稿的附檔，不會更動已發佈的 release。
 4. 在草稿補上更新內容，由使用者發佈。保留「未經公證、如何第一次開啟」的說明。

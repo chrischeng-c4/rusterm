@@ -7,28 +7,13 @@ on:
   workflow_dispatch:
   push:
     tags: ["v*"]
-  # A change of the packaging or of the pair shows here, before a tag, whether
-  # the DMG can still be made. Such a run cannot write to the repository. A draft
-  # builds nothing (docs/ci.md): the run starts when it becomes ready.
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - .github/workflows/dmg.yml
-      - scripts/**
-      - licenses/**
-      - rush.pair
-      - rust-toolchain.toml
-      - Cargo.toml
-      - Cargo.lock
-      - build.rs
-      - src/app_rush.rs
 
 permissions:
   contents: read
 
 concurrency:
   group: dmg-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 env:
   # The only place that sets the signing. The keychain of the runner has no
@@ -38,7 +23,6 @@ env:
 jobs:
   dmg:
     name: "dmg: build, package, check"
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-26
     timeout-minutes: 60
     steps:

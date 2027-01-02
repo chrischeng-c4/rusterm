@@ -6,7 +6,7 @@ Technical documentation for Rusterm's runtime architecture, invariants, and oper
 
 1. [architecture.md](architecture.md) — Processes, sockets, ownership, failure modes, guarantees, and primary entrypoints.
 2. [test-homes.md](test-homes.md) — Short mandatory `HOME` isolation rules for tests.
-3. [ci.md](ci.md) — Short guide to CI stages, `gate`, and why doc-only PRs skip macOS runners.
+3. [ci.md](ci.md) — Local check evidence (`local-checks`), CI stages, `gate`, and doc-only PR rules.
 
 ## Read next, by task
 
@@ -98,7 +98,7 @@ Not written yet (listed without links to avoid broken references):
 
 ### CI and testing
 
-- [ci.md](ci.md) — `active` — CI stages, `gate`, and doc-only PR rules.
+- [ci.md](ci.md) — `active` — Local check evidence (`local-checks`), CI stages, `gate`, and doc-only PR rules.
 - [test-homes.md](test-homes.md) — `active` — Keeping every test isolated from the user's real `HOME`.
 
 ### Historical records

@@ -1,5 +1,5 @@
-# CI stages: linux and files -> lint and test -> gate.
-# See docs/ci.md, and https://github.com/faberline/aw/blob/main/docs/standards/ci.md.
+# CI stages: linux and files -> (lint and test only by hand) -> gate.
+# See docs/ci.md.
 # A ruleset requires only the check "gate". Keep that name, and its conditions.
 name: ci
 
@@ -64,14 +64,12 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: ./scripts/ci-files.sh >> "$GITHUB_OUTPUT"
 
-  # rusterm calls macOS system APIs, so it builds only on macOS. The label names
-  # a version so that the image does not change under us, as macos-latest does.
-  # Not for a draft, and not when only documents change. When the job `files`
-  # fails, there is no answer and this runs: hence `!cancelled()`.
+  # rusterm calls macOS system APIs, so clippy and tests run locally for pull
+  # requests (scripts/check-local.sh) and on macOS runners only by hand (#552).
   lint:
     name: "lint: clippy"
     needs: [linux, files]
-    if: ${{ !cancelled() && needs.linux.result == 'success' && !(github.event_name == 'pull_request' && github.event.pull_request.draft) && needs.files.outputs.documents != 'yes' }}
+    if: ${{ !cancelled() && needs.linux.result == 'success' && github.event_name == 'workflow_dispatch' }}
     runs-on: macos-26
     timeout-minutes: 15
     steps:
@@ -89,12 +87,11 @@ jobs:
       # The devtools feature changes what is built, so check that form too.
       - run: cargo clippy --workspace --all-targets --features devtools --locked -- -D warnings
 
-  # Two parts at the same time (#260). One job for all tests came to its limit.
+  # Two parts at the same time (#260). Runs on GitHub only by hand (#552).
   test-workspace:
     name: "test: workspace (${{ matrix.part }} of 2)"
-    # Beside clippy, not after it (#487): the same condition as `lint`.
     needs: [linux, files]
-    if: ${{ !cancelled() && needs.linux.result == 'success' && !(github.event_name == 'pull_request' && github.event.pull_request.draft) && needs.files.outputs.documents != 'yes' }}
+    if: ${{ !cancelled() && needs.linux.result == 'success' && github.event_name == 'workflow_dispatch' }}
     strategy:
       # A failure in one part does not hide a failure in the other.
       fail-fast: false
@@ -131,6 +128,9 @@ jobs:
     name: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)) && 'gate' || github.event_name == 'pull_request' && 'gate (draft)' || 'gate (by hand)' }}
     if: always()
     needs: [linux, files, lint, test-workspace]
+    permissions:
+      contents: read
+      statuses: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -146,4 +146,7 @@ jobs:
           FILES: ${{ needs.files.result }}
           LINT: ${{ needs.lint.result }}
           TESTS: ${{ needs.test-workspace.result }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: ./scripts/ci-gate.sh
