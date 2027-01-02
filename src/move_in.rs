@@ -3870,6 +3870,167 @@ mod tests {
     }
 
     #[test]
+    fn save_move_ids_takes_conversation_on_unknown_ancestry_and_skips_known_inner() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusterm-move-unknown-ancestry-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let sessions_dir = dir.join("sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        let make_status = |pid: u32| -> DaemonStatus {
+            serde_json::from_value(serde_json::json!({
+                "protocol_version": 1,
+                "daemon_pid": 1,
+                "uptime_secs": 1,
+                "sessions": [{
+                    "id": 1,
+                    "workspace": "ws",
+                    "folder": "/p",
+                    "branch": null,
+                    "fallback": null,
+                    "pid": pid,
+                    "exit": null,
+                    "status": null,
+                    "user_input_seq": 0
+                }],
+                "layout": null
+            }))
+            .unwrap()
+        };
+        let write_target = |saved_id: Option<&str>| {
+            let target = dir.join("workspaces.json");
+            let mut tab = serde_json::json!({ "folder": "/p" });
+            if let Some(id) = saved_id {
+                tab["claude_session_id"] = serde_json::json!(id);
+            }
+            fs::write(
+                &target,
+                serde_json::to_vec(&serde_json::json!({
+                    "version": 1,
+                    "selected": 0,
+                    "workspaces": [{ "name": "ws", "tabs": [tab] }]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            target
+        };
+        let places = HashMap::from([(1, (0, 0, 0))]);
+        struct ResetNames;
+        impl Drop for ResetNames {
+            fn drop(&mut self) {
+                crate::claude_session::set_test_process_names(None);
+            }
+        }
+        let _reset = ResetNames;
+
+        // 1. Unreadable shell name (e.g. process just ended) with an older saved id:
+        // move must take the newest conversation instead of silently keeping `old-conv`.
+        fs::write(
+            sessions_dir.join("101.json"),
+            r#"{"sessionId":"newest-conv","startedAt":200}"#,
+        )
+        .unwrap();
+        crate::claude_session::set_test_process_names(Some(HashMap::new()));
+        let target = write_target(Some("old-conv"));
+        let res = save_move_ids(
+            &make_status(100),
+            &target,
+            &|_| places.clone(),
+            &|_| Some(sessions_dir.clone()),
+            Arc::new(|| vec![(100, 1), (101, 100)]),
+            &|_| Vec::new(),
+            Arc::new(|_| Some(0)),
+        );
+        assert_eq!(res, Ok(Vec::new()));
+        let after: serde_json::Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        assert_eq!(
+            after["workspaces"][0]["tabs"][0]["claude_session_id"], "newest-conv",
+            "move must take found conversation when shell name cannot be read"
+        );
+
+        // 2. `claude` ancestor with unreadable/empty args: nothing proves it is inner,
+        // so move still takes the found conversation.
+        crate::claude_session::set_test_process_names(Some(HashMap::from([
+            (100, b"zsh".to_vec()),
+            (102, b"claude".to_vec()),
+        ])));
+        let target = write_target(Some("old-conv"));
+        let res = save_move_ids(
+            &make_status(100),
+            &target,
+            &|_| places.clone(),
+            &|_| Some(sessions_dir.clone()),
+            Arc::new(|| vec![(100, 1), (102, 100), (101, 102)]),
+            &|_| Vec::new(),
+            Arc::new(|_| Some(0)),
+        );
+        assert_eq!(res, Ok(Vec::new()));
+        let after: serde_json::Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        assert_eq!(
+            after["workspaces"][0]["tabs"][0]["claude_session_id"], "newest-conv",
+            "move must take found conversation when claude ancestor args cannot be read"
+        );
+
+        // 3. Known `agy` ancestor: surely inner, so move must leave it out.
+        crate::claude_session::set_test_process_names(Some(HashMap::from([
+            (100, b"zsh".to_vec()),
+            (102, b"agy".to_vec()),
+        ])));
+        let target = write_target(Some("old-conv"));
+        let res = save_move_ids(
+            &make_status(100),
+            &target,
+            &|_| places.clone(),
+            &|_| Some(sessions_dir.clone()),
+            Arc::new(|| vec![(100, 1), (102, 100), (101, 102)]),
+            &|_| Vec::new(),
+            Arc::new(|_| Some(0)),
+        );
+        assert_eq!(res, Ok(Vec::new()));
+        let after: serde_json::Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        assert_eq!(
+            after["workspaces"][0]["tabs"][0]["claude_session_id"], "old-conv",
+            "move must skip claude that is surely inner under agy"
+        );
+
+        // 4. Known `claude attach` ancestor with readable args: surely inner, so leave it out.
+        crate::claude_session::set_test_process_names(Some(HashMap::from([
+            (100, b"zsh".to_vec()),
+            (102, b"claude".to_vec()),
+        ])));
+        let target = write_target(Some("old-conv"));
+        let res = save_move_ids(
+            &make_status(100),
+            &target,
+            &|_| places.clone(),
+            &|_| Some(sessions_dir.clone()),
+            Arc::new(|| vec![(100, 1), (102, 100), (101, 102)]),
+            &|pid| {
+                if pid == 102 {
+                    vec![
+                        "/x/bin/claude".to_owned(),
+                        "attach".to_owned(),
+                        "aaaa".to_owned(),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            },
+            Arc::new(|_| Some(0)),
+        );
+        assert_eq!(res, Ok(Vec::new()));
+        let after: serde_json::Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+        assert_eq!(
+            after["workspaces"][0]["tabs"][0]["claude_session_id"], "old-conv",
+            "move must skip claude that is surely inner under readable claude attach"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_merge_takes_the_effort_of_the_newer_tab() {
         let tab = |efforts: &str| -> SavedTab {
             let text =
