@@ -679,3 +679,161 @@ fn section_headers_report_disclosure_expanded_state() {
     assert_eq!(live.expanded("inspector-section-overview"), Some(false));
     assert_eq!(live.expanded("inspector-section-processes"), Some(true));
 }
+
+#[test]
+fn move_visible_by_handles_every_section_ends_and_round_trips() {
+    use InspectorSection::{Messages, Overview, Processes, Questions};
+    let all = [Overview, Processes, Questions, Messages];
+
+    let mut sections = InspectorSections::default();
+    // Ends are no-ops.
+    assert!(!sections.move_visible_by(Overview, &all, -1));
+    assert!(!sections.move_visible_by(Messages, &all, 1));
+    assert!(sections.to_saved().is_empty());
+
+    // Move Messages up twice: [Overview, Messages, Processes, Questions].
+    assert!(sections.move_visible_by(Messages, &all, -1));
+    let o1 = sections.order();
+    assert_eq!(o1, vec![Overview, Processes, Messages, Questions]);
+    assert_eq!(InspectorSections::from_saved(&sections.to_saved()).order(), o1);
+
+    assert!(sections.move_visible_by(Messages, &o1, -1));
+    let o2 = sections.order();
+    assert_eq!(o2, vec![Overview, Messages, Processes, Questions]);
+    assert_eq!(InspectorSections::from_saved(&sections.to_saved()).order(), o2);
+
+    // Move Overview down past Messages: [Messages, Overview, Processes, Questions].
+    assert!(sections.move_visible_by(Overview, &o2, 1));
+    let o3 = sections.order();
+    assert_eq!(o3, vec![Messages, Overview, Processes, Questions]);
+    assert_eq!(InspectorSections::from_saved(&sections.to_saved()).order(), o3);
+
+    // Moving back to default makes to_saved() empty again.
+    assert!(sections.move_visible_by(Messages, &o3, 1));
+    assert!(sections.move_visible_by(Messages, &sections.order(), 1));
+    assert!(sections.move_visible_by(Messages, &sections.order(), 1));
+    assert_eq!(sections.order(), all);
+    assert!(sections.to_saved().is_empty());
+}
+
+#[test]
+fn move_visible_skips_hidden_sections_and_keeps_their_relative_order() {
+    use InspectorSection::{Messages, Overview, Processes, Questions};
+    // Shell tab: only Overview and Messages are visible; Processes and Questions are hidden between them.
+    let mut sections = InspectorSections::default();
+    assert!(sections.move_visible_by(Overview, &[Overview, Messages], 1));
+    assert_eq!(
+        sections.order(),
+        vec![Processes, Questions, Messages, Overview]
+    );
+    let round = InspectorSections::from_saved(&sections.to_saved());
+    assert_eq!(round.order(), vec![Processes, Questions, Messages, Overview]);
+
+    // Moving Overview back up past Messages leaves Processes and Questions together.
+    assert!(sections.move_visible_by(Overview, &[Messages, Overview], -1));
+    assert_eq!(
+        sections.order(),
+        vec![Processes, Questions, Overview, Messages]
+    );
+
+    // Drag Messages (pos 1 in [Overview, Messages]) to slot 0.
+    let mut s2 = InspectorSections::default();
+    assert!(s2.move_section_to_slot(Messages, &[Overview, Messages], 0));
+    assert_eq!(s2.order(), vec![Messages, Overview, Processes, Questions]);
+    // Dropping at own slot (pos or pos + 1) is a no-op.
+    assert!(!s2.move_section_to_slot(Messages, &[Messages, Overview], 0));
+    assert!(!s2.move_section_to_slot(Messages, &[Messages, Overview], 1));
+}
+
+#[test]
+fn move_preserves_unknown_sections_at_start_middle_and_end() {
+    use InspectorSection::{Messages, Overview};
+    let entry = |id: &str, open: bool| SavedInspectorSection {
+        id: id.to_owned(),
+        open,
+    };
+    let raw = vec![
+        entry("future_start", true),
+        entry("overview", true),
+        entry("future_mid", false),
+        entry("processes", false),
+        entry("questions", false),
+        entry("messages", false),
+        entry("future_end", true),
+    ];
+    let mut sections = InspectorSections::from_saved(&raw);
+    assert!(sections.move_section_to_slot(Messages, &InspectorSection::ALL, 0));
+    let ids: Vec<&str> = sections.entries().iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "future_start",
+            "messages",
+            "future_mid",
+            "overview",
+            "processes",
+            "questions",
+            "future_end",
+        ]
+    );
+    // Round-trip through to_saved -> from_saved keeps exact indices and open flags.
+    let round = InspectorSections::from_saved(&sections.to_saved());
+    assert_eq!(round.entries(), sections.entries());
+    assert!(round.is_open(Overview));
+    assert!(!round.is_open(Messages));
+    assert_eq!(
+        InspectorSections::from_saved(&round.to_saved()).entries()[0].id,
+        "future_start"
+    );
+    assert_eq!(
+        InspectorSections::from_saved(&round.to_saved()).entries()[2].id,
+        "future_mid"
+    );
+    assert_eq!(
+        InspectorSections::from_saved(&round.to_saved()).entries()[6].id,
+        "future_end"
+    );
+}
+
+#[test]
+fn move_with_pinned_question_keeps_questions_saved_place() {
+    use InspectorSection::{Messages, Overview, Processes, Questions};
+    let mut sections = InspectorSections::default();
+    // Questions is pinned at top visually, so movable is [Overview, Processes, Messages].
+    let movable = [Overview, Processes, Messages];
+    assert!(sections.move_visible_by(Messages, &movable, -1));
+    assert_eq!(
+        sections.order(),
+        vec![Overview, Messages, Processes, Questions]
+    );
+    // Move Overview down past Processes while Questions is still excluded.
+    let movable2 = [Overview, Messages, Processes];
+    assert!(sections.move_visible_by(Overview, &movable2, 1));
+    // Saved Questions stays at index 3!
+    assert_eq!(sections.order()[3], Questions);
+    assert_eq!(sections.order()[..3], [Messages, Overview, Processes]);
+    // Dropping via slot keeps Questions untouched.
+    assert!(sections.move_section_to_slot(Processes, &[Messages, Overview, Processes], 0));
+    assert_eq!(
+        sections.order(),
+        vec![Processes, Messages, Overview, Questions]
+    );
+}
+
+#[test]
+fn insertion_slot_uses_card_vertical_midpoints() {
+    use surface::Rect;
+    use InspectorSection::{Messages, Overview, Processes};
+    let cards = [
+        (Overview, Rect::new(0., 100., 300., 40.)),   // mid 120
+        (Processes, Rect::new(0., 146., 300., 40.)),  // mid 166
+        (Messages, Rect::new(0., 192., 300., 40.)),   // mid 212
+    ];
+    assert_eq!(crate::process_page::insertion_slot(90., &cards), 0);
+    assert_eq!(crate::process_page::insertion_slot(119., &cards), 0);
+    assert_eq!(crate::process_page::insertion_slot(121., &cards), 1);
+    assert_eq!(crate::process_page::insertion_slot(165., &cards), 1);
+    assert_eq!(crate::process_page::insertion_slot(167., &cards), 2);
+    assert_eq!(crate::process_page::insertion_slot(211., &cards), 2);
+    assert_eq!(crate::process_page::insertion_slot(250., &cards), 3);
+}

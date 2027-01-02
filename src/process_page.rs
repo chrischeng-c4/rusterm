@@ -90,6 +90,16 @@ impl InspectorSection {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) const fn grip_id(self) -> &'static str {
+        match self {
+            Self::Overview => "inspector-grip-overview",
+            Self::Processes => "inspector-grip-processes",
+            Self::Questions => "inspector-grip-questions",
+            Self::Messages => "inspector-grip-messages",
+        }
+    }
+
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
@@ -204,10 +214,40 @@ impl InspectorSections {
             .collect()
     }
 
+    /// Moves `section` by `delta` steps within `visible_order` (excluding
+    /// hidden sections and any pinned question). Unknown entries keep their
+    /// exact positions in `entries`. Returns `true` only if the order changed.
+    pub(crate) fn move_visible_by(
+        &mut self,
+        _section: InspectorSection,
+        _visible_order: &[InspectorSection],
+        _delta: isize,
+    ) -> bool {
+        false
+    }
+
+    /// Moves `section` to insertion slot `slot` (`0..=movable.len()`) relative
+    /// to `movable`. Dropping at `pos` or `pos + 1` is a no-op and returns
+    /// `false`. Unknown entries keep their exact positions in `entries`.
+    pub(crate) fn move_section_to_slot(
+        &mut self,
+        _section: InspectorSection,
+        _movable: &[InspectorSection],
+        _slot: usize,
+    ) -> bool {
+        false
+    }
+
     #[cfg(test)]
     pub(crate) fn entries(&self) -> &[SavedInspectorSection] {
         &self.entries
     }
+}
+
+/// Computes the insertion slot (`0..=bounds.len()`) for pointer `y` given the
+/// rendered bounds of the movable cards in visual order.
+pub(crate) fn insertion_slot(_pointer_y: f32, _bounds: &[(InspectorSection, surface::Rect)]) -> usize {
+    0
 }
 
 /// Identifies the waiting question, forwarded card, or notice currently pinned

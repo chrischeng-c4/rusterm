@@ -1,0 +1,704 @@
+//! Window tests for reordering Tab Inspector sections (#539 PR 3).
+//!
+//! Uses isolated temporary folders, sockets, and `/bin/sh` only.
+
+#[path = "support/home.rs"]
+mod home;
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use home::Alone;
+use rusterm::cli::send_request;
+use rusterm::terminal::SpawnOptions;
+use rusterm::Launch;
+use serde_json::{json, Value};
+use surface::Rect;
+use surface_app::{Event, Key, KeyPress, Modifiers};
+use surface_platform::Clipboard;
+use weave_desktop::testing::Harness;
+
+const BIN: &str = env!("CARGO_BIN_EXE_rusterm");
+const LIMIT: Duration = Duration::from_secs(20);
+const WIDE: (f32, f32) = (1280., 800.);
+const NARROW: (f32, f32) = (960., 700.);
+const AGENT_REPORT: &str = "printf '\\033]7501;state=working:app=claude-code\\033\\\\'";
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(label: &str) -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("rusterm-iord-{label}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn socket_path(label: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = PathBuf::from(format!(
+        "/tmp/rt-iord-{label}-{}-{n}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+fn meta() -> Modifiers {
+    Modifiers {
+        meta: true,
+        ..Modifiers::default()
+    }
+}
+
+fn alt() -> Modifiers {
+    Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    }
+}
+
+fn sh(script: &str) -> SpawnOptions {
+    let mut options = SpawnOptions::new("/bin/sh", "/tmp")
+        .args(["-c", script])
+        .env("PATH", "/usr/bin:/bin")
+        .env("PS1", "$ ");
+    options.alone();
+    options
+}
+
+fn open_window(
+    size: (f32, f32),
+    script: &str,
+    file: Option<PathBuf>,
+    control: Option<PathBuf>,
+) -> Harness {
+    let script = script.to_owned();
+    let mut harness = Harness::open(size.0, size.1, move |wake| {
+        let script = script.clone();
+        let launch = move || {
+            Ok(Launch {
+                options: sh(&script),
+                fallback: false,
+            })
+        };
+        let clipboard = Clipboard::memory();
+        let wake = move || wake.wake();
+        match (file.clone(), control.clone()) {
+            (file, Some(sock)) => rusterm::live_app_with_control(wake, launch, clipboard, file, sock),
+            (Some(file), None) => rusterm::live_app_at(wake, launch, clipboard, file),
+            (None, None) => rusterm::live_app(wake, launch, clipboard),
+        }
+    });
+    harness.draw();
+    harness
+}
+
+fn has(h: &Harness, id: &str) -> bool {
+    h.runtime().dom().by_id(id).is_some()
+}
+
+fn bounds(h: &Harness, id: &str) -> Rect {
+    let dom = h.runtime().dom();
+    let node = dom.by_id(id).unwrap_or_else(|| panic!("no node {id}"));
+    h.runtime()
+        .computed()
+        .expect("layout")
+        .nodes[node.index()]
+        .bounds
+}
+
+fn center(r: Rect) -> (f32, f32) {
+    (r.x + r.width / 2., r.y + r.height / 2.)
+}
+
+fn press(h: &mut Harness, id: &str) {
+    h.runtime_mut()
+        .activate(id)
+        .unwrap_or_else(|err| panic!("activate {id}: {err:?}"));
+    h.draw();
+    h.draw();
+}
+
+fn key(h: &mut Harness, k: Key, modifiers: Modifiers) {
+    let p = KeyPress::new(k, modifiers);
+    if !h.runtime_mut().key(&p).unwrap() {
+        h.runtime_mut().shortcut(&p).unwrap();
+    }
+    h.draw();
+    h.draw();
+}
+
+fn wait_for(h: &mut Harness, what: &str, mut done: impl FnMut(&Harness) -> bool) {
+    let end = Instant::now() + LIMIT;
+    while !done(h) {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        h.take_wake(Duration::from_millis(20));
+        h.draw();
+    }
+}
+
+fn focus_node(h: &mut Harness, id: &str) {
+    h.runtime_mut().queue().focus(id);
+    h.runtime_mut().flush().expect("flush focus");
+    h.draw();
+}
+
+fn focused_id(h: &Harness) -> Option<&str> {
+    h.runtime().focused()
+}
+
+fn expanded(h: &Harness, id: &str) -> Option<bool> {
+    let dom = h.runtime().dom();
+    let node = dom.by_id(id)?;
+    dom.get(node).ok()?.expanded_state()
+}
+
+/// Visual order of Inspector section cards (`overview`, `processes`, `questions`, `messages`).
+fn card_order(h: &Harness) -> Vec<&'static str> {
+    let dom = h.runtime().dom();
+    let computed = h.runtime().computed().expect("layout");
+    let mut found: Vec<(f32, &'static str)> = [
+        ("overview", "inspector-card-overview"),
+        ("processes", "inspector-card-processes"),
+        ("questions", "inspector-card-questions"),
+        ("messages", "inspector-card-messages"),
+    ]
+    .into_iter()
+    .filter_map(|(name, id)| {
+        let node = dom.by_id(id)?;
+        let rect = computed.nodes.get(node.index())?.bounds;
+        Some((rect.y, name))
+    })
+    .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.into_iter().map(|(_, name)| name).collect()
+}
+
+enum DragStep {
+    Down,
+    Move,
+    Up,
+}
+
+fn pointer_event(h: &mut Harness, x: f32, y: f32, phase: DragStep) {
+    let ev = match phase {
+        DragStep::Down => Event::PointerDown { x, y },
+        DragStep::Move => Event::PointerMove { x, y },
+        DragStep::Up => Event::PointerUp { x, y },
+    };
+    let _ = h.runtime_mut().dispatch(ev);
+    h.draw();
+    h.draw();
+}
+
+fn drag_grip(h: &mut Harness, grip_id: &str, target_y: f32) {
+    let (sx, sy) = center(bounds(h, grip_id));
+    pointer_event(h, sx, sy, DragStep::Down);
+    let mid_y = (sy + target_y) / 2.;
+    pointer_event(h, sx, mid_y, DragStep::Move);
+    pointer_event(h, sx, target_y, DragStep::Move);
+    pointer_event(h, sx, target_y, DragStep::Up);
+}
+
+fn wait_saved_order(file: &Path, expected: &[&str]) {
+    let end = Instant::now() + LIMIT;
+    loop {
+        if let Ok(bytes) = std::fs::read(file) {
+            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                let got: Vec<&str> = val["inspector_sections"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e["id"].as_str())
+                    .collect();
+                if got == expected {
+                    return;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < end,
+            "timed out waiting for saved order {expected:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn rpc(h: &mut Harness, sock: &Path, method: &str, params: Value) -> Value {
+    let sock = sock.to_owned();
+    let method_owned = method.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(send_request(&sock, &method_owned, params));
+    });
+    let end = Instant::now() + LIMIT;
+    loop {
+        if let Ok(res) = rx.try_recv() {
+            return res.unwrap_or_else(|e| panic!("rpc {method}: {e}"));
+        }
+        assert!(Instant::now() < end, "rpc {method} timed out");
+        h.take_wake(Duration::from_millis(10));
+        h.draw();
+    }
+}
+
+fn first_caller(h: &mut Harness, sock: &Path) -> (u64, String) {
+    let end = Instant::now() + LIMIT;
+    loop {
+        let tabs = rpc(h, sock, "tab.list", json!({}));
+        let tab = &tabs["tabs"][0];
+        if let (Some(session), Some(profile)) =
+            (tab["session_id"].as_u64(), tab["profile_id"].as_str())
+        {
+            return (session, profile.to_owned());
+        }
+        assert!(Instant::now() < end, "shell did not start");
+        h.take_wake(Duration::from_millis(20));
+        h.draw();
+    }
+}
+
+fn spawn_ask(sock: &Path, session: u64, profile: &str, home: &Path, question: &str) -> Child {
+    let payload = json!({
+        "questions": [{
+            "name": "Question",
+            "question": question,
+            "options": [
+                {"label": "Keep"},
+                {"label": "Archive"}
+            ]
+        }]
+    });
+    let mut cmd = Command::new(BIN);
+    cmd.alone();
+    cmd.args(["ask"])
+        .env("RUSTERM_SOCKET", sock)
+        .env("RUSTERM_SESSION_ID", session.to_string())
+        .env("RUSTERM_PROFILE_ID", profile)
+        .env("HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn rusterm ask");
+    let _ = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes());
+    child
+}
+
+fn ensure_inspector_open(h: &mut Harness) {
+    if !has(h, "inspector-pane") {
+        key(h, Key::Character("i".into()), meta());
+    }
+    wait_for(h, "inspector pane", |h| has(h, "inspector-pane"));
+}
+
+#[test]
+fn drag_down_and_up_reorders_without_changing_until_release_and_saves_once() {
+    let scratch = Scratch::new("drag");
+    let file = scratch.path().join("workspaces.json");
+    let mut h = open_window(WIDE, &format!("{AGENT_REPORT}; exec cat"), Some(file.clone()), None);
+    ensure_inspector_open(&mut h);
+    wait_for(&mut h, "processes section", |h| {
+        has(h, "inspector-section-processes")
+    });
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "questions", "messages"]
+    );
+    // Fold Overview so all four cards sit compactly like 539-move.png.
+    press(&mut h, "inspector-section-overview");
+    let after_fold_bytes = {
+        std::thread::sleep(Duration::from_millis(600));
+        h.draw();
+        std::fs::read(&file).unwrap_or_default()
+    };
+
+    // Start dragging Messages up between Overview and Processes, without releasing yet.
+    let (sx, sy) = center(bounds(&h, "inspector-grip-messages"));
+    let proc_bounds = bounds(&h, "inspector-card-processes");
+    let target_y = proc_bounds.y + 4.;
+    pointer_event(&mut h, sx, sy, DragStep::Down);
+    pointer_event(&mut h, sx, target_y, DragStep::Move);
+    // Nothing changed before release!
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "questions", "messages"]
+    );
+    assert!(has(&h, "inspector-drop-line"), "blue insertion line missing");
+    assert_eq!(
+        std::fs::read(&file).unwrap_or_default(),
+        after_fold_bytes,
+        "must not save during drag movement"
+    );
+
+    // Release commits once.
+    pointer_event(&mut h, sx, target_y, DragStep::Up);
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "messages", "processes", "questions"]
+    );
+    assert!(!has(&h, "inspector-drop-line"));
+    wait_saved_order(&file, &["overview", "messages", "processes", "questions"]);
+
+    // Drag Overview down to the end.
+    let msg_b = bounds(&h, "inspector-card-questions");
+    drag_grip(&mut h, "inspector-grip-overview", msg_b.y + msg_b.height + 12.);
+    assert_eq!(
+        card_order(&h),
+        vec!["messages", "processes", "questions", "overview"]
+    );
+    wait_saved_order(&file, &["messages", "processes", "questions", "overview"]);
+}
+
+#[test]
+fn tap_on_grip_does_nothing_and_header_press_still_folds() {
+    let mut h = open_window(WIDE, &format!("{AGENT_REPORT}; exec cat"), None, None);
+    ensure_inspector_open(&mut h);
+    wait_for(&mut h, "processes section", |h| {
+        has(h, "inspector-section-processes")
+    });
+    assert_eq!(expanded(&h, "inspector-section-overview"), Some(true));
+    let (gx, gy) = center(bounds(&h, "inspector-grip-overview"));
+    pointer_event(&mut h, gx, gy, DragStep::Down);
+    pointer_event(&mut h, gx, gy, DragStep::Up);
+    assert_eq!(expanded(&h, "inspector-section-overview"), Some(true));
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "questions", "messages"]
+    );
+
+    // Pressing the rest of the header still folds Overview.
+    press(&mut h, "inspector-section-overview");
+    assert_eq!(expanded(&h, "inspector-section-overview"), Some(false));
+}
+
+#[test]
+fn release_at_old_place_writes_nothing() {
+    let scratch = Scratch::new("same-place");
+    let file = scratch.path().join("workspaces.json");
+    let mut h = open_window(WIDE, &format!("{AGENT_REPORT}; exec cat"), Some(file.clone()), None);
+    ensure_inspector_open(&mut h);
+    wait_for(&mut h, "processes section", |h| {
+        has(h, "inspector-section-processes")
+    });
+    // Wait for initial file write to settle.
+    let end = Instant::now() + LIMIT;
+    while !file.exists() {
+        assert!(Instant::now() < end, "initial workspaces.json missing");
+        h.take_wake(Duration::from_millis(20));
+        h.draw();
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    h.draw();
+    let before_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let before_bytes = std::fs::read(&file).unwrap();
+
+    // Drag Messages slightly and release in its own slot.
+    let msg_b = bounds(&h, "inspector-card-messages");
+    drag_grip(&mut h, "inspector-grip-messages", msg_b.y + msg_b.height / 2.);
+    std::thread::sleep(Duration::from_millis(500));
+    h.draw();
+    assert_eq!(std::fs::read(&file).unwrap(), before_bytes);
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().modified().unwrap(),
+        before_mtime
+    );
+}
+
+#[test]
+fn drag_cancelled_by_escape_tab_switch_close_and_arriving_question() {
+    let scratch = Scratch::new("cancel");
+    let sock = socket_path("cancel");
+    let mut h = open_window(
+        WIDE,
+        &format!("{AGENT_REPORT}; exec cat"),
+        None,
+        Some(sock.clone()),
+    );
+    ensure_inspector_open(&mut h);
+    wait_for(&mut h, "processes section", |h| {
+        has(h, "inspector-section-processes")
+    });
+    press(&mut h, "inspector-section-overview");
+
+    // 1. Escape cancels drag.
+    let (sx, sy) = center(bounds(&h, "inspector-grip-messages"));
+    let ov_b = bounds(&h, "inspector-card-overview");
+    pointer_event(&mut h, sx, sy, DragStep::Down);
+    pointer_event(&mut h, sx, ov_b.y + 4., DragStep::Move);
+    assert!(has(&h, "inspector-drop-line"));
+    key(&mut h, Key::Escape, Modifiers::default());
+    assert!(!has(&h, "inspector-drop-line"));
+    pointer_event(&mut h, sx, ov_b.y + 4., DragStep::Up);
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "questions", "messages"]
+    );
+
+    // 2. Arriving question cancels drag and removes grip on pinned Questions.
+    let (sx, sy) = center(bounds(&h, "inspector-grip-messages"));
+    pointer_event(&mut h, sx, sy, DragStep::Down);
+    pointer_event(&mut h, sx, ov_b.y + 4., DragStep::Move);
+    assert!(has(&h, "inspector-drop-line"));
+    let (session_id, profile_id) = first_caller(&mut h, &sock);
+    let mut ask = spawn_ask(&sock, session_id, &profile_id, scratch.path(), "Proceed?");
+    wait_for(&mut h, "pinned question", |h| {
+        has(h, "inspector-section-questions-badge")
+    });
+    assert!(!has(&h, "inspector-drop-line"));
+    assert!(
+        !has(&h, "inspector-grip-questions"),
+        "pinned Questions must have no grip"
+    );
+    pointer_event(&mut h, sx, ov_b.y + 4., DragStep::Up);
+    assert_eq!(
+        card_order(&h),
+        vec!["questions", "overview", "processes", "messages"]
+    );
+    let _ = ask.kill();
+    let _ = ask.wait();
+
+    // 3. Closing Inspector cancels drag.
+    wait_for(&mut h, "question gone", |h| {
+        !has(h, "inspector-section-questions-badge")
+    });
+    let (sx, sy) = center(bounds(&h, "inspector-grip-messages"));
+    pointer_event(&mut h, sx, sy, DragStep::Down);
+    pointer_event(&mut h, sx, ov_b.y + 4., DragStep::Move);
+    key(&mut h, Key::Character("i".into()), meta());
+    assert!(!has(&h, "inspector-pane"));
+    key(&mut h, Key::Character("i".into()), meta());
+    assert!(!has(&h, "inspector-drop-line"));
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "questions", "messages"]
+    );
+
+    // 4. Switching tabs cancels drag.
+    rpc(&mut h, &sock, "tab.open", json!({ "cwd": "/tmp" }));
+    wait_for(&mut h, "second tab", |h| has(h, "session-1"));
+    press(&mut h, "session-0");
+    let (sx, sy) = center(bounds(&h, "inspector-grip-messages"));
+    pointer_event(&mut h, sx, sy, DragStep::Down);
+    pointer_event(&mut h, sx, ov_b.y + 4., DragStep::Move);
+    press(&mut h, "session-1");
+    press(&mut h, "session-0");
+    assert!(!has(&h, "inspector-drop-line"));
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "questions", "messages"]
+    );
+}
+
+#[test]
+fn option_arrow_keys_keep_focus_persist_across_tabs_and_restart_and_ignore_other_mods() {
+    let scratch = Scratch::new("keys");
+    let file = scratch.path().join("workspaces.json");
+    let sock = socket_path("keys");
+    let mut h = open_window(
+        WIDE,
+        &format!("{AGENT_REPORT}; exec cat"),
+        Some(file.clone()),
+        Some(sock.clone()),
+    );
+    ensure_inspector_open(&mut h);
+    wait_for(&mut h, "processes section", |h| {
+        has(h, "inspector-section-processes")
+    });
+
+    // Focus Messages header and press Option+Up twice.
+    focus_node(&mut h, "inspector-section-messages");
+    // Other modifiers do nothing.
+    key(
+        &mut h,
+        Key::ArrowUp,
+        Modifiers {
+            alt: true,
+            shift: true,
+            ..Modifiers::default()
+        },
+    );
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "questions", "messages"]
+    );
+
+    key(&mut h, Key::ArrowUp, alt());
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "messages", "questions"]
+    );
+    assert_eq!(
+        focused_id(&h),
+        Some("inspector-section-messages")
+    );
+
+    key(&mut h, Key::ArrowUp, alt());
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "messages", "processes", "questions"]
+    );
+    assert_eq!(
+        focused_id(&h),
+        Some("inspector-section-messages")
+    );
+
+    // Another tab (shell tab: Processes and Questions are hidden) shows the same order.
+    rpc(&mut h, &sock, "tab.open", json!({ "cwd": "/tmp" }));
+    wait_for(&mut h, "second tab", |h| has(h, "session-1"));
+    press(&mut h, "session-1");
+    assert_eq!(card_order(&h), vec!["overview", "messages"]);
+
+    wait_saved_order(&file, &["overview", "messages", "processes", "questions"]);
+    drop(h);
+
+    // Restart reads saved order back from workspaces.json.
+    let mut h2 = open_window(WIDE, &format!("{AGENT_REPORT}; exec cat"), Some(file), None);
+    ensure_inspector_open(&mut h2);
+    wait_for(&mut h2, "processes section", |h| {
+        has(h, "inspector-section-processes")
+    });
+    assert_eq!(
+        card_order(&h2),
+        vec!["overview", "messages", "processes", "questions"]
+    );
+}
+
+#[test]
+fn narrow_overlay_reorders_sections_with_option_arrows() {
+    let mut h = open_window(NARROW, &format!("{AGENT_REPORT}; exec cat"), None, None);
+    key(&mut h, Key::Character("i".into()), meta());
+    wait_for(&mut h, "narrow inspector overlay", |h| {
+        has(h, "inspector-pane") && has(h, "inspector-section-processes")
+    });
+    focus_node(&mut h, "inspector-section-messages");
+    key(&mut h, Key::ArrowUp, alt());
+    assert_eq!(
+        card_order(&h),
+        vec!["overview", "processes", "messages", "questions"]
+    );
+    assert_eq!(
+        focused_id(&h),
+        Some("inspector-section-messages")
+    );
+}
+
+#[test]
+#[ignore = "writes pictures to RUSTERM_TEST_PICTURES"]
+fn inspector_order_pictures() {
+    use std::sync::Arc;
+    use surface_wgpu::Renderer;
+
+    let dir = PathBuf::from(std::env::var_os("RUSTERM_TEST_PICTURES").expect("RUSTERM_TEST_PICTURES"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let scratch = Scratch::new("pics");
+
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(Renderer::request(&instance, None)).expect("a GPU");
+    let mut renderer = pollster::block_on(Renderer::new(&adapter, wgpu::TextureFormat::Rgba8Unorm))
+        .expect("a renderer");
+    for font in rusterm::fonts() {
+        renderer.text.add_shared_font(Arc::new(font));
+    }
+    for path in rusterm::system_fallback_font_paths() {
+        let _ = renderer.text.add_font_file(path);
+    }
+
+    let save = |renderer: &mut Renderer, h: &mut Harness, size: (f32, f32), name: &str| {
+        let runtime = h.runtime_mut();
+        runtime.set_viewport(size.0, size.1).expect("viewport");
+        let mut list = None;
+        for _ in 0..8 {
+            list = Some(
+                runtime
+                    .render_extended(size.0, size.1, &mut renderer.text)
+                    .expect("frame"),
+            );
+            if !runtime.needs_frame() {
+                break;
+            }
+        }
+        let list = list.expect("list");
+        let px = (size.0 as u32 * 2, size.1 as u32 * 2);
+        let shot = renderer
+            .capture_extended(&list, px.0, px.1, 2.)
+            .expect("capture");
+        let mut file = b"BM".to_vec();
+        let length = 54 + shot.rgba.len() as u32;
+        for word in [length, 0, 54, 40, shot.width, shot.height] {
+            file.extend(word.to_le_bytes());
+        }
+        file.extend([1, 0, 32, 0]);
+        file.extend([0; 24]);
+        for row in shot.rgba.chunks(shot.width as usize * 4).rev() {
+            for pixel in row.chunks(4) {
+                file.extend([pixel[2], pixel[1], pixel[0], pixel[3]]);
+            }
+        }
+        std::fs::write(dir.join(name), file).unwrap();
+    };
+
+    for (label, size) in [("wide", WIDE), ("narrow", NARROW)] {
+        let sock = socket_path(label);
+        let mut h = open_window(
+            size,
+            &format!("{AGENT_REPORT}; exec cat"),
+            None,
+            Some(sock.clone()),
+        );
+        ensure_inspector_open(&mut h);
+        wait_for(&mut h, "processes section", |h| {
+            has(h, "inspector-section-processes")
+        });
+        press(&mut h, "inspector-section-overview");
+
+        save(&mut renderer, &mut h, size, &format!("539-order-rest-{label}.bmp"));
+
+        // During a drag (Messages lifted, blue line between Overview and Processes).
+        let (sx, sy) = center(bounds(&h, "inspector-grip-messages"));
+        let proc_b = bounds(&h, "inspector-card-processes");
+        pointer_event(&mut h, sx, sy, DragStep::Down);
+        pointer_event(&mut h, sx, proc_b.y + 4., DragStep::Move);
+        save(&mut renderer, &mut h, size, &format!("539-order-drag-{label}.bmp"));
+        key(&mut h, Key::Escape, Modifiers::default());
+
+        // With a waiting question at the top (no grip on Questions).
+        let (session_id, profile_id) = first_caller(&mut h, &sock);
+        let mut ask = spawn_ask(
+            &sock,
+            session_id,
+            &profile_id,
+            scratch.path(),
+            "Delete the 14 old test records?",
+        );
+        wait_for(&mut h, "pinned question", |h| {
+            has(h, "inspector-section-questions-badge")
+        });
+        save(&mut renderer, &mut h, size, &format!("539-order-question-{label}.bmp"));
+        let _ = ask.kill();
+        let _ = ask.wait();
+        drop(h);
+    }
+}
