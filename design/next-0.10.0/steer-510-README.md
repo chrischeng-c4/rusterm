@@ -2,8 +2,8 @@
 
 檔案：[steer-510.html](./steer-510.html)，圖片在 [pictures](./pictures/)（`510-*.png`）  
 對象：Rusterm 0.10.0  
-狀態：**第 1 版，草稿，等擁有者核准**（version 1, draft）  
-Folio：程式庫 **Rusterm Design 2027**，asset `design-rusterm-steer-510`，**v1 = 設計第 1 版（草稿）**。2027-01-02 放入，SHA-256 `852bb11bc05b26d56ad50ba951aa7b805f003cce6681c12cfdce277a575c1669`，讀回後相同。檔案從 `../../assets/fonts` 載入三個字型，Folio 的檢視器改用系統字型顯示；準確的外觀以 `pictures/` 的圖片為準。
+狀態：**第 1 版，擁有者已於 2027-01-02 核准**（version 1, approved by the owner）。核准後只把頁面上方的「草稿」改成「已核准」；這個檔案在 commit `461ed86`，SHA-256 `c991a7fd114d977b393b3ac0871c33f723f9619a1243cedab2b124677d2096f0`。  
+Folio：程式庫 **Rusterm Design 2027**，asset `design-rusterm-steer-510`，**v2 = 設計第 1 版（已核准）**，2027-01-02 放入，讀回後與上面的檔案相同。v1 是標成草稿的同一份設計，SHA-256 `852bb11bc05b26d56ad50ba951aa7b805f003cce6681c12cfdce277a575c1669`。檔案從 `../../assets/fonts` 載入三個字型，Folio 的檢視器改用系統字型顯示；準確的外觀以 `pictures/` 的圖片為準。
 
 [#539 的設計](./inspector-539-README.md)已核准 `Send now…` 的位置和確認問句。這裡補上還沒畫的部分：送出中、已交出、失敗、不能按，以及 `agy`。產品畫面是英文，畫面外的說明是中文。
 
@@ -23,12 +23,10 @@ Folio：程式庫 **Rusterm Design 2027**，asset `design-rusterm-steer-510`，*
 | 輸入了，但看不到結果 | 移到 `Received`，寫 `Not certain: …`，不再送 |
 | `agy` | 沒有按鈕，只有 `agy takes messages only after its turn. Delivered in order then.`（擁有者 2027-01-02 同意） |
 
-## 要你決定的
+## 擁有者的決定（2027-01-02）
 
-| | 問題 | 建議 |
-| --- | --- | --- |
-| 1 | 第二則可以比第一則先送嗎？ | **可以**。你看得到兩則，由你選 |
-| 2 | 按下的同時這一輪剛好結束，要怎麼做？ | **照樣送出這一則**，不再問一次。你本來就要它現在到 |
+1. 第二則可以比第一則先送。
+2. 按下的同時這一輪剛好結束，照樣送出這一則，不再問一次。
 
 ## 還沒證明的
 

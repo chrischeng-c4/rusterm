@@ -1,15 +1,15 @@
-# 信任一次，三個代理都信任（#493）
+# 共用資料夾信任：一個代理信任過，三個都信任（#493）
 
 檔案：[trust-493.html](./trust-493.html)，圖片在 [pictures](./pictures/)（`493-*.png`）  
 對象：Rusterm 0.10.0  
-狀態：**第 1 版，草稿，等擁有者核准**（version 1, draft）  
-Folio：程式庫 **Rusterm Design 2027**，asset `design-rusterm-trust-493`，**v1 = 設計第 1 版（草稿）**。2027-01-02 放入，SHA-256 `86cf2ed263d0f367a3bb1e2a2f76e67a4c44ca15e23adfae930f3710020bba75`，讀回後相同。檔案從 `../../assets/fonts` 載入三個字型，Folio 的檢視器改用系統字型顯示；準確的外觀以 `pictures/` 的圖片為準。
+狀態：**第 2 版，擁有者已於 2027-01-02 核准**（version 2, approved by the owner）。核准的檔案是 commit `461ed86` 的 `trust-493.html`，SHA-256 `da7e34cc384077d402c6b3c6a0fd548cfefd845d6aef36d98c01bb865c140b3b`。  
+Folio：程式庫 **Rusterm Design 2027**，asset `design-rusterm-trust-493`，**v2 = 設計第 2 版（已核准）**，2027-01-02 放入，讀回後與上面的檔案相同。v1 是第 1 版草稿。檔案從 `../../assets/fonts` 載入三個字型，Folio 的檢視器改用系統字型顯示；準確的外觀以 `pictures/` 的圖片為準。
 
 擁有者在 2027-01-02 已同意：Rusterm 可以在 Claude Code 和 Codex 的設定各寫一筆主要資料夾；預設關閉、只限已信任過的專案、可以移除。這裡只決定畫面。產品畫面是英文，畫面外的說明是中文。
 
 ## 畫面
 
-- **Profile settings 多一列 `Folder trust`**，在 Auto-Ask 下面：`Each asks`（預設）或 `Trust once`。其他列都是已核准的 #518。
+- **Profile settings 多一列 `Folder trust`**，在 Auto-Ask 下面：`Each asks`（預設）或 `Shared`。其他列都是已核准的 #518。
 - **打開前先看一頁說明**：信任代表什麼、Rusterm 改了什麼、現在有哪些專案。焦點在 `Cancel`。
 - **`Projects…` 是清單**：每個專案寫明你在哪個代理信任過，以及 Rusterm 加在哪裡。每一個都可以單獨停止共用。
 - **關閉時**，Rusterm 加的項目一併拿掉，你自己給的信任不動。
@@ -26,19 +26,17 @@ Folio：程式庫 **Rusterm Design 2027**，asset `design-rusterm-trust-493`，*
 8. 資料夾換成另一個專案時，停止共用，要由你重新決定。
 9. 從下一個啟動的分頁開始算，已開著的不受影響。
 
-## 要你決定的
+## 擁有者的決定（2027-01-02）
 
-| | 問題 | 建議 |
-| --- | --- | --- |
-| 1 | 開關的字用 `Each asks` 和 `Trust once`，可以嗎？ | **可以**。`On`／`Off` 看不出關閉時會怎樣 |
-| 2 | 關閉時，要不要一併拿掉 Rusterm 加過的項目？ | **要**。否則關了還是信任，和畫面不符 |
-| 3 | 主要資料夾一旦寫入，你自己在 Rusterm 外面開的 worktree 也會被信任。可以嗎？ | **可以**，打開前的說明有寫。代理只認主要資料夾，無法只限 Rusterm 開的 |
+1. 開關是 `Each asks`／`Shared`，打開前那一頁的按鈕是 `Share trust`。第 1 版的 `Trust once` 會被讀成「只信任這一次」，所以標題也改了，其他文字不變。
+2. 關閉時，一併拿掉 Rusterm 加過的項目。
+3. 你自己在 Rusterm 外面開的 worktree 也可以被信任，因為代理只認主要資料夾。
 
 ## 還沒證明的
 
 - 三個代理怎麼記住「不信任」，由量測 A 確認。如果某個代理看不出來，規則 3 對它做不到，會再回來問你。
 - `agy` 的 `--settings` 會不會蓋掉你的其他設定，也由量測 A 確認。會的話，`agy` 就維持自己問。
-- #493 的內文仍寫著「不改代理的全域設定」和「只限 Rusterm 開的 worktree」，和 2027-01-02 的決定不同。核准後要改內文，現在還沒動。
+- #493 的內文仍寫著「不改代理的全域設定」和「只限 Rusterm 開的 worktree」，和上面的決定不同。要改的文字另有草稿，同意後才改。
 
 ## 狀態
 
