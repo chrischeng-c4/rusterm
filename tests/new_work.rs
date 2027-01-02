@@ -823,19 +823,14 @@ fn a_fetch_has_a_time_limit_and_asks_for_nothing() {
         &world.main,
         &["remote", "set-url", "origin", "ssh://example.invalid/x"],
     );
-    let ssh = world.dir.join("ssh");
     let seen = world.dir.join("seen");
-    script(
-        &ssh,
-        &format!(
-            "echo \"$GIT_TERMINAL_PROMPT $SSH_ASKPASS_REQUIRE $SSH_ASKPASS\" > {}\nexec /bin/sleep 30",
-            seen.display()
-        ),
+    let ssh_cmd = format!(
+        "/bin/sh -c 'echo \"$GIT_TERMINAL_PROMPT $SSH_ASKPASS_REQUIRE $SSH_ASKPASS\" > {}; exec /bin/sleep 30'",
+        seen.display()
     );
     let mut env = world.env();
     env.fetch_limit = Duration::from_millis(1500);
-    env.git_env
-        .push(("GIT_SSH_COMMAND".into(), ssh.into_os_string()));
+    env.git_env.push(("GIT_SSH_COMMAND".into(), ssh_cmd.into()));
     let began = Instant::now();
     let refused = new_work::run(&request("fix"), &env).expect_err("too long");
     assert!(began.elapsed() < Duration::from_secs(15));
@@ -2828,9 +2823,9 @@ fn tab_open_agent_resolves_relative_cwd_against_target_workspace_not_caller() {
     let expected = fs::canonicalize(ws_dir.join("shared")).unwrap();
     let made: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(made["path"], json!(expected));
+    assert_eq!(world.args(), ["--no-daemon", "--", "check"]);
     let actual_cwd = fs::read_to_string(world.dir.join("out/cwd")).unwrap();
     assert_eq!(Path::new(actual_cwd.trim()), expected);
-    assert_eq!(world.args(), ["--no-daemon", "--", "check"]);
 
     // MCP from `caller_dir` asking for relative `shared` in workspace `ws`.
     let mcp_world = World::new();
@@ -2874,9 +2869,9 @@ fn tab_open_agent_resolves_relative_cwd_against_target_workspace_not_caller() {
         serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     let expected2 = fs::canonicalize(ws2.join("shared")).unwrap();
     assert_eq!(made2["path"], json!(expected2));
+    assert_eq!(mcp_world.args(), ["--no-daemon", "--", "mcp-check"]);
     let actual_cwd2 = fs::read_to_string(mcp_world.dir.join("out/cwd")).unwrap();
     assert_eq!(Path::new(actual_cwd2.trim()), expected2);
-    assert_eq!(mcp_world.args(), ["--no-daemon", "--", "mcp-check"]);
 }
 
 /// (#494) Raw or symlink-resolved paths with trailing whitespace are rejected
@@ -3076,6 +3071,7 @@ fn tab_open_agent_integer_workspace_beats_same_named_workspace() {
     let made: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(made["workspace"], "real-one");
     assert_eq!(made["path"], json!(expected));
+    let _ = world.args();
     let actual_cwd = fs::read_to_string(world.dir.join("out/cwd")).unwrap();
     assert_eq!(Path::new(actual_cwd.trim()), expected);
     assert!(
@@ -3122,6 +3118,7 @@ fn tab_open_agent_integer_workspace_beats_same_named_workspace() {
     let expected2 = fs::canonicalize(i1.join("sub")).unwrap();
     assert_eq!(made["workspace"], "real-one");
     assert_eq!(made["path"], json!(expected2));
+    let _ = mcp_world.args();
     let actual_cwd = fs::read_to_string(mcp_world.dir.join("out/cwd")).unwrap();
     assert_eq!(Path::new(actual_cwd.trim()), expected2);
     assert!(
@@ -3160,6 +3157,7 @@ fn tab_open_agent_relative_cwd_avoids_workspace_list_focus_race() {
     .unwrap();
     assert!(out.status.success(), "{out:?}");
     let expected = fs::canonicalize(ws_a.join("sub")).unwrap();
+    let _ = world.args();
     let actual_cwd = fs::read_to_string(world.dir.join("out/cwd")).unwrap();
     assert_eq!(Path::new(actual_cwd.trim()), expected);
     assert!(
@@ -3193,6 +3191,7 @@ fn tab_open_agent_relative_cwd_falls_back_to_home_when_workspace_has_no_folder()
     let expected = fs::canonicalize(win_home.join("sub")).unwrap();
     let made: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(made["path"], json!(expected));
+    let _ = world.args();
     let actual_cwd = fs::read_to_string(world.dir.join("out/cwd")).unwrap();
     assert_eq!(Path::new(actual_cwd.trim()), expected);
 }
