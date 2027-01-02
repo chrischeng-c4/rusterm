@@ -335,6 +335,11 @@ pub(crate) struct SavedTab {
     /// A file without this field loads as `false`; an older version drops it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// Conversation IDs belonging to read-only launches in this tab (Claude IDs
+    /// or `agy:<id>` keys, #515 Rule 7). Hand-started conversations are not added.
+    /// A file without this field loads empty; an older version drops it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub read_only_sessions: std::collections::BTreeSet<String>,
     #[serde(default, skip_serializing_if = "FeatureOverrides::is_default")]
     pub features: FeatureOverrides,
 }
@@ -665,6 +670,7 @@ mod tests {
                         task_summary: None,
                         claude_efforts: Default::default(),
                         read_only: false,
+                        read_only_sessions: Default::default(),
                         features: FeatureOverrides::default(),
                     }],
                 }],
@@ -1135,6 +1141,15 @@ mod tests {
         assert_eq!(written_true["read_only"], true);
         let back: SavedTab = serde_json::from_value(written_true).unwrap();
         assert!(back.read_only);
+        assert!(back.read_only_sessions.is_empty());
+
+        let mut with_ids = back;
+        with_ids.read_only_sessions.insert("conv-ro".to_owned());
+        with_ids.read_only_sessions.insert("agy:a1".to_owned());
+        let written_ids = serde_json::to_value(&with_ids).unwrap();
+        let back_ids: SavedTab = serde_json::from_value(written_ids).unwrap();
+        assert!(back_ids.read_only_sessions.contains("conv-ro"));
+        assert!(back_ids.read_only_sessions.contains("agy:a1"));
     }
 
     #[test]

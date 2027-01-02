@@ -782,7 +782,9 @@ impl Rusterm {
                         self.typed.reserve(&end, &wait.tab_id)
                     };
                     if !used && new.is_some() {
-                        let read_only_settings = if tab.read_only {
+                        let is_ro =
+                            tab.is_claude_read_only(&saved) || tab.is_claude_read_only(&end);
+                        let read_only_settings = if is_ro {
                             let data_dir = crate::restart_window::data_dir();
                             let socket = crate::control::default_socket_path();
                             crate::roles::resolve_claude_read_only_settings(
@@ -794,6 +796,10 @@ impl Rusterm {
                         } else {
                             Ok(None)
                         };
+                        if is_ro {
+                            tab.read_only_sessions.insert(end.clone());
+                            tab.read_only = true;
+                        }
                         let Ok(read_only_settings) = read_only_settings else {
                             tab.starting = None;
                             if new == Some(true) {
@@ -949,7 +955,8 @@ impl Rusterm {
                 // Input since the check is seen by the terminal itself.
                 let used = live.exit().is_some() || live.claude_session().is_some();
                 let free = state == State::Free && !other && !used;
-                let resume_cmd = crate::agy_resume::line_for_mode(&id, tab.read_only);
+                let agy_ro = tab.is_agy_read_only(&id);
+                let resume_cmd = crate::agy_resume::line_for_mode(&id, agy_ro);
                 let new = free
                     .then_some(resume_cmd.as_ref())
                     .flatten()
@@ -979,7 +986,7 @@ impl Rusterm {
                 }
                 tab.starting = None;
                 let state = match state {
-                    State::Free if tab.read_only => State::Unknown {
+                    State::Free if agy_ro => State::Unknown {
                         end: Some(id.clone()),
                     },
                     State::Free if other || (!used && new.is_none()) => State::Elsewhere,

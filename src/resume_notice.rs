@@ -520,7 +520,7 @@ impl Rusterm {
             places: Places::current(),
             typed: self.typed.clone(),
             efforts: self.tab(tab_id)?.1.efforts.clone(),
-            read_only: tab.read_only,
+            read_only: tab.is_claude_read_only(id),
             folder: tab.path.clone(),
         })
     }

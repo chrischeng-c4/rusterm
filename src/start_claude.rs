@@ -151,7 +151,7 @@ pub(crate) fn resume_now(rusterm: &Rusterm, tab_id: &str, id: &str) -> Option<Cl
         places: Places::current(),
         typed: rusterm.typed.clone(),
         efforts: tab.efforts.clone(),
-        read_only: tab.read_only,
+        read_only: tab.is_claude_read_only(id),
         folder: tab.path.clone(),
     })
 }

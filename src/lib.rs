@@ -681,7 +681,28 @@ fn saved_tab_session(saved: &SavedTab, folder: String) -> Session {
     }
     session.path.clone_from(&saved.folder);
     session.auth_source = saved.auth_source;
-    session.read_only = saved.read_only;
+    session.read_only_sessions = saved.read_only_sessions.clone();
+    session.read_only = if !saved.read_only_sessions.is_empty() {
+        let active_claude = claude_session_id
+            .as_deref()
+            .is_some_and(|id| saved.read_only_sessions.contains(id));
+        let active_agy = saved
+            .other_agent
+            .as_ref()
+            .filter(|a| a.kind == other_agent::AGY && a.is_well_formed())
+            .is_some_and(|a| {
+                saved
+                    .read_only_sessions
+                    .contains(&agy_resume::key(&a.session_id))
+            });
+        active_claude || active_agy
+    } else {
+        saved.read_only
+    };
+    session.read_only_launch = saved.read_only
+        && saved.read_only_sessions.is_empty()
+        && claude_session_id.is_none()
+        && saved.other_agent.is_none();
     apply_saved_tab_settings(&mut session, saved);
     session.task_summary.clone_from(&saved.task_summary);
     session.resume_pending = saved.resume_pending && claude_session_id.is_some();
@@ -701,6 +722,21 @@ fn saved_tab_session(saved: &SavedTab, folder: String) -> Session {
 }
 
 impl Session {
+    /// Whether `id` (a Claude Code session ID) belongs to a read-only launch
+    /// in this tab (#515, Rule 7). Falls back to `self.read_only` only for
+    /// legacy saves where `read_only_sessions` is empty.
+    pub(crate) fn is_claude_read_only(&self, id: &str) -> bool {
+        self.read_only_sessions.contains(id)
+            || (self.read_only_sessions.is_empty() && self.read_only)
+    }
+
+    /// Whether `id` (an `agy` conversation ID) belongs to a read-only launch in
+    /// this tab (#515, Rule 7).
+    pub(crate) fn is_agy_read_only(&self, id: &str) -> bool {
+        self.read_only_sessions.contains(&agy_resume::key(id))
+            || (self.read_only_sessions.is_empty() && self.read_only)
+    }
+
     /// Takes what a look at the processes of the tab said of its `agy`.
     pub(crate) fn see_agent(
         &mut self,
@@ -724,6 +760,14 @@ impl Session {
         let app = report.and_then(|report| report.app.as_deref());
         match look {
             agy_scan::Look::Conversation(id) if Program::from_app(app) == Program::Agy => {
+                let key = agy_resume::key(id);
+                if self.read_only_launch {
+                    self.read_only_sessions.insert(key);
+                    self.read_only_launch = false;
+                    self.read_only = true;
+                } else {
+                    self.read_only = self.read_only_sessions.contains(&key);
+                }
                 self.other_agent = Some(other_agent::AgentSession::agy(id));
             }
             agy_scan::Look::Stopped(id) if ours => {
@@ -738,10 +782,21 @@ impl Session {
                     && held.is_some_and(|held| held.waits) =>
             {
                 self.other_agent = None;
+                if !self.read_only_launch && self.claude_session_id.is_none() {
+                    self.read_only = false;
+                }
             }
-            agy_scan::Look::Fresh if ours => self.other_agent = None,
+            agy_scan::Look::Fresh if ours => {
+                self.other_agent = None;
+                if !self.read_only_launch && self.claude_session_id.is_none() {
+                    self.read_only = false;
+                }
+            }
             agy_scan::Look::Gone if ours && !held.is_some_and(|held| held.waits) => {
                 self.other_agent = None;
+                if !self.read_only_launch && self.claude_session_id.is_none() {
+                    self.read_only = false;
+                }
             }
             _ => {}
         }
@@ -982,8 +1037,14 @@ pub struct Session {
     pub status_since: Option<Instant>,
     /// Inline notice shown when Rusterm auto-nudged this Claude Code tab (#36).
     pub auto_nudge_notice: Option<auto_nudge::AutoNudgeNotice>,
-    /// Whether this tab's agent was launched read-only (`--role reviewer`, #515).
+    /// Whether this tab's active agent runs read-only (`--role reviewer`, #515).
     pub read_only: bool,
+    /// True right after `tab.open(..., read_only: true)` until the tab sees its
+    /// first conversation ID and binds it into `read_only_sessions` (#515 Rule 7).
+    pub(crate) read_only_launch: bool,
+    /// Conversation IDs belonging to read-only launches in this tab (Claude IDs
+    /// or `agy:<id>` keys, #515 Rule 7). Hand-started conversations are not added.
+    pub read_only_sessions: std::collections::BTreeSet<String>,
     /// Per-tab feature flag overrides (all default to `Inherit`).
     pub features: FeatureOverrides,
     /// How the program of the session ended.
@@ -1095,6 +1156,8 @@ impl Session {
             status_since: None,
             auto_nudge_notice: None,
             read_only: false,
+            read_only_launch: false,
+            read_only_sessions: Default::default(),
             features: FeatureOverrides::default(),
             exit: None,
             pinned: false,
@@ -2515,6 +2578,9 @@ impl Rusterm {
                 attached.tab_id.clone_from(&tab.tab_id);
                 attached.last_active_seq = tab.last_active_seq;
                 attached.pinned = tab.pinned;
+                attached.read_only = tab.read_only;
+                attached.read_only_launch = tab.read_only_launch;
+                attached.read_only_sessions = std::mem::take(&mut tab.read_only_sessions);
                 attached.features = tab.features;
                 attached.claude_session_id = tab.claude_session_id.take();
                 attached.waiting_claude_session_id = tab.waiting_claude_session_id.take();
@@ -2578,6 +2644,9 @@ impl Rusterm {
                         let mut attached = attached;
                         attached.features = tab.features;
                         attached.pinned = tab.pinned;
+                        attached.read_only = tab.read_only;
+                        attached.read_only_launch = tab.read_only_launch;
+                        attached.read_only_sessions = std::mem::take(&mut tab.read_only_sessions);
                         attached.other_agent = tab.other_agent.take();
                         *tab = attached;
                         continue;
@@ -2784,6 +2853,22 @@ impl Rusterm {
                 Some(&session.conversations().collect::<Vec<_>>()),
             ),
             read_only: session.read_only,
+            read_only_sessions: {
+                let mut kept: std::collections::BTreeSet<String> = session
+                    .conversations()
+                    .filter(|id| session.read_only_sessions.contains(*id))
+                    .cloned()
+                    .collect();
+                if let Some(agent) = &session.other_agent {
+                    if agent.kind == other_agent::AGY {
+                        let key = agy_resume::key(&agent.session_id);
+                        if session.read_only_sessions.contains(&key) {
+                            kept.insert(key);
+                        }
+                    }
+                }
+                kept
+            },
             features: session.features,
         };
         // The ids that wait for the disk are decided first, when they must be.
@@ -2877,6 +2962,7 @@ impl Rusterm {
                     task_summary: None,
                     claude_efforts: Default::default(),
                     read_only: false,
+                    read_only_sessions: Default::default(),
                     features: FeatureOverrides::default(),
                 };
                 sessions.push(tab(&default_tab));
@@ -5759,6 +5845,10 @@ pub(crate) fn restore_closed_tab(
             s.session_name = saved_name;
             s.named_here = entry.session.named_here;
             s.claude_name.clone_from(&entry.session.claude_name);
+            s.read_only = entry.session.read_only;
+            s.read_only_launch = entry.session.read_only_launch;
+            s.read_only_sessions
+                .clone_from(&entry.session.read_only_sessions);
             s.features = entry.session.features;
             s.claude_session_id = kept.claude_session_id;
             s.waiting_claude_session_id = kept.waiting_claude_session_id;
@@ -9912,6 +10002,7 @@ mod tests {
                             task_summary: None,
                             claude_efforts: Default::default(),
                             read_only: false,
+                            read_only_sessions: Default::default(),
                             features: FeatureOverrides::default(),
                         },
                         SavedTab {
@@ -9933,6 +10024,7 @@ mod tests {
                             task_summary: None,
                             claude_efforts: Default::default(),
                             read_only: false,
+                            read_only_sessions: Default::default(),
                             features: FeatureOverrides::default(),
                         },
                     ],
@@ -10741,6 +10833,7 @@ mod tests {
                             task_summary: None,
                             claude_efforts: Default::default(),
                             read_only: false,
+                            read_only_sessions: Default::default(),
                             features: FeatureOverrides::default(),
                         },
                         SavedTab {
@@ -10762,6 +10855,7 @@ mod tests {
                             task_summary: None,
                             claude_efforts: Default::default(),
                             read_only: false,
+                            read_only_sessions: Default::default(),
                             features: FeatureOverrides::default(),
                         },
                         SavedTab {
@@ -10783,6 +10877,7 @@ mod tests {
                             task_summary: None,
                             claude_efforts: Default::default(),
                             read_only: false,
+                            read_only_sessions: Default::default(),
                             features: FeatureOverrides::default(),
                         },
                     ],
@@ -10841,6 +10936,7 @@ mod tests {
                             task_summary: Some("Approve migration".to_owned()),
                             claude_efforts: Default::default(),
                             read_only: false,
+                            read_only_sessions: Default::default(),
                             features: FeatureOverrides::default(),
                         },
                         SavedTab {
@@ -10862,6 +10958,7 @@ mod tests {
                             task_summary: None,
                             claude_efforts: Default::default(),
                             read_only: false,
+                            read_only_sessions: Default::default(),
                             features: FeatureOverrides::default(),
                         },
                     ],
@@ -10887,6 +10984,45 @@ mod tests {
         assert_eq!(tabs[1].claude_session_id, None);
         assert_eq!(tabs[1].session_name, None);
         assert_eq!(tabs[1].display_name(), "b");
+    }
+
+    #[test]
+    fn rule_7_agy_read_only_binds_to_first_conversation_and_not_hand_started_one() {
+        let mut tab = Session::new("~", None, Program::Agy, Status::Idle);
+        tab.read_only = true;
+        tab.read_only_launch = true;
+        let report = ProgramStatus {
+            state: crate::terminal::State::Working,
+            app: Some("agy".to_owned()),
+            kind: None,
+            title: None,
+            message: None,
+            progress: None,
+            subtasks: 0,
+            job: None,
+        };
+
+        tab.see_agent(
+            None,
+            Some(&report),
+            &agy_scan::Look::Conversation("ro-a1".to_owned()),
+        );
+        assert!(!tab.read_only_launch);
+        assert!(tab.read_only);
+        assert!(tab.is_agy_read_only("ro-a1"));
+
+        tab.see_agent(None, Some(&report), &agy_scan::Look::Fresh);
+        assert!(!tab.read_only);
+        assert!(tab.is_agy_read_only("ro-a1"));
+
+        tab.see_agent(
+            None,
+            Some(&report),
+            &agy_scan::Look::Conversation("hand-a2".to_owned()),
+        );
+        assert!(!tab.read_only);
+        assert!(!tab.is_agy_read_only("hand-a2"));
+        assert!(tab.is_agy_read_only("ro-a1"));
     }
 
     #[test]

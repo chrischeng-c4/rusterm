@@ -335,6 +335,7 @@ fn add_tab_here(
         &open.binding,
     )?;
     tab.read_only = open.read_only;
+    tab.read_only_launch = open.read_only;
     let number = tab.live.ok_or("failed to assign session id")?;
     let folder = tab.folder.clone();
     let path = tab.path.as_ref().map(|p| p.to_string_lossy().into_owned());
