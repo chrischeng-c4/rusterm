@@ -987,3 +987,132 @@ fn unreadable_ancestor_name_remembers_pass_while_idle_and_keeps_saved_id() {
 
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn repeated_empty_args_on_claude_ancestor_retries_once_then_remembers_and_recovers() {
+    let home = scratch("idle-empty-args-attach");
+    let sessions_dir = home.join(".claude/sessions");
+    fs::write(
+        sessions_dir.join("111.json"),
+        r#"{"sessionId":"bg-a","kind":"bg","jobId":"aaaa","startedAt":9}"#,
+    )
+    .unwrap();
+    fs::write(
+        sessions_dir.join("302.json"),
+        r#"{"sessionId":"inner","startedAt":200}"#,
+    )
+    .unwrap();
+    fs::write(home.join(".claude/projects/-p/bg-a.jsonl"), "{}").unwrap();
+
+    let args_readable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let args_flag = Arc::clone(&args_readable);
+    let shells_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let shells_count = Arc::clone(&shells_calls);
+
+    let mut scanner = Scanner::new(
+        Arc::new(move || {
+            shells_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(HashMap::from([(
+                1,
+                Shell {
+                    pid: 300,
+                    ended: false,
+                },
+            )]))
+        }),
+        Arc::new(|| vec![(300, 1), (301, 300), (302, 301), (111, 1)]),
+    );
+    scanner.set_dir(sessions_dir.clone());
+    scanner.set_names(Arc::new(|pid| match pid {
+        300 => Some(b"zsh".to_vec()),
+        301 => Some(b"claude".to_vec()),
+        _ => None,
+    }));
+    scanner.set_args(Arc::new(move |pid| {
+        if pid == 301 && args_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            vec![
+                "/x/bin/claude".to_owned(),
+                "attach".to_owned(),
+                "aaaa".to_owned(),
+            ]
+        } else {
+            Vec::new()
+        }
+    }));
+    scanner.rewalk = Duration::from_millis(1);
+    let prev = super::tests::info("sess-prev", None);
+    let s = super::tests::slot(Some(prev.clone()));
+    scanner.register(1, Arc::clone(&s));
+
+    // Pass 1: empty args on `claude` ancestor 301 -> transient Unknown, keeps saved id.
+    assert!(scanner.scan().is_empty());
+    assert_eq!(super::tests::value(&s), Some(prev.clone()));
+    assert_eq!(shells_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(scanner.walks(), 1);
+
+    // Pass 2: one early retry still sees empty args -> still keeps saved id.
+    assert!(scanner.periodic().is_empty());
+    assert_eq!(super::tests::value(&s), Some(prev.clone()));
+    assert_eq!(shells_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(scanner.walks(), 2);
+
+    // Idle window with args still empty: MUST remember the unchanged failure and stop polling.
+    std::thread::sleep(Duration::from_millis(5));
+    for _ in 0..3 {
+        assert!(scanner.periodic().is_empty());
+        assert_eq!(super::tests::value(&s), Some(prev.clone()));
+    }
+    assert_eq!(
+        shells_calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "idle window must not re-read rustermd after one early retry"
+    );
+    assert_eq!(
+        scanner.walks(),
+        2,
+        "idle window must not re-walk processes after one early retry"
+    );
+
+    // Recovery 1: when a session file changes and args are readable again, periodic() recovers.
+    args_readable.store(true, std::sync::atomic::Ordering::SeqCst);
+    fs::write(
+        sessions_dir.join("999.json"),
+        r#"{"sessionId":"other","kind":"bg","jobId":"zzzz","startedAt":1}"#,
+    )
+    .unwrap();
+    assert_eq!(scanner.periodic(), vec![1]);
+    assert_eq!(
+        super::tests::value(&s).map(|i| i.id),
+        Some("bg-a".to_owned()),
+        "must recover attached job once args are readable and a session file changes"
+    );
+    assert_eq!(shells_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(scanner.walks(), 3);
+
+    // Recovery 2: repeat empty args -> 1 retry -> remembered -> wake after rewalk recovers too.
+    args_readable.store(false, std::sync::atomic::Ordering::SeqCst);
+    *s.lock().unwrap() = Some(prev.clone());
+    fs::remove_file(sessions_dir.join("999.json")).unwrap();
+    assert!(scanner.periodic().is_empty());
+    assert_eq!(shells_calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert!(scanner.periodic().is_empty());
+    assert_eq!(shells_calls.load(std::sync::atomic::Ordering::SeqCst), 5);
+    std::thread::sleep(Duration::from_millis(5));
+    assert!(scanner.periodic().is_empty());
+    assert_eq!(
+        shells_calls.load(std::sync::atomic::Ordering::SeqCst),
+        5,
+        "second empty-args sequence must also stop polling after one retry"
+    );
+    args_readable.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(scanner.scan(), vec![1]);
+    assert_eq!(
+        super::tests::value(&s).map(|i| i.id),
+        Some("bg-a".to_owned()),
+        "wake after rewalk must recover attached job once args are readable"
+    );
+    assert_eq!(shells_calls.load(std::sync::atomic::Ordering::SeqCst), 6);
+
+    let _ = fs::remove_dir_all(&home);
+}

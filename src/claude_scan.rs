@@ -173,6 +173,8 @@ pub(crate) enum ScanOutcome {
 
 #[cfg(test)]
 type Names = Arc<dyn Fn(u32) -> Option<Vec<u8>> + Send + Sync>;
+#[cfg(test)]
+type Args = Arc<dyn Fn(u32) -> Vec<String> + Send + Sync>;
 
 /// The tabs to look at, and the walk that serves them.
 pub(crate) struct Scanner {
@@ -185,6 +187,8 @@ pub(crate) struct Scanner {
     starts: Starts,
     #[cfg(test)]
     names: Mutex<Names>,
+    #[cfg(test)]
+    args: Mutex<Args>,
     walks: AtomicUsize,
     #[cfg(test)]
     pass_threads: Mutex<Vec<std::thread::ThreadId>>,
@@ -210,6 +214,8 @@ impl Scanner {
             starts: claude_session::starts(),
             #[cfg(test)]
             names: Mutex::new(Arc::new(claude_session::process_name)),
+            #[cfg(test)]
+            args: Mutex::new(Arc::new(claude_session::process_args)),
             walks: AtomicUsize::new(0),
             #[cfg(test)]
             pass_threads: Mutex::default(),
@@ -228,6 +234,11 @@ impl Scanner {
     #[cfg(test)]
     pub(crate) fn set_names(&self, names: Names) {
         *self.names.lock().unwrap_or_else(PoisonError::into_inner) = names;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_args(&self, args: Args) {
+        *self.args.lock().unwrap_or_else(PoisonError::into_inner) = args;
     }
 
     /// Adds a tab of the default profile. The scanner forgets it once its slot
@@ -506,11 +517,12 @@ impl Scanner {
             #[cfg(test)]
             let found = {
                 let names = Arc::clone(&self.names.lock().unwrap_or_else(PoisonError::into_inner));
+                let args = Arc::clone(&self.args.lock().unwrap_or_else(PoisonError::into_inner));
                 claude_session::detect_trees_for_scan_with_names(
                     &pids,
                     &folder,
                     children,
-                    claude_session::process_args,
+                    |pid| args(pid),
                     |pid| names(pid),
                     &mut state.transcripts,
                 )?
