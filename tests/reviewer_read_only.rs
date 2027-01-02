@@ -1622,7 +1622,10 @@ fn read_only_version_check_accepts_same_major_and_refuses_older_other_major_or_u
 
     // Claude Code: >= 2.1.358, < 3.
     for ok in ["2.1.358 (Claude Code)", "2.1.359", "2.2.0", "2.99.9-rc.1"] {
-        assert!(check_read_only_version(AgentKind::Claude, ok).is_ok(), "{ok}");
+        assert!(
+            check_read_only_version(AgentKind::Claude, ok).is_ok(),
+            "{ok}"
+        );
     }
     for bad in ["2.1.357", "2.0.0", "3.0.0", "1.99.9", "claude unknown", ""] {
         let err = check_read_only_version(AgentKind::Claude, bad).unwrap_err();
@@ -1634,7 +1637,10 @@ fn read_only_version_check_accepts_same_major_and_refuses_older_other_major_or_u
 
     // Codex: >= 0.180.0, < 1.
     for ok in ["codex-cli 0.180.0", "codex-cli 0.180.1", "0.250.0"] {
-        assert!(check_read_only_version(AgentKind::Codex, ok).is_ok(), "{ok}");
+        assert!(
+            check_read_only_version(AgentKind::Codex, ok).is_ok(),
+            "{ok}"
+        );
     }
     for bad in ["codex-cli 0.179.9", "codex-cli 1.0.0", "codex dev", ""] {
         let err = check_read_only_version(AgentKind::Codex, bad).unwrap_err();
@@ -1706,7 +1712,10 @@ fn read_only_version_check_accepts_same_major_and_refuses_older_other_major_or_u
         "stderr={}",
         String::from_utf8_lossy(&out_ok.stderr)
     );
-    assert_eq!(serde_json::from_slice::<Value>(&out_ok.stdout).unwrap()["read_only"], true);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out_ok.stdout).unwrap()["read_only"],
+        true
+    );
 
     // Older Codex on wt new refuses before worktree/branch/tab.
     let w_codex = World::new();
@@ -1734,7 +1743,12 @@ fn read_only_version_check_accepts_same_major_and_refuses_older_other_major_or_u
     );
     assert_ne!(out_codex.status.code(), Some(0));
     assert!(!app_codex.methods().iter().any(|m| m == "tab.open"));
-    assert!(!w_codex.repo.parent().unwrap().join("old-codex-rev").exists());
+    assert!(!w_codex
+        .repo
+        .parent()
+        .unwrap()
+        .join("old-codex-rev")
+        .exists());
 }
 
 #[test]
