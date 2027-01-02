@@ -103,7 +103,9 @@ fn open_window(
         let clipboard = Clipboard::memory();
         let wake = move || wake.wake();
         match (file.clone(), control.clone()) {
-            (file, Some(sock)) => rusterm::live_app_with_control(wake, launch, clipboard, file, sock),
+            (file, Some(sock)) => {
+                rusterm::live_app_with_control(wake, launch, clipboard, file, sock)
+            }
             (Some(file), None) => rusterm::live_app_at(wake, launch, clipboard, file),
             (None, None) => rusterm::live_app(wake, launch, clipboard),
         }
@@ -119,11 +121,7 @@ fn has(h: &Harness, id: &str) -> bool {
 fn bounds(h: &Harness, id: &str) -> Rect {
     let dom = h.runtime().dom();
     let node = dom.by_id(id).unwrap_or_else(|| panic!("no node {id}"));
-    h.runtime()
-        .computed()
-        .expect("layout")
-        .nodes[node.index()]
-        .bounds
+    h.runtime().computed().expect("layout").nodes[node.index()].bounds
 }
 
 fn center(r: Rect) -> (f32, f32) {
@@ -318,7 +316,12 @@ fn ensure_inspector_open(h: &mut Harness) {
 fn drag_down_and_up_reorders_without_changing_until_release_and_saves_once() {
     let scratch = Scratch::new("drag");
     let file = scratch.path().join("workspaces.json");
-    let mut h = open_window(WIDE, &format!("{AGENT_REPORT}; exec cat"), Some(file.clone()), None);
+    let mut h = open_window(
+        WIDE,
+        &format!("{AGENT_REPORT}; exec cat"),
+        Some(file.clone()),
+        None,
+    );
     ensure_inspector_open(&mut h);
     wait_for(&mut h, "processes section", |h| {
         has(h, "inspector-section-processes")
@@ -346,7 +349,10 @@ fn drag_down_and_up_reorders_without_changing_until_release_and_saves_once() {
         card_order(&h),
         vec!["overview", "processes", "questions", "messages"]
     );
-    assert!(has(&h, "inspector-drop-line"), "blue insertion line missing");
+    assert!(
+        has(&h, "inspector-drop-line"),
+        "blue insertion line missing"
+    );
     assert_eq!(
         std::fs::read(&file).unwrap_or_default(),
         after_fold_bytes,
@@ -364,7 +370,11 @@ fn drag_down_and_up_reorders_without_changing_until_release_and_saves_once() {
 
     // Drag Overview down to the end.
     let msg_b = bounds(&h, "inspector-card-questions");
-    drag_grip(&mut h, "inspector-grip-overview", msg_b.y + msg_b.height + 12.);
+    drag_grip(
+        &mut h,
+        "inspector-grip-overview",
+        msg_b.y + msg_b.height + 12.,
+    );
     assert_eq!(
         card_order(&h),
         vec!["messages", "processes", "questions", "overview"]
@@ -398,7 +408,12 @@ fn tap_on_grip_does_nothing_and_header_press_still_folds() {
 fn release_at_old_place_writes_nothing() {
     let scratch = Scratch::new("same-place");
     let file = scratch.path().join("workspaces.json");
-    let mut h = open_window(WIDE, &format!("{AGENT_REPORT}; exec cat"), Some(file.clone()), None);
+    let mut h = open_window(
+        WIDE,
+        &format!("{AGENT_REPORT}; exec cat"),
+        Some(file.clone()),
+        None,
+    );
     ensure_inspector_open(&mut h);
     wait_for(&mut h, "processes section", |h| {
         has(h, "inspector-section-processes")
@@ -417,7 +432,11 @@ fn release_at_old_place_writes_nothing() {
 
     // Drag Messages slightly and release in its own slot.
     let msg_b = bounds(&h, "inspector-card-messages");
-    drag_grip(&mut h, "inspector-grip-messages", msg_b.y + msg_b.height / 2.);
+    drag_grip(
+        &mut h,
+        "inspector-grip-messages",
+        msg_b.y + msg_b.height / 2.,
+    );
     std::thread::sleep(Duration::from_millis(500));
     h.draw();
     assert_eq!(std::fs::read(&file).unwrap(), before_bytes);
@@ -480,7 +499,13 @@ fn drag_cancelled_by_escape_tab_switch_close_and_arriving_question() {
     let _ = ask.kill();
     let _ = ask.wait();
 
-    // 3. Closing Inspector cancels drag.
+    // 3. Closing Inspector cancels drag (dismiss cancellation notice left by killed ask).
+    wait_for(&mut h, "notice or question gone", |h| {
+        has(h, "ask-notice-dismiss") || !has(h, "inspector-section-questions-badge")
+    });
+    if has(&h, "ask-notice-dismiss") {
+        press(&mut h, "ask-notice-dismiss");
+    }
     wait_for(&mut h, "question gone", |h| {
         !has(h, "inspector-section-questions-badge")
     });
@@ -550,20 +575,14 @@ fn option_arrow_keys_keep_focus_persist_across_tabs_and_restart_and_ignore_other
         card_order(&h),
         vec!["overview", "processes", "messages", "questions"]
     );
-    assert_eq!(
-        focused_id(&h),
-        Some("inspector-section-messages")
-    );
+    assert_eq!(focused_id(&h), Some("inspector-section-messages"));
 
     key(&mut h, Key::ArrowUp, alt());
     assert_eq!(
         card_order(&h),
         vec!["overview", "messages", "processes", "questions"]
     );
-    assert_eq!(
-        focused_id(&h),
-        Some("inspector-section-messages")
-    );
+    assert_eq!(focused_id(&h), Some("inspector-section-messages"));
 
     // Another tab (shell tab: Processes and Questions are hidden) shows the same order.
     rpc(&mut h, &sock, "tab.open", json!({ "cwd": "/tmp" }));
@@ -599,10 +618,7 @@ fn narrow_overlay_reorders_sections_with_option_arrows() {
         card_order(&h),
         vec!["overview", "processes", "messages", "questions"]
     );
-    assert_eq!(
-        focused_id(&h),
-        Some("inspector-section-messages")
-    );
+    assert_eq!(focused_id(&h), Some("inspector-section-messages"));
 }
 
 #[test]
@@ -611,7 +627,8 @@ fn inspector_order_pictures() {
     use std::sync::Arc;
     use surface_wgpu::Renderer;
 
-    let dir = PathBuf::from(std::env::var_os("RUSTERM_TEST_PICTURES").expect("RUSTERM_TEST_PICTURES"));
+    let dir =
+        PathBuf::from(std::env::var_os("RUSTERM_TEST_PICTURES").expect("RUSTERM_TEST_PICTURES"));
     std::fs::create_dir_all(&dir).unwrap();
     let scratch = Scratch::new("pics");
 
@@ -674,14 +691,24 @@ fn inspector_order_pictures() {
         });
         press(&mut h, "inspector-section-overview");
 
-        save(&mut renderer, &mut h, size, &format!("539-order-rest-{label}.bmp"));
+        save(
+            &mut renderer,
+            &mut h,
+            size,
+            &format!("539-order-rest-{label}.bmp"),
+        );
 
         // During a drag (Messages lifted, blue line between Overview and Processes).
         let (sx, sy) = center(bounds(&h, "inspector-grip-messages"));
         let proc_b = bounds(&h, "inspector-card-processes");
         pointer_event(&mut h, sx, sy, DragStep::Down);
         pointer_event(&mut h, sx, proc_b.y + 4., DragStep::Move);
-        save(&mut renderer, &mut h, size, &format!("539-order-drag-{label}.bmp"));
+        save(
+            &mut renderer,
+            &mut h,
+            size,
+            &format!("539-order-drag-{label}.bmp"),
+        );
         key(&mut h, Key::Escape, Modifiers::default());
 
         // With a waiting question at the top (no grip on Questions).
@@ -696,7 +723,12 @@ fn inspector_order_pictures() {
         wait_for(&mut h, "pinned question", |h| {
             has(h, "inspector-section-questions-badge")
         });
-        save(&mut renderer, &mut h, size, &format!("539-order-question-{label}.bmp"));
+        save(
+            &mut renderer,
+            &mut h,
+            size,
+            &format!("539-order-question-{label}.bmp"),
+        );
         let _ = ask.kill();
         let _ = ask.wait();
         drop(h);

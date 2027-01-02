@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread;
@@ -1240,11 +1241,22 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
         PinnedCardLayout::Natural
     };
     let cached_procs = process_page::tab_processes(session, ui);
+    let active_drag = app.active_section_drag(session);
+    let movable: Vec<process_page::InspectorSection> = order
+        .iter()
+        .copied()
+        .filter(|s| !(pinned && *s == process_page::InspectorSection::Questions))
+        .collect();
+    let movable_ids: Rc<[String]> = movable
+        .iter()
+        .map(|s| format!("inspector-card-{}", s.id()))
+        .collect();
 
-    let mut cards = Vec::with_capacity(order.len());
-    for section in order {
+    let mut cards = Vec::with_capacity(order.len() + 1);
+    for &section in &order {
         let open = app.section_open(session, section);
         let is_pinned_q = section == process_page::InspectorSection::Questions && pinned_q_open;
+        let dragging = active_drag.is_some_and(|d| d.section == section);
         let (grow, min_height, explicit_height, body_min) = if is_pinned_q {
             match pinned_layout {
                 PinnedCardLayout::Natural => (false, 0., None, None),
@@ -1297,6 +1309,9 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
                 open,
                 waiting,
                 pinned,
+                dragging,
+                drag_session: app.section_drag_session.clone(),
+                movable_ids: Rc::clone(&movable_ids),
                 grow,
                 min_height,
                 explicit_height,
@@ -1306,6 +1321,30 @@ pub(crate) fn panel(app: &Rusterm, session: &Session, state: Shared, ui: &Ui) ->
             state,
             ui,
         ));
+    }
+
+    if let Some(drag) = active_drag {
+        if let Some(pos) = movable.iter().position(|s| *s == drag.section) {
+            if drag.target_slot != pos
+                && drag.target_slot != pos + 1
+                && drag.target_slot <= movable.len()
+            {
+                let offset = usize::from(
+                    pinned && order.first() == Some(&process_page::InspectorSection::Questions),
+                );
+                let insert_at = (offset + drag.target_slot).min(cards.len());
+                let drop_line = View::new(
+                    Node::new(Role::Group, "").id("inspector-drop-line").styled(
+                        Style::row()
+                            .height(Length::Px(process_page::DROP_LINE_HEIGHT))
+                            .radius(1.5)
+                            .background(PRIMARY)
+                            .shrink(0.),
+                    ),
+                );
+                cards.insert(insert_at, drop_line);
+            }
+        }
     }
 
     let pad = Edges {
