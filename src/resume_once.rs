@@ -782,6 +782,36 @@ impl Rusterm {
                         self.typed.reserve(&end, &wait.tab_id)
                     };
                     if !used && new.is_some() {
+                        let read_only_settings = if tab.read_only {
+                            let data_dir = crate::restart_window::data_dir();
+                            let socket = crate::control::default_socket_path();
+                            crate::roles::resolve_claude_read_only_settings(
+                                true,
+                                tab.path.as_deref(),
+                                data_dir.as_deref(),
+                                &socket,
+                            )
+                        } else {
+                            Ok(None)
+                        };
+                        let Ok(read_only_settings) = read_only_settings else {
+                            tab.starting = None;
+                            if new == Some(true) {
+                                self.typed.release(&end);
+                            }
+                            say_kept(tab, &saved);
+                            keep(tab, &saved);
+                            self.note(
+                                &wait.tab_id,
+                                &saved,
+                                State::Unknown {
+                                    end: Some(end.clone()),
+                                },
+                                &wait.binding,
+                            );
+                            self.note_went_on(&wait.tab_id, &end);
+                            continue;
+                        };
                         // The holder of the terminal looks once more whether
                         // the user typed, right before it types.
                         let effort = crate::effort::of(&tab.efforts, &[&end, &saved]);
@@ -789,7 +819,12 @@ impl Rusterm {
                         if let Some(effort) = effort {
                             tab.efforts.insert(end.clone(), effort.to_owned());
                         }
-                        let line = Self::resume_command(&wait.binding, &end, effort);
+                        let line = Self::resume_command(
+                            &wait.binding,
+                            &end,
+                            effort,
+                            read_only_settings.as_deref(),
+                        );
                         let (seq, tx) = (wait.input_seq, self.resume_tx.clone());
                         let told = Told::default();
                         let telling = Telling {

@@ -2918,8 +2918,17 @@ impl Rusterm {
         rusterm
     }
 
-    fn resume_command(binding: &Binding, id: &str, effort: Option<&str>) -> String {
-        let line = format!("{} --resume {id}", binding.auth_source.claude_command());
+    fn resume_command(
+        binding: &Binding,
+        id: &str,
+        effort: Option<&str>,
+        read_only_settings: Option<&Path>,
+    ) -> String {
+        let mut line = format!("{} --resume {id}", binding.auth_source.claude_command());
+        if let Some(settings_file) = read_only_settings {
+            line.push(' ');
+            line.push_str(&roles::claude_read_only_resume_args(settings_file));
+        }
         format!("{}\r", effort::with(line, effort))
     }
 

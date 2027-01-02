@@ -83,10 +83,8 @@ pub(crate) fn resume_line(id: &str) -> Option<String> {
 /// safe (#515, Rules 6 and 8).
 pub(crate) fn read_only_resume_line(id: &str, settings_file: &std::path::Path) -> Option<String> {
     let base = resume_line(id)?;
-    let quoted = crate::roles::shell_quote_single(&settings_file.to_string_lossy());
-    Some(format!(
-        "{base} --permission-mode dontAsk --tools Read,Glob,Grep,Bash --settings {quoted}"
-    ))
+    let flags = crate::roles::claude_read_only_resume_args(settings_file);
+    Some(format!("{base} {flags}"))
 }
 
 /// The ids of the Claude Code sessions that other tabs than `tab_id` hold, in
@@ -189,21 +187,19 @@ impl Click {
         if !resume_once::bring(&mut guard, &self.places, &self.binding, &free) {
             return Err(guard.unknown(&self.id));
         }
-        let line = if self.read_only {
-            let folder = self
-                .folder
-                .as_deref()
-                .ok_or_else(|| guard.unknown(&self.id))?;
-            let data_dir =
-                crate::restart_window::data_dir().ok_or_else(|| guard.unknown(&self.id))?;
-            let socket = crate::control::default_socket_path();
-            let settings_file =
-                crate::roles::write_claude_read_only_settings_file(&data_dir, folder, &socket)
-                    .map_err(|_| guard.unknown(&self.id))?;
-            read_only_resume_line(&free.end, &settings_file)
-                .ok_or_else(|| guard.unknown(&self.id))?
-        } else {
-            resume_line(&free.end).ok_or_else(|| guard.unknown(&self.id))?
+        let data_dir = crate::restart_window::data_dir();
+        let socket = crate::control::default_socket_path();
+        let read_only_settings = crate::roles::resolve_claude_read_only_settings(
+            self.read_only,
+            self.folder.as_deref(),
+            data_dir.as_deref(),
+            &socket,
+        )
+        .map_err(|_| guard.unknown(&self.id))?;
+        let line = match read_only_settings {
+            Some(settings_file) => read_only_resume_line(&free.end, &settings_file)
+                .ok_or_else(|| guard.unknown(&self.id))?,
+            None => resume_line(&free.end).ok_or_else(|| guard.unknown(&self.id))?,
         };
         let effort = crate::effort::of(&self.efforts, &[&free.end, &self.id]);
         let line = crate::effort::with(line, effort);

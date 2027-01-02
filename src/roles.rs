@@ -979,6 +979,33 @@ pub fn shell_quote_single(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', r"'\''"))
 }
 
+/// Returns the Claude Code read-only resume flags referencing `settings_file`
+/// (`--permission-mode dontAsk --tools Read,Glob,Grep,Bash --settings '<file>'`).
+/// Used by both automatic restart (`src/resume_once.rs`) and manual resume
+/// (`src/start_claude.rs`) so they cannot drift apart (#515, Rules 6 and 8).
+pub fn claude_read_only_resume_args(settings_file: &std::path::Path) -> String {
+    let quoted = shell_quote_single(&settings_file.to_string_lossy());
+    format!("--permission-mode dontAsk --tools Read,Glob,Grep,Bash --settings {quoted}")
+}
+
+/// Resolves the `--settings` file path for resuming a Claude Code tab.
+/// When `read_only` is `false`, returns `Ok(None)`. When `read_only` is `true`,
+/// fails closed if `folder` or `data_dir` is missing or the file cannot be
+/// written so a read-only tab is never resumed with write access (#515, Rule 6).
+pub fn resolve_claude_read_only_settings(
+    read_only: bool,
+    folder: Option<&std::path::Path>,
+    data_dir: Option<&std::path::Path>,
+    control_socket: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, String> {
+    if !read_only {
+        return Ok(None);
+    }
+    let folder = folder.ok_or("read-only tab has no working folder for denyWrite")?;
+    let data_dir = data_dir.ok_or("no channel data folder for read-only settings file")?;
+    write_claude_read_only_settings_file(data_dir, folder, control_socket).map(Some)
+}
+
 /// Writes the Claude Code read-only `--settings` JSON into the channel's data
 /// folder (`<data_dir>/read-only/<hash>.json`, mode `0600`) so a resumed tab's
 /// typed line stays short and safe without touching user or agent settings
