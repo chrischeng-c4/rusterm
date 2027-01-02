@@ -144,6 +144,7 @@ pub(crate) use {group, verb};
 pub struct Request {
     pub name: String,
     pub workspace: Option<String>,
+    pub workspace_from_env: bool,
     pub branch: Option<String>,
     pub base: Option<String>,
     pub role: Option<String>,
@@ -692,6 +693,20 @@ fn workspace(listed: &Value, asked: Option<&str>) -> Result<Workspace, String> {
         Some(asked) => all
             .iter()
             .position(|w| w["name"] == asked)
+            .or_else(|| {
+                let key = crate::unique_names::compare_key(asked);
+                let hits: Vec<usize> = all
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| {
+                        w["name"]
+                            .as_str()
+                            .is_some_and(|n| crate::unique_names::compare_key(n) == key)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                (hits.len() == 1).then(|| hits[0])
+            })
             .or_else(|| asked.parse().ok().filter(|index| *index < all.len())),
     };
     let entry = found.map(|i| &all[i]).ok_or_else(|| match asked {
@@ -1019,8 +1034,9 @@ pub(crate) fn start(
     env: &Env,
     patience: &mut Patience,
 ) -> Result<Started, Failed> {
-    // Without `--role`, refuse `--writable` immediately and keep exact `origin/main` check order.
-    let checked = if request.role.is_none() {
+    // Without `--role`, refuse `--writable` immediately and keep exact `origin/main` check order:
+    // agent -> worktree name -> branch -> base -> agent_catalog -> session_name -> prompt -> caller -> git check-ref-format.
+    let (checked, caller_id) = if request.role.is_none() {
         if request.writable {
             return Err("--writable can only be used with --role reviewer.".into());
         }
@@ -1053,6 +1069,7 @@ pub(crate) fn start(
         if let Some(prompt) = &prompt {
             check_prompt(agent, prompt)?;
         }
+        let caller_id = crate::caller_identity(&env.socket)?.filter(|_| request.workspace_from_env);
         let valid = Command::new("git")
             .args(["check-ref-format", &format!("refs/heads/{branch}")])
             .status()
@@ -1060,17 +1077,20 @@ pub(crate) fn start(
         if !valid.success() {
             return Err(format!("{branch:?} is not a valid branch name.").into());
         }
-        Checked {
-            agent,
-            model: request.model.clone(),
-            effort: request.effort.clone(),
-            role: None,
-            read_only: None,
-            pinned_profile_id: None,
-            branch: branch.to_owned(),
-            prompt,
-            warnings: validation.warnings,
-        }
+        (
+            Checked {
+                agent,
+                model: request.model.clone(),
+                effort: request.effort.clone(),
+                role: None,
+                read_only: None,
+                pinned_profile_id: None,
+                branch: branch.to_owned(),
+                prompt,
+                warnings: validation.warnings,
+            },
+            caller_id,
+        )
     } else {
         // With `--role`, run offline checks before `profile.current`, `git`, or any mutating RPC.
         discover::validate_worktree_name(&request.name)?;
@@ -1095,6 +1115,7 @@ pub(crate) fn start(
             request.prompt.as_deref(),
             request.prompt_file.as_deref(),
         )?;
+        let caller_id = crate::caller_identity(&env.socket)?.filter(|_| request.workspace_from_env);
         let selection = resolve_selection(
             request.role.as_deref(),
             request.agent.as_deref(),
@@ -1103,7 +1124,7 @@ pub(crate) fn start(
             env,
             patience,
         )?;
-        check(request, selection, prompt, &env.catalog)?
+        (check(request, selection, prompt, &env.catalog)?, caller_id)
     };
     let pin = |mut params: Value| {
         if let Some(id) = &checked.pinned_profile_id {
@@ -1111,8 +1132,53 @@ pub(crate) fn start(
         }
         params
     };
-    let workspaces = ask(&env.socket, "workspace.list", pin(json!({})), patience)?;
-    let workspace = workspace(&workspaces, request.workspace.as_deref())?;
+    let from_caller = caller_id.is_some();
+    let workspace = if let Some((sid, _)) = caller_id {
+        // Ask the window once so workspace name, folder and layout come from
+        // the same atomic read. Never parse the returned name as an index.
+        let listed = ask(
+            &env.socket,
+            "workspace.list",
+            pin(json!({ "workspace_from_env": true })),
+            patience,
+        )
+        .map_err(|failed| {
+            failed.explained(|why| format!("cannot verify calling tab #{sid} workspace: {why}"))
+        })?;
+        let entry = listed
+            .get("caller_workspace")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| {
+                format!(
+                    "cannot verify calling tab #{sid} workspace: window did not return caller_workspace"
+                )
+            })?;
+        let name = entry["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!("cannot verify calling tab #{sid} workspace: missing workspace name")
+            })?
+            .to_owned();
+        let folder = entry["folder"]
+            .as_str()
+            .ok_or_else(|| format!("workspace {name:?} has no folder"))?;
+        let layout = entry["worktree_layout"]
+            .as_str()
+            .map(discover::WorktreeLayout::parse)
+            .transpose()?
+            .unwrap_or(discover::WorktreeLayout::Grouped);
+        Workspace {
+            selector: json!(name),
+            name,
+            folder: fs::canonicalize(folder)
+                .map_err(|err| format!("folder {folder} is not accessible: {err}"))?,
+            layout,
+        }
+    } else {
+        let workspaces = ask(&env.socket, "workspace.list", pin(json!({})), patience)?;
+        workspace(&workspaces, request.workspace.as_deref())?
+    };
     let repo = repository(&env.cwd, &workspace, &request.name)?;
     let in_repo = |why: String| format!("{why}\nRepository: {}", repo.display());
 
@@ -1167,6 +1233,9 @@ pub(crate) fn start(
             json!({"workspace": workspace.selector, "cwd": worktree, "cmd": line,
             "session_name": session_name}),
         );
+        if from_caller {
+            params["workspace_from_env"] = json!(true);
+        }
         if request.background {
             params["focus"] = json!(false);
         }
@@ -1516,6 +1585,7 @@ pub struct TabOpenRequest {
     pub writable: bool,
     pub agent: Option<String>,
     pub workspace: Option<Value>,
+    pub workspace_from_env: bool,
     pub auth_source: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -1655,7 +1725,8 @@ pub(crate) fn start_in_folder(
     }
     // Without `--role`, keep exact `origin/main` order and require `--agent`
     // (never auto-default to `claude`).
-    let (selection, prompt, warnings, local_cwd, read_only) = if request.role.is_none() {
+    let (selection, prompt, warnings, local_cwd, read_only, from_caller) = if request.role.is_none()
+    {
         if request.writable {
             return Err("--writable can only be used with --role reviewer.".into());
         }
@@ -1694,8 +1765,20 @@ pub(crate) fn start_in_folder(
         if let Some(prompt) = &prompt {
             check_prompt(agent, prompt)?;
         }
+        let from_caller = if request.workspace_from_env {
+            crate::caller_identity(&env.socket)?.is_some()
+        } else {
+            false
+        };
         let local_cwd = validate_and_resolve_tab_cwd(&request.cwd)?;
-        (selection, prompt, validation.warnings, local_cwd, None)
+        (
+            selection,
+            prompt,
+            validation.warnings,
+            local_cwd,
+            None,
+            from_caller,
+        )
     } else {
         if request.writable
             && request.role.as_deref() != Some(crate::roles::AgentRole::Reviewer.as_str())
@@ -1711,6 +1794,11 @@ pub(crate) fn start_in_folder(
             request.prompt.as_deref(),
             request.prompt_file.as_deref(),
         )?;
+        let from_caller = if request.workspace_from_env {
+            crate::caller_identity(&env.socket)?.is_some()
+        } else {
+            false
+        };
         // Resolve cwd ONCE before querying `profile.current` so a symlink flipped
         // while waiting cannot redirect the launch to another folder.
         let local_cwd = validate_and_resolve_tab_cwd(&request.cwd)?;
@@ -1730,7 +1818,14 @@ pub(crate) fn start_in_folder(
             &env.catalog,
             local_cwd.as_deref(),
         )?;
-        (selection, prompt, warnings, local_cwd, read_only)
+        (
+            selection,
+            prompt,
+            warnings,
+            local_cwd,
+            read_only,
+            from_caller,
+        )
     };
     let agent = selection.agent;
     let args = agent.build_args(
@@ -1763,6 +1858,9 @@ pub(crate) fn start_in_folder(
     }
     if let Some(ws) = &request.workspace {
         params.insert("workspace".into(), ws.clone());
+    }
+    if from_caller {
+        params.insert("workspace_from_env".into(), json!(true));
     }
     match &local_cwd {
         Some(dir) => params.insert("cwd".into(), json!(dir)),

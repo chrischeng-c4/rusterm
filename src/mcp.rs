@@ -261,7 +261,10 @@ fn new_work(params: &Map<String, Value>, socket: &Path) -> Value {
         };
         let mut request = crate::new_work::request_from_tool(args)?;
         if request.workspace.is_none() {
-            request.workspace = crate::cli::env_default_workspace();
+            if let Some(ws) = crate::cli::env_default_workspace() {
+                request.workspace = Some(ws);
+                request.workspace_from_env = true;
+            }
         }
         let mut env = crate::new_work::Env::current()?;
         env.socket = socket.to_owned();
@@ -281,8 +284,10 @@ fn open_agent_tab(args: &Map<String, Value>, socket: &Path) -> Value {
     let done = (|| -> Result<_, Failed> {
         let mut request = crate::new_work::tab_open_from_tool(args)?;
         if request.workspace.is_none() {
-            request.workspace =
-                crate::cli::env_default_workspace().map(|ws| crate::cli::workspace_param(&ws));
+            if let Some(ws) = crate::cli::env_default_workspace() {
+                request.workspace = Some(crate::cli::workspace_param(&ws));
+                request.workspace_from_env = true;
+            }
         }
         let mut env = crate::new_work::Env::current()?;
         env.socket = socket.to_owned();

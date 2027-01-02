@@ -1315,12 +1315,13 @@ fn tab_list_and_reuse_existing_start_unstarted_restored_tab() {
         )
         .is_ok());
 
-    // `workspace.create` without `name` derives name from folder basename.
+    // `workspace.create` without `name` derives a free name from folder basename
+    // (`cold-ws` was just cleared to `ws0`, so the second gets `ws0-2`).
     let unnamed = win.rpc_ok(
         "workspace.create",
         json!({ "folder": ws0.to_string_lossy() }),
     );
-    assert_eq!(unnamed["name"], "ws0");
+    assert_eq!(unnamed["name"], "ws0-2");
 
     // Pin/unpin toggles (`pinned: null`), pinned-zone move errors, and out-of-range index errors.
     let wp = win.rpc_ok("workspace.pin", json!({ "workspace": 0 }));
@@ -1405,6 +1406,16 @@ fn tab_list_and_reuse_existing_start_unstarted_restored_tab() {
 }
 
 fn start_tty(win: &ControlWindow, cwd: &Path, caller: u64, script: &str) -> std::process::Child {
+    start_tty_in(win, cwd, caller, "default", script)
+}
+
+fn start_tty_in(
+    win: &ControlWindow,
+    cwd: &Path,
+    caller: u64,
+    profile: &str,
+    script: &str,
+) -> std::process::Child {
     use std::process::Stdio;
     assert!(
         rusterm::cli::parse_command(&["rusterm".into(), "tty".into(), "--help".into()], None)
@@ -1416,6 +1427,7 @@ fn start_tty(win: &ControlWindow, cwd: &Path, caller: u64, script: &str) -> std:
         .env("PATH", "/usr/bin:/bin")
         .env("RUSTERM_SOCKET", &win.socket)
         .env("RUSTERM_SESSION_ID", caller.to_string())
+        .env("RUSTERM_PROFILE_ID", profile)
         .args([
             "tty",
             "--",
@@ -1981,7 +1993,13 @@ esac
     );
     // A caller that disconnects during a sign-in still cancels its terminal.
     let parent = two.as_u64().unwrap();
-    let mut child = start_tty(&w, root.path(), parent, "touch tty-ready; read x");
+    let mut child = start_tty_in(
+        &w,
+        root.path(),
+        parent,
+        id.as_str().unwrap(),
+        "touch tty-ready; read x",
+    );
     let tty = wait_for_tty(&mut w, &root.path().join("tty-ready"));
     click(&mut w, "profile-menu-button");
     click(&mut w, "profile-manage");
@@ -2419,8 +2437,17 @@ fn a_new_workspace_takes_its_name_and_layout_from_a_folder_named_main() {
                 json!({ "folder": folder }),
             ),
         ];
-        for (way, ws) in ["rpc", "background", "cli", "mcp"].iter().zip(made) {
-            assert_eq!(ws["name"], name, "{way}: {folder}");
+        for (i, (way, ws)) in ["rpc", "background", "cli", "mcp"]
+            .iter()
+            .zip(made)
+            .enumerate()
+        {
+            let expected = if i == 0 {
+                name.to_owned()
+            } else {
+                format!("{name}-{}", i + 1)
+            };
+            assert_eq!(ws["name"], expected, "{way}: {folder}");
             assert_eq!(ws["worktree_layout"], layout, "{way}: {folder}");
         }
     }
@@ -2456,7 +2483,7 @@ fn a_link_gives_the_name_of_the_folder_that_it_leads_to() {
         "workspace.update",
         json!({ "workspace": "kept", "name": " ", "auto_nudge": "off" }),
     );
-    assert_eq!(cleared["name"], "shop");
+    assert_eq!(cleared["name"], "shop-2");
     assert_eq!(cleared["index"], 0);
     assert_eq!(cleared["auto_nudge"], "off");
     assert_eq!(cleared["folder"], link.to_str().unwrap());
@@ -2483,25 +2510,31 @@ fn a_given_name_or_layout_wins_over_a_folder_named_main() {
     );
     assert_eq!(cleared["name"], "shop");
 
-    for ws in [
-        cli(
-            &mut win,
-            &[
-                "rusterm",
-                "ws",
-                "create",
-                folder,
-                "--worktree-layout",
-                "grouped",
-            ],
+    for (ws, expected) in [
+        (
+            cli(
+                &mut win,
+                &[
+                    "rusterm",
+                    "ws",
+                    "create",
+                    folder,
+                    "--worktree-layout",
+                    "grouped",
+                ],
+            ),
+            "shop-2",
         ),
-        mcp_tool(
-            &mut win,
-            "rusterm_create_workspace",
-            json!({ "folder": folder, "worktree_layout": "grouped" }),
+        (
+            mcp_tool(
+                &mut win,
+                "rusterm_create_workspace",
+                json!({ "folder": folder, "worktree_layout": "grouped" }),
+            ),
+            "shop-3",
         ),
     ] {
-        assert_eq!(ws["name"], "shop");
+        assert_eq!(ws["name"], expected);
         assert_eq!(ws["worktree_layout"], "grouped");
         // Neither a cleared name nor a new folder changes a layout.
         let updated = win.rpc_ok(

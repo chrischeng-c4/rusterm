@@ -338,7 +338,9 @@ impl Rusterm {
             let mut tab = Session::new(folder, None, Program::Shell, Status::Idle);
             tab.path = src.folder.clone();
             tab.auth_source = self.profile.source;
-            let mut ws = Workspace::new(&src.name, vec![tab]);
+            let taken = crate::unique_names::taken_workspaces(self, self.profile_index, None);
+            let name = crate::unique_names::decide_workspace_auto(&taken, &src.name);
+            let mut ws = Workspace::new(&name, vec![tab]);
             ws.folder = src.folder.clone();
             ws.pinned = src.pinned;
             ws.tab_sort = src.tab_sort;

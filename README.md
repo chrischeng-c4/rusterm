@@ -178,8 +178,8 @@ rusterm tab open --worktree wt-probe --branch feat/probe --base main
   - `Browse…` 按鈕開啟原生 macOS Finder 資料夾選擇器（預設從 `$HOME/repos` 或 `$HOME` 開啟）。
   - 開啟時若欄位為空，會立即列出 `$HOME` 下的子資料夾供快速點選（跳過 `Desktop`、`Documents`、`Downloads`、`Library`、`Movies`、`Music`、`Pictures` 等受 TCC 保護目錄的內容偵測）。
   - Folder 欄支援 `~` 展開、即時過濾（不分大小寫，最多 50 筆）、`git` 標記（含 worktree），並可用 `↑` / `↓` 選擇列、`Tab` 補完。
-  - Name 預設跟隨資料夾名稱，手動編輯後固定；清空則恢復使用資料夾名稱。所有列舉與驗證皆在背景 thread 執行。
-- **Workspace settings（鉛筆按鈕）**：可同時修改現有 workspace 的 `Folder` 與 `Name`（不影響執行中的分頁，新分頁與 `⌘⌥T` 探索會套用新路徑；對應 RPC `workspace.update`）。
+  - Name 預設跟隨資料夾名稱（若撞名則自動補 `-2`、`-3`…），手動編輯後固定；清空則恢復使用資料夾名稱。所有 profile 共用唯一名稱（不分大小寫與隱形字元，且不可含 `:`），見 [docs/pane-names.md](docs/pane-names.md#workspace-names)。所有列舉與驗證皆在背景 thread 執行。
+- **Workspace settings（鉛筆按鈕）**：可同時修改現有 workspace 的 `Folder` 與 `Name`（不影響執行中的分頁，新分頁與 `⌘⌥T` 探索會套用新路徑；對應 RPC `workspace.update`）。名稱重複、含 `:` 或超過長度上限時，對話框保留輸入並停用 **Save**，不修改任何欄位。
 - **釘選（Pin）與排序**：
   - Workspace 與分頁皆採嚴格分區不變量 `[Pinned: 0..pinned_count] | [Unpinned: pinned_count..len]`：Pinned 區永遠維持手動順序且防止誤關；Unpinned 區可選 `Manual`、`Status`（`Failed > Waiting > Running > Done > Idle`）、`Name`（自然數排序，如 `qa-5` < `qa-9` < `qa-10` < `qa-111`）或 `Recent`（依最近活動排序）。
   - 側欄頂部排序按鈕（`#workspace-sort`）切換 Workspace 排序，右鍵點選 Workspace 列可 Pin／Unpin、開啟設定、區內上移／下移或關閉；頂部列上下箭頭或 `⌘⇧↑` / `⌘⇧↓` 可在所屬分區內調整 Workspace 順序（移動 Unpinned 項目時自動切回 `Manual`）。

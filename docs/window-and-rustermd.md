@@ -684,3 +684,7 @@ Each thing is done 100 times, with a picture drawn to a texture for up to 40 of 
 - **What took longer than a frame was the wait for a screen** of the large size: about 16 to 20 ms in the median for a change of tab, a change of workspace and a key. With the shorter form of a screen (#335) it was 3 to 7 ms.
 - So nothing in the window was changed for this.
 - `rustermd` tells a status at most once in 100 ms. The measurement leaves that much time between two changes: a change that is taken back within it wakes nobody.
+
+## First-start workspace name repair (#561)
+
+On startup, both paths (`Rusterm::reattach_from_daemon` when `rustermd` already holds live sessions, and `Rusterm::restored` / `first_start` otherwise) finish building the full window state first. Before `sort_out_saved_tabs` and `start_shown` launch any shell, the window calls `unique_names::apply_first_start_repair` so duplicate or colon workspace names across all profiles are repaired once with a backup copy and `names-changed.json` (mode `0600`). See [pane-names.md](pane-names.md#first-start-repair-and-names-changedjson) for the crash-recovery steps and file format.
