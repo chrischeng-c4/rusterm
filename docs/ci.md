@@ -37,7 +37,7 @@ On `main` a run that has started goes on to its end. Only one run waits behind i
 
 ## How the tests run
 
-A part builds all its targets first (`cargo test --no-run`) and then runs several test files at the same time, each with its own `cargo test --test <name>` (#487). The runner has three cores:
+A part builds all its targets once (`cargo test --no-run --message-format=json-render-diagnostics`) and then runs the built test programs directly at the same time (#487), each with its own package folder, `CARGO_*` variables, `CARGO_BIN_EXE_*` (for integration tests) and on macOS `DYLD_FALLBACK_LIBRARY_PATH`. It does not call `cargo test` per target (#324): on macOS, `cargo test` removes and replaces the built binary even when nothing is rebuilt, so another test running at the same time can get "No such file or directory" when spawning it. Only the doc tests of part 1 still call `cargo test --doc`, after every other target of part 1 has finished. The runner has three cores:
 
 - One **heavy** file at a time: the files in `heavy` of the script. They use the processor or the disk, and beside each other they get slower, not faster (measured on the runner: `bundle_rush` took 61 s alone and 162 s among three others).
 - Beside it two other files, which mostly wait (`RUSTERM_TEST_JOBS`).

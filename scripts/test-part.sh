@@ -4,9 +4,11 @@
 # Usage: test-part.sh [--list] 1|2
 #   --list  Print what the part runs, one target on each line, and run nothing.
 #
-# The part builds its targets first and then runs several test files at the same
-# time (#487): most tests only wait. Each file is still one program, started by
-# cargo, so what a lock inside a file keeps apart stays apart.
+# The part builds its targets once and then runs the built test programs at the
+# same time (#487), without calling cargo per target (#324): on macOS, cargo
+# removes and replaces the built binary even when nothing is rebuilt, so another
+# test running at the same time can get ENOENT when spawning it. Each file is
+# still one program, so what a lock inside a file keeps apart stays apart.
 # Beside one heavy file run RUSTERM_TEST_JOBS others, by default 2.
 set -euo pipefail
 
@@ -18,8 +20,28 @@ if [[ "${1:-}" == "--one" ]]; then
     file="$logs/${target// /_}"
     status=0
     SECONDS=0
-    # shellcheck disable=SC2086 # "--test NAME" is two arguments.
-    cargo test --workspace --locked --no-fail-fast $target >"$file.log" 2>&1 || status=$?
+    python3 -I -c '
+import json, os, subprocess, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    plan = json.load(f)
+target = sys.argv[2]
+exes = plan["executables"]
+if not exes:
+    print(f"missing built executable for {target}", file=sys.stderr)
+    sys.exit(1)
+env = os.environ.copy()
+env.update(plan["env"])
+status = 0
+for exe in exes:
+    print(f"     Running {target} ({exe})", flush=True)
+    rc = subprocess.run([exe], cwd=plan["cwd"], env=env).returncode
+    if rc < 0:
+        rc = 128 - rc
+    if status == 0 and rc != 0:
+        status = rc
+sys.exit(status)
+' "$file.run" "$target" >"$file.log" 2>&1 || status=$?
     echo "$status" >"$file.status"
     echo "$SECONDS" >"$file.seconds"
     until mkdir "$logs/printing" 2>/dev/null; do sleep 0.1; done
@@ -89,14 +111,149 @@ for target in "${targets[@]}"; do
     fi
 done
 
-SECONDS=0
-# One build for all, so that the runs below only wait for tests.
-# shellcheck disable=SC2068 # "--test NAME" is two arguments.
-cargo test --workspace --locked --no-run ${targets[@]}
-build=$SECONDS
-
 logs="$(mktemp -d "${TMPDIR:-/tmp}/test-part.XXXXXX")"
 trap 'rm -rf "$logs"' EXIT
+
+SECONDS=0
+# One build for all, so that nothing calls cargo while the tests run (#324).
+# shellcheck disable=SC2068 # "--test NAME" is two arguments.
+cargo test --workspace --locked --no-run --message-format=json-render-diagnostics ${targets[@]} >"$logs/build.jsonl"
+build=$SECONDS
+
+cargo_bin="$(command -v cargo)"
+cargo metadata --no-deps --offline --format-version 1 >"$logs/metadata.json"
+rustc_sysroot="$(rustc --print sysroot)"
+rustc_host="$(rustc -vV | sed -n 's/^host: //p')"
+
+python3 -I - "$logs" "$cargo_bin" "$rustc_sysroot" "$rustc_host" "${targets[@]}" <<'PY'
+import json, os, sys
+
+logs, cargo_bin, sysroot, host = sys.argv[1:5]
+targets = sys.argv[5:]
+
+with open(os.path.join(logs, "metadata.json"), "r", encoding="utf-8") as f:
+    metadata = json.load(f)
+
+packages = {}
+for pkg in metadata["packages"]:
+    manifest = os.path.normpath(pkg["manifest_path"])
+    packages[manifest] = pkg
+
+bin_exes = {}
+profile_dirs = []
+matched = {t: [] for t in targets}
+
+def add_unique(items, value):
+    if value and value not in items:
+        items.append(value)
+
+with open(os.path.join(logs, "build.jsonl"), "r", encoding="utf-8") as f:
+    for line in f:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if msg.get("reason") != "compiler-artifact":
+            continue
+        exe = msg.get("executable")
+        if not exe:
+            continue
+        manifest = os.path.normpath(msg.get("manifest_path", ""))
+        if manifest not in packages:
+            continue
+        kind = msg.get("target", {}).get("kind", [])
+        name = msg.get("target", {}).get("name", "")
+        is_test = bool(msg.get("profile", {}).get("test", False))
+        if not is_test and "bin" in kind:
+            bin_exes.setdefault(manifest, {})[name] = exe
+            add_unique(profile_dirs, os.path.dirname(exe))
+        if not is_test:
+            continue
+        if "lib" in kind and "--lib" in matched:
+            add_unique(matched["--lib"], (manifest, exe))
+        if "bin" in kind and "--bins" in matched:
+            add_unique(matched["--bins"], (manifest, exe))
+        if "test" in kind:
+            key = f"--test {name}"
+            if key in matched:
+                add_unique(matched[key], (manifest, exe))
+
+def pkg_env(pkg, manifest):
+    version = pkg.get("version") or ""
+    core, _, pre = version.split("+", 1)[0].partition("-")
+    nums = (core.split(".") + ["", "", ""])[:3]
+    return {
+        "CARGO": cargo_bin,
+        "CARGO_MANIFEST_DIR": os.path.dirname(manifest),
+        "CARGO_MANIFEST_PATH": manifest,
+        "CARGO_PKG_AUTHORS": ":".join(pkg.get("authors") or []),
+        "CARGO_PKG_DESCRIPTION": pkg.get("description") or "",
+        "CARGO_PKG_HOMEPAGE": pkg.get("homepage") or "",
+        "CARGO_PKG_LICENSE": pkg.get("license") or "",
+        "CARGO_PKG_LICENSE_FILE": pkg.get("license_file") or "",
+        "CARGO_PKG_NAME": pkg.get("name") or "",
+        "CARGO_PKG_README": pkg.get("readme") or "",
+        "CARGO_PKG_REPOSITORY": pkg.get("repository") or "",
+        "CARGO_PKG_RUST_VERSION": pkg.get("rust_version") or "",
+        "CARGO_PKG_VERSION": version,
+        "CARGO_PKG_VERSION_MAJOR": nums[0],
+        "CARGO_PKG_VERSION_MINOR": nums[1],
+        "CARGO_PKG_VERSION_PATCH": nums[2],
+        "CARGO_PKG_VERSION_PRE": pre,
+    }
+
+def dylib_fallback(exes):
+    dirs = []
+    for d in profile_dirs:
+        add_unique(dirs, d)
+    for exe in exes:
+        deps_dir = os.path.dirname(exe)
+        add_unique(dirs, os.path.dirname(deps_dir))
+        add_unique(dirs, deps_dir)
+    if sysroot and host:
+        add_unique(dirs, os.path.join(sysroot, "lib", "rustlib", host, "lib"))
+    if sysroot:
+        add_unique(dirs, os.path.join(sysroot, "lib"))
+    existing = os.environ.get("DYLD_FALLBACK_LIBRARY_PATH")
+    if existing:
+        for d in existing.split(":"):
+            add_unique(dirs, d)
+    else:
+        home = os.environ.get("HOME", "")
+        if home:
+            add_unique(dirs, os.path.join(home, "lib"))
+        add_unique(dirs, "/usr/local/lib")
+        add_unique(dirs, "/usr/lib")
+    return ":".join(dirs)
+
+missing = []
+for target in targets:
+    entries = matched[target]
+    if not entries:
+        missing.append(target)
+        continue
+    manifest = entries[0][0]
+    exes = [exe for _, exe in entries]
+    pkg = packages[manifest]
+    env = pkg_env(pkg, manifest)
+    if target.startswith("--test "):
+        for name, exe in bin_exes.get(manifest, {}).items():
+            env[f"CARGO_BIN_EXE_{name}"] = exe
+    if sys.platform == "darwin":
+        env["DYLD_FALLBACK_LIBRARY_PATH"] = dylib_fallback(exes)
+    plan_path = os.path.join(logs, target.replace(" ", "_") + ".run")
+    with open(plan_path, "w", encoding="utf-8") as f:
+        json.dump({"cwd": os.path.dirname(manifest), "env": env, "executables": exes}, f)
+
+if missing:
+    for target in missing:
+        print(f"missing built executable for {target}", file=sys.stderr)
+    sys.exit(1)
+PY
+
 script="scripts/test-part.sh"
 # The heavy ones in a row of their own, beside the others.
 (
