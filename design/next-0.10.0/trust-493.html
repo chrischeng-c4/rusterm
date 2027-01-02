@@ -248,7 +248,7 @@
     <div class="review-title">
       <h1>#493 共用資料夾信任：一個代理信任過，三個都信任</h1>
       <span class="rev-pill">Rusterm 0.10.0 設計稿</span>
-      <span class="rev-pill amber">第 3 版 · 已核准 2027-01-02</span>
+      <span class="rev-pill amber">第 4 版 · 已核准 2027-01-02</span>
     </div>
     <div class="review-controls">
       <div class="ctrl-group" role="group" aria-label="對話框高度"><span class="ctrl-label">高度</span>
@@ -257,8 +257,8 @@
         <button class="rev-btn" data-profile="custom">自訂 Profile</button><button class="rev-btn" data-profile="default">Default</button><button class="rev-btn" data-profile="only">Default（只有一個 Profile）</button></div>
     </div>
   </div>
-  <div class="state-tabs"><span class="ctrl-label">開關</span><button class="rev-btn" data-state="off">關閉（預設）</button><button class="rev-btn" data-state="turn-on">打開前的說明</button><button class="rev-btn" data-state="on">已打開</button><button class="rev-btn" data-state="turn-off">關閉前的說明</button></div>
-  <div class="state-tabs"><span class="ctrl-label">專案清單</span><button class="rev-btn" data-state="projects">一般</button><button class="rev-btn" data-state="stop">停止共用</button><button class="rev-btn" data-state="not-shared">沒有共用的</button><button class="rev-btn" data-state="problem">寫不進去</button><button class="rev-btn" data-state="empty">沒有專案</button></div>
+  <div class="state-tabs"><span class="ctrl-label">開關</span><button class="rev-btn" data-state="off">關閉（預設）</button><button class="rev-btn" data-state="turn-on">打開前的說明</button><button class="rev-btn" data-state="on">已打開</button><button class="rev-btn" data-state="on-running">已打開，Claude Code 執行中</button><button class="rev-btn" data-state="turn-off">關閉前的說明</button><button class="rev-btn" data-state="off-running">已關閉，Claude Code 執行中</button></div>
+  <div class="state-tabs"><span class="ctrl-label">專案清單</span><button class="rev-btn" data-state="projects">一般</button><button class="rev-btn" data-state="stop">停止共用</button><button class="rev-btn" data-state="stop-running">已停止，Claude Code 執行中</button><button class="rev-btn" data-state="not-shared">沒有共用的</button><button class="rev-btn" data-state="problem">寫不進去</button><button class="rev-btn" data-state="empty">沒有專案</button></div>
   <div class="state-summary" id="state-summary"></div>
 </div>
 
@@ -339,10 +339,16 @@
     "not-shared": ["沒有共用的專案", "某個代理的設定沒有清楚寫著信任這個專案、你自己停止共用，或資料夾換成另一個專案時，都不共用，每個代理照舊自己問。Rusterm 看不出你是否按過「不」，所以只寫「Not trusted in …」，三個代理都用同一句。完全沒有紀錄的代理不算。要共用必須由你按「Share」。"],
     "problem": ["寫不進代理的設定", "不重試、不猜格式。那個代理照舊自己問，其他代理不受影響。"],
     "empty": ["還沒有信任過的專案", "清單是空的。第一次仍然由代理自己問，Rusterm 不會代答。"],
-    "turn-off": ["關閉前的說明", "關閉時一併拿掉 Rusterm 加的項目，你自己給的不動。"]
+    "turn-off": ["關閉前的說明", "關閉時一併拿掉 Rusterm 加的項目，你自己給的不動。"],
+    "on-running": ["已打開，Claude Code 執行中", "Claude Code 執行時，Rusterm 不寫它的設定檔，以免蓋掉它剛寫的內容。下方那一句說明它還會自己問。Codex 和 agy 不受影響。"],
+    "off-running": ["已關閉，Claude Code 執行中", "Codex 的項目已經拿掉。Claude Code 的那一筆等它沒有執行時才拿掉。"],
+    "stop-running": ["已停止共用一個專案，Claude Code 執行中", "同一句話顯示在清單下方。這個專案在 Claude Code 的那一筆，等它沒有執行時才拿掉。"]
   };
   const CALM = { kind: "calm", text: "Defaults for new tabs. Any agent can take any role." };
   const SAVED = { kind: "", text: "Applies to new tabs only." };
+  // While Claude Code runs, Rusterm does not write its settings.
+  const STILL_ASKS = { kind: "", text: "Claude Code is running and still asks. Rusterm tries again later." };
+  const LATER = { kind: "", text: "Claude Code is running. Its entry is taken back later." };
   const WORDS = { signed_in: "Signed in", signed_out: "Not signed in", missing_cli: "Program not found", not_known: "Not known", checking: "Checking…" };
   const COLOR = { signed_in: "done", signed_out: "waiting", missing_cli: "error", not_known: "waiting", checking: "busy" };
   const LOWER = { not_known: "sign-in not known", checking: "checking…", signed_out: "not signed in", missing_cli: "program not found" };
@@ -351,8 +357,8 @@
 
   function applyPreset(view) {
     Object.assign(state, {
-      view, tty: null, menu: null, banner: false, confirm: null, trust: !["off", "turn-on"].includes(view), sheet: { "turn-on": "on", "turn-off": "off", projects: "list", stop: "list", "not-shared": "list", problem: "list", empty: "list" }[view] || "", stopping: view === "stop" ? "checkout" : "", projects: PROJECTS(view),
-      ask: "inherit", source: "oauth", note: CALM,
+      view, tty: null, menu: null, banner: false, confirm: null, trust: !["off", "turn-on", "off-running"].includes(view), sheet: { "turn-on": "on", "turn-off": "off", projects: "list", stop: "list", "stop-running": "list", "not-shared": "list", problem: "list", empty: "list" }[view] || "", stopping: view === "stop" ? "checkout" : "", projects: PROJECTS(view),
+      ask: "inherit", source: "oauth", note: view === "on-running" ? STILL_ASKS : view === "off-running" ? LATER : CALM, listNote: view === "stop-running" ? LATER.text : "",
       auth: { claude: "signed_in", agy: "signed_in", codex: "signed_in" }, key: true,
       roles: {
         console: { agent: "claude", model: "opus", effort: "low" },
@@ -367,7 +373,7 @@
   // Made-up projects. by: what the user did, added: what Rusterm added to the settings of an agent.
   const PROJECTS = view => view === "empty" ? [] : [
     { name: "checkout", path: "~/code/checkout", by: "Claude Code", added: ["Codex"] },
-    { name: "docs", path: "~/code/docs", by: "agy", added: view === "problem" ? ["Claude Code"] : ["Claude Code", "Codex"], bad: view === "problem" ? "Codex" : "" },
+    { name: "docs", path: "~/code/docs", by: "agy", added: view === "problem" ? ["Claude Code"] : view === "on-running" ? ["Codex"] : ["Claude Code", "Codex"], bad: view === "problem" ? "Codex" : view === "on-running" ? "Claude Code" : "", off: view === "stop-running" ? "You stopped sharing it." : "" },
     ...(view === "not-shared" ? [
       { name: "shop", path: "~/code/shop", off: "Not trusted in Codex." },
       { name: "rush", path: "~/code/rush", off: "You stopped sharing it." },
@@ -444,7 +450,7 @@
     const on = shared(), off = state.projects.filter(p => p.off);
     return `<h2 class="dlg-title" id="dlg-title">Trusted projects</h2><div class="dlg-scroll">
       ${on.length ? head("SHARED", "Git projects, with all their worktrees") + on.map(project).join("") : off.length ? "" : para("No project is trusted yet. When you start an agent in a project for the first time, it asks you. Your answer then counts for all three.")}
-      ${off.length ? head("NOT SHARED", "") + off.map(project).join("") : ""}</div><div class="dlg-footer"><span class="dlg-note calm">Counts for tabs that start from now on.</span>${btn("Back", "sheet-no")}</div>`;
+      ${off.length ? head("NOT SHARED", "") + off.map(project).join("") : ""}</div><div class="dlg-footer"><span class="dlg-note ${state.listNote ? "" : "calm"}">${state.listNote || "Counts for tabs that start from now on."}</span>${btn("Back", "sheet-no")}</div>`;
   }
   const sheet = () => state.sheet === "on" ? sheetOn() : state.sheet === "off" ? sheetOff() : sheetList();
 
@@ -521,7 +527,7 @@
     else switch (d.act) {
       case "trust": if ((d.val === "on") !== state.trust) state.sheet = d.val; break;
       case "list": state.sheet = "list"; break;
-      case "sheet-no": state.sheet = ""; state.stopping = ""; break;
+      case "sheet-no": state.sheet = ""; state.listNote = ""; state.stopping = ""; break;
       case "sheet-on": state.trust = true; state.sheet = ""; state.note = { kind: "", text: "A trusted project now counts for all three agents." }; break;
       case "sheet-off": state.trust = false; state.sheet = ""; state.note = { kind: "", text: "Each agent asks by itself again." }; break;
       case "stop": state.stopping = d.p; break;
