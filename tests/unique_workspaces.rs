@@ -1855,6 +1855,236 @@ fn caller_workspace_from_env_without_caller_is_refused_for_msg_and_tabs() {
     );
 }
 
+fn control_methods_from_lib() -> std::collections::BTreeSet<String> {
+    let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
+        .expect("read src/lib.rs");
+    let mut found = std::collections::BTreeSet::new();
+    for fn_header in ["\nfn dispatch_control(", "\nfn answer_control("] {
+        let start = source
+            .find(fn_header)
+            .unwrap_or_else(|| panic!("missing {fn_header}"));
+        let body = &source[start..];
+        let end = body.find("\n}\n").expect("closing brace of function");
+        for line in body[..end].lines() {
+            let lhs = line.split_once("=>").map_or(line, |(lhs, _)| lhs);
+            let mut rest = lhs;
+            while let Some((_, after)) = rest.split_once('"') {
+                let Some((lit, tail)) = after.split_once('"') else {
+                    break;
+                };
+                if lit.contains('.')
+                    && lit
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c == '.' || c == '_')
+                {
+                    found.insert(lit.to_owned());
+                }
+                rest = tail;
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn every_control_method_refuses_env_flags_without_caller_before_acting() {
+    use std::collections::BTreeSet;
+
+    const CONTROL_METHODS: &[&str] = &[
+        "config.auto_nudge",
+        "msg.history",
+        "msg.next",
+        "msg.queue",
+        "msg.send",
+        "msg.withdraw",
+        "profile.current",
+        "profile.list",
+        "profile.roles",
+        "profile.select",
+        "tab.auto_nudge",
+        "tab.close",
+        "tab.closed",
+        "tab.focus",
+        "tab.list",
+        "tab.move",
+        "tab.open",
+        "tab.pin",
+        "tab.read",
+        "tab.rename",
+        "tab.reopen",
+        "tab.send",
+        "tab.sort",
+        "tab.status",
+        "tab.wait",
+        "workspace.create",
+        "workspace.discover",
+        "workspace.list",
+        "workspace.move",
+        "workspace.pin",
+        "workspace.select",
+        "workspace.sort",
+        "workspace.update",
+    ];
+    let expected: BTreeSet<String> = CONTROL_METHODS.iter().map(|s| (*s).to_owned()).collect();
+    let actual = control_methods_from_lib();
+    assert_eq!(
+        actual, expected,
+        "CONTROL_METHODS table must match every method in dispatch_control and answer_control"
+    );
+
+    const WORK_PROFILE: &str = "dddddddddddddddddddddddddddddddd";
+    const DEF_TAB: &str = "11111111-1111-4111-8111-111111111111";
+    const WORK_TAB: &str = "22222222-2222-4222-8222-222222222222";
+
+    let dir = Scratch::new("all-methods-no-caller");
+    let def_dir = dir.folder("def-dir");
+    let work_dir = dir.folder("work-dir");
+    let extra_dir = dir.folder("extra-dir");
+    let file = dir.0.join("workspaces.json");
+    let daemon_sock = PathBuf::from(format!("/tmp/rt-uw-all-{}.sock", std::process::id()));
+    let _ = fs::remove_file(&daemon_sock);
+
+    let saved = json!({
+        "version": 2,
+        "profile_index": 0,
+        "selected": 0,
+        "workspaces": [{
+            "name": "def-ws",
+            "folder": def_dir,
+            "selected": 0,
+            "tabs": [{ "tab_id": DEF_TAB, "folder": def_dir }]
+        }],
+        "inactive": [{
+            "profile": {
+                "id": WORK_PROFILE,
+                "name": "Work",
+                "source": "oauth",
+                "configured": true
+            },
+            "selected": 0,
+            "workspaces": [{
+                "name": "work-ws",
+                "folder": work_dir,
+                "selected": 0,
+                "tabs": [{ "tab_id": WORK_TAB, "folder": work_dir, "auth_source": "oauth" }]
+            }]
+        }]
+    });
+    fs::write(&file, saved.to_string()).unwrap();
+
+    let server = DaemonServer::start(&daemon_sock).unwrap();
+    let mut win = ControlWin::open_with_daemon("all-no-caller", Some(file), daemon_sock.clone());
+
+    // Wait for Default tab to be live; Work tab must stay unstarted.
+    let deadline = Instant::now() + PATIENCE;
+    let def_sid = loop {
+        win.harness.draw();
+        let st = win.rpc("tab.status", json!({ "session_id": DEF_TAB }));
+        if let Some(sid) = st["session_id"].as_u64() {
+            break sid;
+        }
+        assert!(Instant::now() < deadline, "Default tab never started: {st}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    win.rpc(
+        "tab.rename",
+        json!({ "session_id": DEF_TAB, "session_name": "def-tab" }),
+    );
+    let before_profile = win.rpc("profile.current", json!({}));
+    assert_eq!(before_profile["profile_id"], "default");
+    let before_ws = win.rpc("workspace.list", json!({}));
+    let before_tabs = win.rpc("tab.list", json!({}));
+    let before_work_ws = win.rpc("workspace.list", json!({ "profile_id": WORK_PROFILE }));
+    let before_work_tabs = win.rpc("tab.list", json!({ "profile_id": WORK_PROFILE }));
+    let before_def_history = win.rpc("msg.history", json!({ "session_id": DEF_TAB }));
+    let before_work_history = win.rpc("msg.history", json!({ "session_id": WORK_TAB }));
+    let before_daemon_sessions = DaemonClient::connect(&daemon_sock)
+        .unwrap()
+        .status()
+        .unwrap()
+        .sessions
+        .len();
+    assert_eq!(
+        before_work_tabs["tabs"][0]["session_id"],
+        Value::Null,
+        "Work tab must start unstarted: {before_work_tabs}"
+    );
+
+    for method in CONTROL_METHODS {
+        for flag in ["workspace_from_env", "caller_workspace_from_env"] {
+            let mut params = json!({
+                "session_id": WORK_TAB,
+                "target": WORK_TAB,
+                "to": "@all",
+                "profile": "Work",
+                "workspace": "work-ws",
+                "name": "mutated",
+                "session_name": "mutated",
+                "folder": extra_dir,
+                "message": "should not arrive",
+                "text": "should not arrive",
+                "mode": "on",
+                "enabled": true,
+            });
+            params[flag] = json!(true);
+            let err = win.rpc_raw(method, params).unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "missing caller identity for {flag}; cannot determine its current workspace"
+                ),
+                "method={method} flag={flag}"
+            );
+            // Check profile right away too so a later call cannot mask an earlier switch.
+            let current = win.rpc("profile.current", json!({}));
+            assert_eq!(
+                current["profile_id"], "default",
+                "method={method} flag={flag} switched profile to {current}"
+            );
+        }
+    }
+
+    assert_eq!(win.rpc("profile.current", json!({})), before_profile);
+    assert_eq!(win.rpc("workspace.list", json!({})), before_ws);
+    assert_eq!(win.rpc("tab.list", json!({})), before_tabs);
+    assert_eq!(
+        win.rpc("workspace.list", json!({ "profile_id": WORK_PROFILE })),
+        before_work_ws
+    );
+    assert_eq!(
+        win.rpc("tab.list", json!({ "profile_id": WORK_PROFILE })),
+        before_work_tabs
+    );
+    assert_eq!(
+        win.rpc("msg.history", json!({ "session_id": DEF_TAB })),
+        before_def_history
+    );
+    assert_eq!(
+        win.rpc("msg.history", json!({ "session_id": WORK_TAB })),
+        before_work_history
+    );
+    assert_eq!(
+        DaemonClient::connect(&daemon_sock)
+            .unwrap()
+            .status()
+            .unwrap()
+            .sessions
+            .len(),
+        before_daemon_sessions,
+        "no request to start the Work tab may be sent"
+    );
+    assert!(def_sid > 0);
+
+    // Cross-profile tab.focus without any *_from_env flag keeps working.
+    win.rpc("tab.focus", json!({ "session_id": WORK_TAB }));
+    let after_focus = win.rpc("profile.current", json!({}));
+    assert_eq!(after_focus["profile_id"], WORK_PROFILE, "{after_focus}");
+
+    drop(win);
+    server.state().shutdown();
+    let _ = fs::remove_file(&daemon_sock);
+}
+
 #[test]
 fn wt_new_with_explicit_workspace_checks_caller_identity_before_git() {
     let dir = Scratch::new("wt-explicit-ws-caller-before-git");
