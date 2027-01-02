@@ -87,16 +87,19 @@ fn sh(script: &str) -> SpawnOptions {
     options
 }
 
-fn open_window(
+fn open_window_with(
     size: (f32, f32),
-    script: &str,
     file: Option<PathBuf>,
     control: Option<PathBuf>,
+    script_for_tab: impl Fn(u64) -> String + Send + Sync + 'static,
 ) -> Harness {
-    let script = script.to_owned();
+    let next_tab = Arc::new(AtomicU64::new(0));
+    let script_for_tab = Arc::new(script_for_tab);
     let mut harness = Harness::open(size.0, size.1, move |wake| {
-        let script = script.clone();
+        let next_tab = Arc::clone(&next_tab);
+        let script_for_tab = Arc::clone(&script_for_tab);
         let launch = move || {
+            let script = script_for_tab(next_tab.fetch_add(1, Ordering::Relaxed));
             Ok(Launch {
                 options: sh(&script),
                 fallback: false,
@@ -114,6 +117,16 @@ fn open_window(
     });
     harness.draw();
     harness
+}
+
+fn open_window(
+    size: (f32, f32),
+    script: &str,
+    file: Option<PathBuf>,
+    control: Option<PathBuf>,
+) -> Harness {
+    let script = script.to_owned();
+    open_window_with(size, file, control, move |_| script.clone())
 }
 
 fn has(h: &Harness, id: &str) -> bool {
@@ -602,12 +615,16 @@ fn option_arrow_keys_keep_focus_persist_across_tabs_and_restart_and_ignore_other
     let scratch = Scratch::new("keys");
     let file = scratch.path().join("workspaces.json");
     let sock = socket_path("keys");
-    let mut h = open_window(
-        WIDE,
-        &format!("{AGENT_REPORT}; exec cat"),
-        Some(file.clone()),
-        Some(sock.clone()),
-    );
+    let shell_ready = scratch.path().join("shell-ready");
+    let agent_script = format!("{AGENT_REPORT}; exec cat");
+    let shell_script = format!("touch '{}'; exec cat", shell_ready.display());
+    let mut h = open_window_with(WIDE, Some(file.clone()), Some(sock.clone()), move |tab| {
+        if tab == 0 {
+            agent_script.clone()
+        } else {
+            shell_script.clone()
+        }
+    });
     ensure_inspector_open(&mut h);
     wait_for(&mut h, "processes section", |h| {
         has(h, "inspector-section-processes")
@@ -648,6 +665,7 @@ fn option_arrow_keys_keep_focus_persist_across_tabs_and_restart_and_ignore_other
     rpc(&mut h, &sock, "tab.open", json!({ "cwd": "/tmp" }));
     wait_for(&mut h, "second tab", |h| has(h, "session-1"));
     press(&mut h, "session-1");
+    wait_for(&mut h, "shell tab started", |_| shell_ready.exists());
     assert_eq!(card_order(&h), vec!["overview", "messages"]);
 
     wait_saved_order(&file, &["overview", "messages", "processes", "questions"]);
