@@ -4350,3 +4350,62 @@ fn review_564_3_retry_switching_between_draft_and_scrolled_up_does_not_write_dis
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn claude_empty_box_with_indented_row_is_empty_and_draft_with_menu_waits() {
+    let edge = "─".repeat(80);
+    let now = Instant::now();
+    let keys = LastKeys::default();
+    let check = |vt: &str| {
+        let mut screen = crate::terminal::snapshot_from_vt(80, 12, vt.as_bytes());
+        screen.bracketed_paste = true;
+        check_box_state(Program::Claude, &screen, &keys, now, now)
+    };
+
+    // Empty box with 4-space indented row beside it must be Empty in both modes
+    // (matching deliver.rs, which refuses a menu only beside a draft).
+    let full_indented_above = format!(
+        "\x1b[?1049h    indented row\r\n{edge}\r\n❯ \r\n{edge}\r\n  ⏵⏵ auto mode on\x1b[3;3H"
+    );
+    let inline_indented_below =
+        format!("  effort\r\n{edge}\r\n❯ \r\n{edge}\r\n    indented row\x1b[3;3H");
+    assert_eq!(
+        check(&full_indented_above),
+        (BoxCheck::Empty, None),
+        "fullscreen empty box with 4-space indented row above"
+    );
+    assert_eq!(
+        check(&inline_indented_below),
+        (BoxCheck::Empty, None),
+        "inline empty box with 4-space indented row below (no permission row)"
+    );
+
+    // Draft with an open menu still waits with the menu reason in both modes.
+    let full_draft_menu =
+        format!("\x1b[?1049h  ❯ /copy    Copy last\r\n{edge}\r\n❯ /co\r\n{edge}\r\n  on\x1b[3;6H");
+    let inline_draft_menu =
+        format!("  effort\r\n{edge}\r\n❯ /co\r\n{edge}\r\n  ❯ /copy    Copy last\x1b[3;6H");
+    assert_eq!(
+        check(&full_draft_menu),
+        (BoxCheck::HasDraft, Some(deliver::Why::Menu.queued_text())),
+        "fullscreen draft with menu"
+    );
+    assert_eq!(
+        check(&inline_draft_menu),
+        (BoxCheck::HasDraft, Some(deliver::Why::Menu.queued_text())),
+        "inline draft with menu"
+    );
+
+    // Empty box with a stashed draft stays blocked (safe side).
+    let full_empty_stashed = format!(
+        "\x1b[?1049h  draft stashed\r\n{edge}\r\n❯ \r\n{edge}\r\n  ⏵⏵ auto mode on\x1b[3;3H"
+    );
+    assert_eq!(
+        check(&full_empty_stashed),
+        (
+            BoxCheck::HasDraft,
+            Some(deliver::Why::HasDraft.queued_text())
+        ),
+        "empty box with stashed draft"
+    );
+}

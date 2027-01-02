@@ -362,7 +362,9 @@ pub(crate) fn check_box_state(
                 );
             }
             match input_box::read(screen) {
-                Some(found) if found.content == Content::Empty && !found.stashed && !found.menu => {
+                // Match deliver.rs: a menu blocks only beside a draft, never
+                // beside an empty, unstashed box.
+                Some(found) if found.content == Content::Empty && !found.stashed => {
                     (BoxCheck::Empty, None)
                 }
                 Some(found) if found.content == Content::Shell => (
