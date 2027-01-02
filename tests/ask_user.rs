@@ -4362,7 +4362,26 @@ fn review_top_tabs_edit_with_backup_cancel_lock_and_return_guard() {
     window.press("ask-cancel");
     window.shows("ask-row-2");
 
-    advance_clock(&clock, Duration::from_millis(220));
+    // Re-open Q1 and return via update so the 220ms boundary verifies the
+    // update guard itself (opening Q1 cleared the earlier update guard, and
+    // Cancel above armed a separate Cancel guard).
+    window.press("ask-tab-0");
+    window.shows("ask-cancel");
+    window.press("ask-option-1");
+    window.shows("ask-row-2");
+    for elapsed in [0u64, 219] {
+        if elapsed > 0 {
+            advance_clock(&clock, Duration::from_millis(elapsed));
+        }
+        stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
+        press_and_release_space(&mut window);
+        assert!(
+            window.has("ask-panel"),
+            "Returning to Review via update must guard against immediate Enter/Space (at {elapsed}ms)"
+        );
+    }
+
+    advance_clock(&clock, Duration::from_millis(1));
     stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
     let answer = window.answer_of(asked);
     assert_eq!(
@@ -5048,7 +5067,18 @@ fn cmd_j_back_to_ask_back_input_guards_stray_enter_for_220ms() {
             advance_clock(&clock, Duration::from_millis(elapsed));
         }
         stroke_key(&mut window, Key::Enter, None, Modifiers::default(), false);
-        let_pass(&mut window, Duration::from_millis(50));
+        window.harness.draw();
+        // Sending immediately sets `pending_send` and renders the panel with
+        // `without_interaction(None)` before the socket write or child exit finishes.
+        window
+            .harness
+            .runtime_mut()
+            .activate("ask-back-input")
+            .unwrap_or_else(|err| {
+                panic!(
+                    "stray Enter right after Cmd+J must leave ask-back-input interactive (at {elapsed}ms): {err:?}"
+                )
+            });
         assert!(
             window.has("ask-back-input"),
             "stray Enter right after Cmd+J must not send unfinished ask-back text (at {elapsed}ms)"
