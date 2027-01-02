@@ -32,6 +32,13 @@ pub(crate) fn line(id: &str) -> String {
     format!("agy --no-server --conversation {id}")
 }
 
+/// Returns the resume line for `id` when `read_only` is false. Because `agy`
+/// has no reliable read-only mode that can report (#515), a read-only `agy` tab
+/// returns `None` so it stays waiting instead of resuming with write access.
+pub(crate) fn line_for_mode(id: &str, read_only: bool) -> Option<String> {
+    (!read_only).then(|| line(id))
+}
+
 /// What the reservation of one conversation for one tab is kept under.
 pub(crate) fn key(id: &str) -> String {
     format!("agy:{id}")
@@ -180,5 +187,19 @@ impl Rusterm {
         let mut notice = Notice::new(id, state, &Default::default(), None);
         notice.agy = true;
         self.notices.insert(tab_id.to_owned(), notice);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::line_for_mode;
+
+    #[test]
+    fn read_only_agy_refuses_to_resume_writable() {
+        assert_eq!(
+            line_for_mode("conv-123", false).as_deref(),
+            Some("agy --no-server --conversation conv-123")
+        );
+        assert_eq!(line_for_mode("conv-123", true), None);
     }
 }

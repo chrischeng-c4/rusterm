@@ -306,3 +306,74 @@ fn a_reopened_tab_waits_for_what_a_shell_without_claude_holds() {
     });
     assert_eq!(back, (None, Some("x".to_owned())));
 }
+
+#[test]
+fn restart_resume_command_keeps_read_only_options_and_never_weakens_when_missing() {
+    let binding = Binding {
+        profile_id: crate::profiles::DEFAULT.to_owned(),
+        auth_source: crate::profiles::AuthSource::Native,
+    };
+    assert_eq!(
+        Rusterm::resume_command(&binding, "conv-1", None, None),
+        "claude --resume conv-1\r"
+    );
+    assert_eq!(
+        Rusterm::resume_command(&binding, "conv-1", Some("low"), None),
+        "claude --resume conv-1 --effort low\r"
+    );
+    let settings = std::path::Path::new("/tmp/ro/a'b.json");
+    assert_eq!(
+        Rusterm::resume_command(&binding, "conv-1", Some("low"), Some(settings)),
+        "claude --resume conv-1 --permission-mode dontAsk --tools Read,Glob,Grep,Bash --settings '/tmp/ro/a'\\''b.json' --effort low\r"
+    );
+
+    // Fail closed when read_only is true and folder or data_dir is missing.
+    let sock = std::path::Path::new("/tmp/ctl.sock");
+    let data = std::path::Path::new("/tmp/data");
+    let folder = std::path::Path::new("/tmp/wt");
+    assert_eq!(
+        crate::roles::resolve_claude_read_only_settings(false, None, None, sock).unwrap(),
+        None
+    );
+    assert!(crate::roles::resolve_claude_read_only_settings(true, None, Some(data), sock).is_err());
+    assert!(
+        crate::roles::resolve_claude_read_only_settings(true, Some(folder), None, sock).is_err()
+    );
+}
+
+#[test]
+fn read_only_claude_tab_without_folder_stays_waiting_instead_of_resuming_writable() {
+    let mut ro = tab("ro-tab", "conv-ro");
+    ro.read_only = true;
+    ro.path = None;
+    let shown = rusterm(vec![ro]);
+    let (_harness, state, sessions) = open(shown);
+    let mut wait = None;
+    state.1.update(|h| {
+        h.start_every_tab(&sessions);
+        wait = h.pending_resume.pop();
+    });
+    let wait = wait.expect("pending resume created");
+    let tab_id = wait.tab_id.clone();
+    let found = Found::Free {
+        saved: "conv-ro".to_owned(),
+        end: "conv-ro".to_owned(),
+        waiting: None,
+    };
+    state
+        .1
+        .update(|h| h.resume_confirmed(vec![(wait, found)], &sessions));
+    state.0.with(|h| {
+        let tab = &h.workspaces[0].sessions[0];
+        assert!(tab.starting.is_none(), "must clear starting");
+        assert_eq!(
+            tab.waiting_claude_session_id.as_deref(),
+            Some("conv-ro"),
+            "must keep conversation waiting instead of resuming writable"
+        );
+        assert!(
+            h.notices.contains_key(&tab_id),
+            "must record a waiting notice for {tab_id}"
+        );
+    });
+}

@@ -566,6 +566,11 @@ fn parse_new_work(args: &[String], default_ws: Option<&str>) -> Result<Command, 
                 i += 1;
                 continue;
             }
+            "--writable" if inline.is_none() => {
+                request.writable = true;
+                i += 1;
+                continue;
+            }
             "--json" if inline.is_none() => {
                 json = true;
                 i += 1;
@@ -1941,6 +1946,7 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
     let mut cmd: Option<String> = None;
     let mut name: Option<String> = None;
     let mut role: Option<String> = None;
+    let mut writable = false;
     let mut agent: Option<String> = None;
     let mut model: Option<String> = None;
     let mut effort: Option<String> = None;
@@ -1998,6 +2004,10 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
             }
             "--role" => {
                 role = Some(take_value(args, &mut i, "--role")?);
+            }
+            "--writable" => {
+                writable = true;
+                i += 1;
             }
             "--agent" => {
                 agent = Some(take_value(args, &mut i, "--agent")?);
@@ -2081,7 +2091,7 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
             }
             other => {
                 return Err(format!(
-                    "unexpected argument '{other}' for '{CLI} tab open'. Usage: {CLI} tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--role {}] [--agent claude|agy|codex] [--model <model>] [--effort <level>] [--prompt <text> | --prompt-file <file>] [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>] [--session-name <name>] [--reuse] [--bg] [--json]",
+                    "unexpected argument '{other}' for '{CLI} tab open'. Usage: {CLI} tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key] [--role {}] [--writable] [--agent claude|agy|codex] [--model <model>] [--effort <level>] [--prompt <text> | --prompt-file <file>] [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>] [--session-name <name>] [--reuse] [--bg] [--json]",
                     crate::roles::names_pipe()
                 ));
             }
@@ -2113,6 +2123,7 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
             request: crate::new_work::TabOpenRequest {
                 cwd,
                 role,
+                writable,
                 agent,
                 workspace: resolved_ws.map(|ws| workspace_param(&ws)),
                 workspace_from_env: ws_from_env,
@@ -2127,7 +2138,11 @@ fn parse_tab_open(args: &[String], default_ws: Option<&str>) -> Result<Command, 
             json: json_out,
         });
     }
-    if model.is_some() || effort.is_some() || prompt.is_some() || prompt_file.is_some() {
+    if model.is_some() || effort.is_some() || prompt.is_some() || prompt_file.is_some() || writable
+    {
+        if writable {
+            return Err("--writable can only be used with --role reviewer.".into());
+        }
         return Err(
             "--model, --effort, --prompt and --prompt-file require --agent or --role.".into(),
         );
@@ -3301,10 +3316,13 @@ fn format_profile_roles<W: Write>(result: &Value, out: &mut W) {
             let agent = entry["agent"].as_str().unwrap_or("?");
             let model = entry["model"].as_str().unwrap_or("-");
             let effort = entry["effort"].as_str().unwrap_or("-");
-            let ro = if entry["read_only"].as_bool() == Some(false) {
-                "  read_only: false"
-            } else {
-                ""
+            let ro = match entry["read_only"].as_bool() {
+                Some(true) => "  read_only: true".to_owned(),
+                Some(false) => match entry["read_only_reason"].as_str() {
+                    Some(reason) => format!("  read_only: false ({reason})"),
+                    None => "  read_only: false".to_owned(),
+                },
+                None => String::new(),
             };
             let _ = writeln!(
                 out,
@@ -3956,7 +3974,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "TAB COMMANDS:\n",
             concat!("  ", crate::names::cli!(), " tab list [--ws <ws>] [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key]\n"),
-            "                  [--role {roles}]\n",
+            "                  [--role {roles}] [--writable]\n",
             "                  [--agent claude|agy|codex] [--model <model>] [--effort <level>]\n",
             "                  [--prompt <text> | --prompt-file <file>]\n",
             "                  [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>]\n",
@@ -4048,7 +4066,7 @@ pub fn help_text(topic: HelpTopic) -> &'static str {
             "USAGE:\n",
             concat!("  ", crate::names::cli!(), " tab list [--ws <ws>] [--json]\n"),
             concat!("  ", crate::names::cli!(), " tab open [--ws <ws>] [--cwd <dir>] [--auth-source oauth|api_key]\n"),
-            "                  [--role {roles}]\n",
+            "                  [--role {roles}] [--writable]\n",
             "                  [--agent claude|agy|codex] [--model <model>] [--effort <level>]\n",
             "                  [--prompt <text> | --prompt-file <file>]\n",
             "                  [--worktree <name>] [--branch <br>] [--base <ref>] [--cmd <cmd>]\n",

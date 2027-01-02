@@ -23,7 +23,7 @@ flowchart LR
     Tabs -->|"ask-hook JSON-RPC"| Win
 ```
 
-The `ctl` and `pty` sockets are local Unix domain sockets with mode `0600`: clients check path metadata (no symlink, same user, must be a socket), and both sides check the peer user ID (`src/peer.rs`, `src/control.rs`, `src/daemon.rs`). Rush uses a separate `0700` runtime directory with a socket (`rpc.sock`) or a named pipe read and written as a file (`rpc.fifo`, mode `0600`), reached via `UnixStream::connect` without `peer::connect` (`src/rush_bridge.rs`).
+The `ctl` and `pty` sockets are local Unix domain sockets with mode `0600`: clients check path metadata (no symlink, same user, must be a socket), and both sides check the peer user ID (`src/peer.rs`, `src/control.rs`, `src/daemon.rs`). For tabs marked read-only (`--role reviewer`), `handle_control_request` runs a single guard (`CONTROL_METHODS_READ_ONLY_TABLE` in `src/roles.rs`) allowing reads, messages, and questions while refusing mutating and unknown methods before dispatch; until `#446`, this uses `params["_caller"]` and guards against mistakes rather than providing a security boundary ([profile-roles.md](profile-roles.md)). Rush uses a separate `0700` runtime directory with a socket (`rpc.sock`) or a named pipe read and written as a file (`rpc.fifo`, mode `0600`), reached via `UnixStream::connect` without `peer::connect` (`src/rush_bridge.rs`).
 
 Channel identity (`rusterm` or `rusterm-preview`) comes from the resolved executable filename (`src/lib.rs`). Default `ctl` and `pty` socket paths are `/tmp/<channel>-ctl-<uid>.sock` and `/tmp/<channel>-pty-<uid>.sock`; inherited default sockets from the other channel are ignored unless an explicit custom path is passed.
 

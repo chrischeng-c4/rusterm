@@ -707,6 +707,17 @@ impl Rusterm {
                 })
             };
             let taken = matches!(&found, Found::Free { end, .. } if elsewhere(end));
+            let ro_elsewhere = match &found {
+                Found::Free { saved, end, .. } => self
+                    .profiles
+                    .iter()
+                    .flat_map(|p| &p.workspaces)
+                    .flat_map(|w| &w.sessions)
+                    .any(|s| {
+                        s.read_only_sessions.contains(saved) || s.read_only_sessions.contains(end)
+                    }),
+                _ => false,
+            };
             let signed_in = self.is_signed_in(&wait.binding.profile_id);
             let Some(tab) = self
                 .profiles
@@ -782,6 +793,44 @@ impl Rusterm {
                         self.typed.reserve(&end, &wait.tab_id)
                     };
                     if !used && new.is_some() {
+                        let is_ro = ro_elsewhere
+                            || tab.is_claude_read_only(&saved)
+                            || tab.is_claude_read_only(&end);
+                        let read_only_settings = if is_ro {
+                            let data_dir = crate::restart_window::data_dir();
+                            let socket = crate::control::default_socket_path();
+                            crate::roles::resolve_claude_read_only_resume(
+                                true,
+                                tab.path.as_deref(),
+                                data_dir.as_deref(),
+                                &socket,
+                                Some(wait.binding.auth_source.as_str()),
+                            )
+                        } else {
+                            Ok(None)
+                        };
+                        if is_ro {
+                            tab.read_only_sessions.insert(end.clone());
+                            tab.read_only = true;
+                        }
+                        let Ok(read_only_settings) = read_only_settings else {
+                            tab.starting = None;
+                            if new == Some(true) {
+                                self.typed.release(&end);
+                            }
+                            say_kept(tab, &saved);
+                            keep(tab, &saved);
+                            self.note(
+                                &wait.tab_id,
+                                &saved,
+                                State::Unknown {
+                                    end: Some(end.clone()),
+                                },
+                                &wait.binding,
+                            );
+                            self.note_went_on(&wait.tab_id, &end);
+                            continue;
+                        };
                         // The holder of the terminal looks once more whether
                         // the user typed, right before it types.
                         let effort = crate::effort::of(&tab.efforts, &[&end, &saved]);
@@ -789,7 +838,12 @@ impl Rusterm {
                         if let Some(effort) = effort {
                             tab.efforts.insert(end.clone(), effort.to_owned());
                         }
-                        let line = Self::resume_command(&wait.binding, &end, effort);
+                        let line = Self::resume_command(
+                            &wait.binding,
+                            &end,
+                            effort,
+                            read_only_settings.as_deref(),
+                        );
                         let (seq, tx) = (wait.input_seq, self.resume_tx.clone());
                         let told = Told::default();
                         let telling = Telling {
@@ -914,9 +968,14 @@ impl Rusterm {
                 // Input since the check is seen by the terminal itself.
                 let used = live.exit().is_some() || live.claude_session().is_some();
                 let free = state == State::Free && !other && !used;
-                let new = free.then(|| taken.reserve(&key, &wait.tab_id)).flatten();
-                if new.is_some() {
-                    let line = format!("{}\r", crate::agy_resume::line(&id));
+                let agy_ro = tab.is_agy_read_only(&id);
+                let resume_cmd = crate::agy_resume::line_for_mode(&id, agy_ro);
+                let new = free
+                    .then_some(resume_cmd.as_ref())
+                    .flatten()
+                    .and_then(|_| taken.reserve(&key, &wait.tab_id));
+                if let (Some(_), Some(cmd)) = (new, resume_cmd) {
+                    let line = format!("{cmd}\r");
                     let slot = live.agy_slot();
                     let mut seen = slot.lock().unwrap_or_else(PoisonError::into_inner);
                     seen.typed(std::time::Instant::now());
@@ -940,6 +999,9 @@ impl Rusterm {
                 }
                 tab.starting = None;
                 let state = match state {
+                    State::Free if agy_ro => State::Unknown {
+                        end: Some(id.clone()),
+                    },
                     State::Free if other || (!used && new.is_none()) => State::Elsewhere,
                     state => state,
                 };

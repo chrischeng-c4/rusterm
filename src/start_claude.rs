@@ -78,6 +78,15 @@ pub(crate) fn resume_line(id: &str) -> Option<String> {
     (is_valid_session_id(id) && !id.starts_with('-')).then(|| format!("claude --resume {id}"))
 }
 
+/// The line that resumes a read-only Claude Code reviewer session using a
+/// settings file in the channel's data folder so the typed line stays short and
+/// safe (#515, Rules 6 and 8).
+pub(crate) fn read_only_resume_line(id: &str, settings_file: &std::path::Path) -> Option<String> {
+    let base = resume_line(id)?;
+    let flags = crate::roles::claude_read_only_resume_args(settings_file);
+    Some(format!("{base} {flags}"))
+}
+
 /// The ids of the Claude Code sessions that other tabs than `tab_id` hold, in
 /// all workspaces.
 pub(crate) fn open_elsewhere(rusterm: &Rusterm, tab_id: &str) -> Vec<String> {
@@ -114,6 +123,10 @@ pub(crate) struct Click {
     pub typed: Typed,
     /// What the tab keeps of the effort of its conversations.
     pub efforts: crate::effort::Efforts,
+    /// Whether this tab's agent runs read-only (`--role reviewer`, #515).
+    pub read_only: bool,
+    /// Working folder used for Claude Code's `denyWrite` when resuming read-only.
+    pub folder: Option<std::path::PathBuf>,
 }
 
 /// `None` when another tab has the conversation `id`. Reads no file.
@@ -138,6 +151,8 @@ pub(crate) fn resume_now(rusterm: &Rusterm, tab_id: &str, id: &str) -> Option<Cl
         places: Places::current(),
         typed: rusterm.typed.clone(),
         efforts: tab.efforts.clone(),
+        read_only: rusterm.is_claude_conversation_read_only(tab, id),
+        folder: tab.path.clone(),
     })
 }
 
@@ -172,7 +187,21 @@ impl Click {
         if !resume_once::bring(&mut guard, &self.places, &self.binding, &free) {
             return Err(guard.unknown(&self.id));
         }
-        let line = resume_line(&free.end).ok_or_else(|| guard.unknown(&self.id))?;
+        let data_dir = crate::restart_window::data_dir();
+        let socket = crate::control::default_socket_path();
+        let read_only_settings = crate::roles::resolve_claude_read_only_resume(
+            self.read_only,
+            self.folder.as_deref(),
+            data_dir.as_deref(),
+            &socket,
+            Some(self.binding.auth_source.as_str()),
+        )
+        .map_err(|_| guard.unknown(&self.id))?;
+        let line = match read_only_settings {
+            Some(settings_file) => read_only_resume_line(&free.end, &settings_file)
+                .ok_or_else(|| guard.unknown(&self.id))?,
+            None => resume_line(&free.end).ok_or_else(|| guard.unknown(&self.id))?,
+        };
         let effort = crate::effort::of(&self.efforts, &[&free.end, &self.id]);
         let line = crate::effort::with(line, effort);
         Ok((free.end, self.binding.auth_source.claude_line(&line)))

@@ -125,6 +125,11 @@ fn only_a_strict_session_id_is_resumed() {
     let id = "550e8400-e29b-41d4-a716-446655440000";
     let line = format!("claude --resume {id}");
     assert_eq!(resume_line(id), Some(line));
+    let ro = read_only_resume_line(id, std::path::Path::new("/tmp/ro/a'b.json")).unwrap();
+    assert_eq!(
+        ro,
+        format!("claude --resume {id} --permission-mode dontAsk --tools Read,Glob,Grep,Bash --settings '/tmp/ro/a'\\''b.json'")
+    );
     for bad in ["", "-p", "--help", "a b", "a;b", "a\nb", "$(id)", "../x"] {
         assert_eq!(resume_line(bad), None, "{bad:?}");
     }

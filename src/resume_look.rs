@@ -576,6 +576,7 @@ fn decide(
     if early.is_some() {
         tab.taken_up_early = early;
     }
+    let previous_id = tab.claude_session_id.clone();
     tab.counted_resume = claude.and_then(|info| info.resumed.clone());
     tab.claude_session_id = next.id;
     tab.resume_pending = next.resume_pending;
@@ -604,6 +605,32 @@ fn decide(
         }
     }
     tab.tidy_waiting();
+    // Rule 7 (#515): bind the read-only mark to the launched conversation ID
+    // (and any continuation of it), never to a fresh conversation started by
+    // hand in the same tab. Inner Claude sessions are already filtered out by #573.
+    match tab.claude_session_id.clone() {
+        Some(next_id) => {
+            if tab.read_only_launch {
+                tab.read_only_sessions.insert(next_id);
+                tab.read_only_launch = false;
+                tab.read_only = true;
+            } else if tab.read_only_sessions.contains(&next_id) {
+                tab.read_only = true;
+            } else if previous_id.as_deref().is_some_and(|prev| {
+                tab.read_only_sessions.contains(prev) && links.leads_to(prev, &next_id, None)
+            }) {
+                tab.read_only_sessions.insert(next_id);
+                tab.read_only = true;
+            } else {
+                tab.read_only = false;
+            }
+        }
+        None => {
+            if !tab.read_only_launch && !tab.resume_pending && tab.waiting_agy().is_none() {
+                tab.read_only = false;
+            }
+        }
+    }
     if next.name.is_some() {
         tab.former_name.clone_from(&next.name);
     }
@@ -697,6 +724,11 @@ fn copy_conversation(from: Session, to: &mut Session) {
     to.named_here = from.named_here;
     to.claude_name = from.claude_name;
     to.resume_pending = from.resume_pending;
+    to.read_only = from.read_only;
+    to.read_only_launch = from.read_only_launch;
+    to.read_only_agent = from.read_only_agent;
+    to.read_only_saw_agent = from.read_only_saw_agent;
+    to.read_only_sessions = from.read_only_sessions;
     to.changes = from.changes;
 }
 
@@ -1371,5 +1403,112 @@ mod name_source_tests {
             changes.list.back().map(|c| &c.event),
             Some(&Event::Seen(inner))
         );
+    }
+
+    #[test]
+    fn rule_7_read_only_binds_to_launched_conversation_and_not_hand_started_one() {
+        use crate::{Program, Status};
+
+        let mut tab = Session::new("~", None, Program::Claude, Status::Idle);
+        tab.read_only = true;
+        tab.read_only_launch = true;
+
+        let sight_for = |id: Option<&str>, ended: bool| Sight {
+            claude: id.map(|id| ClaudeSessionInfo {
+                id: id.to_owned(),
+                name: None,
+                derived: false,
+                auto: false,
+                resumed: None,
+                inner: false,
+            }),
+            ended,
+            reports: Some(false),
+            signed_in: true,
+            keep: false,
+        };
+        let chains = Chains::default();
+        let mut links = Links::of(&chains);
+
+        // 1. First conversation after read-only launch binds to read_only_sessions.
+        let _ = decide(
+            &mut tab,
+            &sight_for(Some("ro-1"), false),
+            &mut links,
+            None,
+            &|_| false,
+        );
+        assert!(!tab.read_only_launch);
+        assert!(tab.read_only);
+        assert!(tab.read_only_sessions.contains("ro-1"));
+        assert!(tab.is_claude_read_only("ro-1"));
+
+        // 2. When ro-1 ends, tab.read_only clears, while ro-1 stays remembered.
+        let _ = decide(&mut tab, &sight_for(None, true), &mut links, None, &|_| {
+            false
+        });
+        assert!(!tab.read_only);
+        assert!(tab.is_claude_read_only("ro-1"));
+
+        // 3. A fresh conversation started by hand in the same tab gets NO mark.
+        let _ = decide(
+            &mut tab,
+            &sight_for(Some("hand-2"), false),
+            &mut links,
+            None,
+            &|_| false,
+        );
+        assert!(!tab.read_only);
+        assert!(!tab.read_only_sessions.contains("hand-2"));
+        assert!(!tab.is_claude_read_only("hand-2"));
+        assert!(tab.is_claude_read_only("ro-1"));
+    }
+
+    #[test]
+    fn rule_7_plain_tab_and_inner_claude_never_pollute_read_only_sessions() {
+        use crate::{Program, Status};
+
+        let mut plain = Session::new("~", None, Program::Shell, Status::Idle);
+        let sight = Sight {
+            claude: Some(ClaudeSessionInfo {
+                id: "hand-1".to_owned(),
+                name: None,
+                derived: false,
+                auto: false,
+                resumed: None,
+                inner: false,
+            }),
+            ended: false,
+            reports: Some(false),
+            signed_in: true,
+            keep: false,
+        };
+        let chains = Chains::default();
+        let mut links = Links::of(&chains);
+        let _ = decide(&mut plain, &sight, &mut links, None, &|_| false);
+        assert!(!plain.read_only);
+        assert!(plain.read_only_sessions.is_empty());
+
+        // Inner Claude (`keep = true` as filtered by #573) leaves outer read-only intact.
+        let mut outer = Session::new("~", None, Program::Claude, Status::Idle);
+        outer.claude_session_id = Some("outer-ro".to_owned());
+        outer.read_only = true;
+        outer.read_only_sessions.insert("outer-ro".to_owned());
+        let inner = Sight {
+            claude: Some(ClaudeSessionInfo {
+                id: "inner-hand".to_owned(),
+                name: None,
+                derived: false,
+                auto: false,
+                resumed: None,
+                inner: true,
+            }),
+            keep: true,
+            ..sight
+        };
+        let _ = decide(&mut outer, &inner, &mut links, None, &|_| false);
+        assert!(outer.read_only);
+        assert_eq!(outer.claude_session_id.as_deref(), Some("outer-ro"));
+        assert!(!outer.read_only_sessions.contains("inner-hand"));
     }
 }
