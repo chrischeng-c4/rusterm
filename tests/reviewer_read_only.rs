@@ -51,7 +51,15 @@ fn script(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-const STANDIN_AGENT: &str = r#"printf '%s\0' "$@" > "$OUT/args.tmp"
+const STANDIN_AGENT: &str = r#"if [ "${1-}" = "--version" ]; then
+    case "$0" in
+        *claude) echo "2.1.358 (Claude Code)" ;;
+        *codex) echo "codex-cli 0.180.0" ;;
+        *) echo "0.0.0" ;;
+    esac
+    exit 0
+fi
+printf '%s\0' "$@" > "$OUT/args.tmp"
 printf '%s' "$0" > "$OUT/program"
 pwd -P > "$OUT/cwd"
 /bin/mv "$OUT/args.tmp" "$OUT/args"
@@ -1605,6 +1613,128 @@ fn codex_read_only_mcp_configs_do_not_enable_experimental_network_and_brief_says
             && brief.contains("commit"),
         "start text must tell read-only Codex reviewer not to try gh and to read local git diff: {brief}"
     );
+}
+
+#[test]
+fn read_only_version_check_accepts_same_major_and_refuses_older_other_major_or_unreadable() {
+    use rusterm::agent_catalog::AgentKind;
+    use rusterm::roles::check_read_only_version;
+
+    // Claude Code: >= 2.1.358, < 3.
+    for ok in ["2.1.358 (Claude Code)", "2.1.359", "2.2.0", "2.99.9-rc.1"] {
+        assert!(check_read_only_version(AgentKind::Claude, ok).is_ok(), "{ok}");
+    }
+    for bad in ["2.1.357", "2.0.0", "3.0.0", "1.99.9", "claude unknown", ""] {
+        let err = check_read_only_version(AgentKind::Claude, bad).unwrap_err();
+        assert!(
+            err.contains("claude") && err.contains("2.1.358") && err.contains("--writable"),
+            "{bad}: {err}"
+        );
+    }
+
+    // Codex: >= 0.180.0, < 1.
+    for ok in ["codex-cli 0.180.0", "codex-cli 0.180.1", "0.250.0"] {
+        assert!(check_read_only_version(AgentKind::Codex, ok).is_ok(), "{ok}");
+    }
+    for bad in ["codex-cli 0.179.9", "codex-cli 1.0.0", "codex dev", ""] {
+        let err = check_read_only_version(AgentKind::Codex, bad).unwrap_err();
+        assert!(
+            err.contains("codex") && err.contains("0.180.0") && err.contains("--writable"),
+            "{bad}: {err}"
+        );
+    }
+
+    // End-to-end: older, next-major, unreadable, and failing --version are refused before tab.open / git.
+    for (label, script_body) in [
+        ("older claude", "echo '2.1.357 (Claude Code)'; exit 0"),
+        ("next major claude", "echo '3.0.0 (Claude Code)'; exit 0"),
+        ("unreadable claude", "echo 'dev build'; exit 0"),
+        ("failing --version", "exit 1"),
+    ] {
+        let w = World::new();
+        script(
+            &w.dir.join("bin/claude"),
+            &format!("if [ \"${{1-}}\" = \"--version\" ]; then {script_body}; fi\n{STANDIN_AGENT}"),
+        );
+        let app = MockApp::start(&w.dir, claude_reviewer_profile(), &w.repo, "claude");
+        let out = w.cli(
+            &app.socket,
+            &[
+                "tab",
+                "open",
+                "--cwd",
+                w.plain.to_str().unwrap(),
+                "--role",
+                "reviewer",
+            ],
+        );
+        assert_ne!(out.status.code(), Some(0), "{label} must be refused");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("claude") && stderr.contains("--writable"),
+            "{label}: {stderr}"
+        );
+        assert!(
+            !app.methods().iter().any(|m| m == "tab.open"),
+            "{label} opened a tab: {:?}",
+            app.methods()
+        );
+    }
+
+    // Newer same-major Claude and Codex succeed with read_only: true.
+    let w_ok = World::new();
+    script(
+        &w_ok.dir.join("bin/claude"),
+        &format!("if [ \"${{1-}}\" = \"--version\" ]; then echo '2.9.0 (Claude Code)'; exit 0; fi\n{STANDIN_AGENT}"),
+    );
+    let app_ok = MockApp::start(&w_ok.dir, claude_reviewer_profile(), &w_ok.repo, "claude");
+    let out_ok = w_ok.cli(
+        &app_ok.socket,
+        &[
+            "tab",
+            "open",
+            "--cwd",
+            w_ok.plain.to_str().unwrap(),
+            "--role",
+            "reviewer",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&out_ok.stdout).unwrap()["read_only"], true);
+
+    // Older Codex on wt new refuses before worktree/branch/tab.
+    let w_codex = World::new();
+    script(
+        &w_codex.dir.join("bin/codex"),
+        &format!("if [ \"${{1-}}\" = \"--version\" ]; then echo 'codex-cli 0.179.9'; exit 0; fi\n{STANDIN_AGENT}"),
+    );
+    let app_codex = MockApp::start(
+        &w_codex.dir,
+        json!({"profile_id": "default", "name": "Default", "auth_source": "native"}),
+        &w_codex.repo,
+        "codex",
+    );
+    let out_codex = w_codex.cli(
+        &app_codex.socket,
+        &[
+            "wt",
+            "new",
+            "old-codex-rev",
+            "--base",
+            "main",
+            "--role",
+            "reviewer",
+        ],
+    );
+    assert_ne!(out_codex.status.code(), Some(0));
+    assert!(!app_codex.methods().iter().any(|m| m == "tab.open"));
+    assert!(!w_codex.repo.parent().unwrap().join("old-codex-rev").exists());
 }
 
 #[test]

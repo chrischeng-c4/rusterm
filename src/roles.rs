@@ -831,6 +831,63 @@ pub fn merge_claude_settings(base_json: &str, read_only: &Value) -> Value {
     Value::Object(merged)
 }
 
+/// Extracts the first `MAJOR.MINOR.PATCH` triple from an agent `--version`
+/// string (for example `"2.1.358 (Claude Code)"` or `"codex-cli 0.180.0"`).
+pub fn parse_agent_version(raw: &str) -> Option<(u64, u64, u64)> {
+    for word in raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-') {
+        let trimmed = word.trim_start_matches(['v', 'V']);
+        let core = trimmed.split('-').next().unwrap_or(trimmed);
+        let mut parts = core.split('.');
+        let (Some(maj), Some(min), Some(pat)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if parts.next().is_some() {
+            continue;
+        }
+        if let (Ok(maj), Ok(min), Ok(pat)) =
+            (maj.parse::<u64>(), min.parse::<u64>(), pat.parse::<u64>())
+        {
+            return Some((maj, min, pat));
+        }
+    }
+    None
+}
+
+/// Checks whether `raw_output` from `<agent> --version` is inside the accepted
+/// read-only range (`>= measured_version, < major + 1`) (#515, Rule 5).
+/// Newer versions in the same major line are assumed compatible and are not
+/// individually measured.
+pub fn check_read_only_version(
+    agent: AgentKind,
+    raw_output: &str,
+) -> Result<(u64, u64, u64), String> {
+    let ReadOnlySupport::Supported { measured_version } = read_only_support(agent) else {
+        return Err(format!(
+            "--role reviewer with {} is refused: no reliable read-only mode is recorded. Choose another agent or pass --writable (MCP: writable: true) if the user explicitly agreed to write access.",
+            agent.as_str()
+        ));
+    };
+    let Some(min_ver @ (m_maj, _, _)) = parse_agent_version(measured_version) else {
+        return Err(format!(
+            "--role reviewer with {} is refused: invalid measured version {measured_version:?} in table. Pass --writable (MCP: writable: true) if the user explicitly agreed to write access.",
+            agent.as_str()
+        ));
+    };
+    let next_major = m_maj + 1;
+    let name = agent.as_str();
+    let Some(found @ (maj, min, pat)) = parse_agent_version(raw_output) else {
+        return Err(format!(
+            "--role reviewer with {name} is refused: could not read version from `{name} --version` (accepted: >= {measured_version}, < {next_major}). Choose another agent or pass --writable (MCP: writable: true) if the user explicitly agreed to write access."
+        ));
+    };
+    if maj != m_maj || found < min_ver {
+        return Err(format!(
+            "--role reviewer with {name} is refused: version {maj}.{min}.{pat} is outside the accepted range (>= {measured_version}, < {next_major}). Choose another agent or pass --writable (MCP: writable: true) if the user explicitly agreed to write access."
+        ));
+    }
+    Ok(found)
+}
+
 /// Resolves the effective `read_only` value for `(role, agent, writable)`.
 /// Refuses `--writable` without `--role reviewer`, and refuses unsupported
 /// reviewer agents without `--writable`.

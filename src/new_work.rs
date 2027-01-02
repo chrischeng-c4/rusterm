@@ -464,24 +464,36 @@ fn check_agent_options(
         let auth_source = explicit_auth_source
             .or(selection.profile_auth_source.as_deref())
             .or(catalog_env.auth_source.as_deref());
-        if crate::agent_catalog::lookup_program(
+        let Some(program) = crate::agent_catalog::lookup_program(
             agent.name(),
             catalog_env.path.as_deref(),
             auth_source,
             catalog_env.claude_program.as_deref(),
-        )
-        .is_none()
-        {
+        ) else {
             return Err(format!(
                 "{} is not installed (not found in PATH).",
                 agent.name()
             ));
-        }
-        if agent == Agent::Claude && auth_source.is_some_and(|s| s != "native") {
+        };
+        let version_program = if agent == Agent::Claude && auth_source.is_some_and(|s| s != "native")
+        {
             let real = crate::auth::binary()?;
             if !crate::agent_catalog::is_executable(&real) {
                 return Err(format!("{} is not executable.", real.display()));
             }
+            real
+        } else {
+            program
+        };
+        if read_only == Some(true) {
+            let Some(kind) = crate::agent_catalog::AgentKind::parse(agent.name()) else {
+                return Err(format!(
+                    "--role reviewer with {} is refused: unknown agent.",
+                    agent.name()
+                ));
+            };
+            let output = probe_program_version(&version_program, catalog_env)?;
+            crate::roles::check_read_only_version(kind, &output)?;
         }
     }
     if let Some(prompt) = prompt {
@@ -496,6 +508,73 @@ fn check_agent_options(
         }
     }
     Ok((warnings, read_only))
+}
+
+fn probe_program_version(
+    program: &Path,
+    catalog_env: &crate::agent_catalog::Env,
+) -> Result<String, String> {
+    let mut cmd = Command::new(program);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(path) = &catalog_env.path {
+        cmd.env("PATH", path);
+    }
+    for (k, v) in &catalog_env.extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().map_err(|err| {
+        format!(
+            "--role reviewer refused: cannot run `{} --version`: {err}. Pass --writable (MCP: writable: true) if the user explicitly agreed to write access.",
+            program.display()
+        )
+    })?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_end(&mut stdout);
+                }
+                if let Some(mut err) = child.stderr.take() {
+                    let _ = err.read_to_end(&mut stderr);
+                }
+                if !status.success() {
+                    return Err(format!(
+                        "--role reviewer refused: `{} --version` exited with {status}. Pass --writable (MCP: writable: true) if the user explicitly agreed to write access.",
+                        program.display()
+                    ));
+                }
+                let text = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&stdout),
+                    String::from_utf8_lossy(&stderr)
+                );
+                return Ok(text);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "--role reviewer refused: `{} --version` timed out. Pass --writable (MCP: writable: true) if the user explicitly agreed to write access.",
+                        program.display()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "--role reviewer refused: failed waiting for `{} --version`: {err}. Pass --writable (MCP: writable: true) if the user explicitly agreed to write access.",
+                    program.display()
+                ));
+            }
+        }
+    }
 }
 
 fn codex_home_for_check(extra_env: &[(OsString, OsString)]) -> Option<PathBuf> {
