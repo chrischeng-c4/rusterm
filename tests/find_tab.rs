@@ -298,6 +298,20 @@ fn short_name_finds_prefixed_tab_in_own_workspace_and_never_crosses() {
         "expected hint naming notes:only-folder (#{d_folder_sid}), got: {stderr_folder}"
     );
 
+    // Confirm neither cross-workspace tab received any text.
+    let history = win.rpc("msg.history", json!({ "limit": 50 }));
+    let sent_to_d_only = history["messages"]
+        .as_array()
+        .unwrap_or(&Vec::new())
+        .iter()
+        .any(|m| m["session_id"] == d_only_sid || m["to"] == "only-notes");
+    assert!(!sent_to_d_only, "only-notes received text: {history}");
+    let folder_screen = win.rpc("tab.read", json!({ "session_id": d_folder_sid, "lines": 20 }));
+    assert!(
+        !folder_screen["text"].as_str().unwrap_or("").contains("should-not-send"),
+        "only-folder received text: {folder_screen}"
+    );
+
     // Whole name `notes:reviewer` still explicitly reaches `notes`.
     let explicit = win.run_cli(&["tab", "wait", "notes:reviewer", "--json"], &envs);
     assert_eq!(explicit["session_id"], d_rev_sid);
@@ -453,7 +467,7 @@ fn ask_to_uses_shared_lookup_and_accepts_only_own_live_console() {
         );
     }
 
-    // Valid console targets (short, whole, number, uuid) are accepted (exit 1 only on timeout, not refused target).
+    // Valid console targets (short, whole, number, uuid) are accepted and time out with exit 0.
     for good in [
         "console".to_owned(),
         "rusterm:console".to_owned(),
@@ -465,12 +479,22 @@ fn ask_to_uses_shared_lookup_and_accepts_only_own_live_console() {
             &envs,
             Some(q.as_bytes()),
         );
+        let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            !stderr.contains("not this workspace's live console")
-                && !stderr.contains("not found")
-                && !stderr.contains("ambiguous_target"),
-            "valid --to {good} was refused: {stderr}"
+            out.status.success(),
+            "valid --to {good} failed ({}): stdout={stdout} stderr={stderr}",
+            out.status
+        );
+        let answer: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("valid --to {good} invalid json ({e}): {stdout}"));
+        assert_eq!(
+            answer["result"], "not_answered",
+            "valid --to {good} unexpected result: {answer}"
+        );
+        assert_eq!(
+            answer["reason"], "timeout",
+            "valid --to {good} unexpected reason: {answer}"
         );
     }
 }
@@ -513,4 +537,136 @@ fn not_started_tab_found_by_case_insensitive_short_name() {
     let st = win.rpc("tab.status", json!({ "target": "sleeping" }));
     assert_eq!(st["tab_id"], tab_uuid);
     assert_eq!(st["status"], "not_started");
+}
+
+#[test]
+fn duplicate_workspace_caller_does_not_reach_other_dup_workspace() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = Scratch::new("ft-dup-ws");
+    let ro_dir = dir.0.join("ro");
+    fs::create_dir_all(&ro_dir).unwrap();
+    let saved_file = ro_dir.join("workspaces.json");
+    let f_one = dir.folder("dup-one");
+    let f_two = dir.folder("dup-two");
+    let caller_uuid = "aaaa1111-2222-3333-4444-555555555555";
+    let rev_uuid = "bbbb1111-2222-3333-4444-555555555555";
+    fs::write(
+        &saved_file,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "selected": 0,
+            "workspace_sort": "manual",
+            "workspaces": [
+                {
+                    "name": "dup",
+                    "folder": f_one,
+                    "selected": 0,
+                    "tabs": [{
+                        "tab_id": caller_uuid,
+                        "folder": f_one,
+                        "session_name": "dup:console"
+                    }]
+                },
+                {
+                    "name": "dup",
+                    "folder": f_two,
+                    "selected": 0,
+                    "tabs": [{
+                        "tab_id": rev_uuid,
+                        "folder": f_two,
+                        "session_name": "dup:reviewer"
+                    }]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Make folder read-only so first-start repair keeps both `dup` workspaces.
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    struct RestorePerm(PathBuf);
+    impl Drop for RestorePerm {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _restore = RestorePerm(ro_dir);
+
+    let mut win = ControlWin::open("ft-dup-ws", Some(saved_file));
+    // Confirm both workspaces stayed named `dup`.
+    let listed = win.rpc("workspace.list", json!({}));
+    assert_eq!(listed["workspaces"][0]["name"], "dup");
+    assert_eq!(listed["workspaces"][1]["name"], "dup");
+
+    let caller_sid = win.rpc("tab.status", json!({ "session_id": caller_uuid }))["session_id"]
+        .as_u64()
+        .unwrap();
+    // Start the second workspace's tab so we can verify no text arrives in its PTY.
+    let started = win.rpc("tab.focus", json!({ "session_id": rev_uuid }));
+    let rev_sid = started["session_id"].as_u64().unwrap();
+
+    let caller_env = win.caller_env(caller_sid, "dup");
+    let envs = env_refs(&caller_env);
+
+    let wait_out = win.run_cli_raw(&["tab", "wait", "reviewer", "--json"], &envs, None);
+    assert!(
+        !wait_out.status.success(),
+        "tab wait reviewer from dup[0] must not find dup[1]'s reviewer: stdout={}",
+        String::from_utf8_lossy(&wait_out.stdout)
+    );
+
+    let msg_out = win.run_cli_raw(
+        &["msg", "send", "reviewer", "must-not-arrive", "--json"],
+        &envs,
+        None,
+    );
+    assert!(
+        !msg_out.status.success(),
+        "msg send reviewer from dup[0] must fail: stdout={}",
+        String::from_utf8_lossy(&msg_out.stdout)
+    );
+
+    let screen = win.rpc("tab.read", json!({ "session_id": rev_sid, "lines": 20 }));
+    assert!(
+        !screen["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("must-not-arrive"),
+        "dup[1]'s reviewer received text: {screen}"
+    );
+}
+
+#[test]
+fn legacy_cross_workspace_hint_names_real_selector_not_folder_collision() {
+    let dir = Scratch::new("ft-legacy-hint");
+    let f_r = dir.folder("r-dir");
+    let f_assets = dir.folder("assets");
+    let f_legacy = dir.folder("legacy");
+    let mut win = ControlWin::open("ft-legacy-hint", None);
+
+    win.rpc("workspace.create", json!({ "name": "rusterm", "folder": f_r }));
+    let caller = open_tab(&mut win, "rusterm", &f_r, Some("rusterm:console"));
+    let caller_sid = caller["session_id"].as_u64().unwrap();
+
+    win.rpc("workspace.create", json!({ "name": "notes", "folder": f_assets }));
+    let tab_a = open_tab(&mut win, "notes", &f_assets, Some("legacy"));
+    let tab_a_sid = tab_a["session_id"].as_u64().unwrap();
+    let _tab_b = open_tab(&mut win, "notes", &f_legacy, None);
+
+    let caller_env = win.caller_env(caller_sid, "rusterm");
+    let envs = env_refs(&caller_env);
+    let out = win.run_cli_raw(&["tab", "wait", "assets", "--json"], &envs, None);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!("legacy (workspace 'notes', #{tab_a_sid})"))
+            && !stderr.contains("notes:legacy"),
+        "hint must show real legacy name without synthesizing notes:legacy, got: {stderr}"
+    );
+
+    // Following the hinted selector `legacy` resolves back to tab A, NOT tab B.
+    let resolved = win.run_cli(&["tab", "wait", "legacy", "--json"], &envs);
+    assert_eq!(resolved["session_id"], tab_a_sid);
 }
