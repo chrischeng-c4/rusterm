@@ -440,6 +440,13 @@ fn check_agent_options(
             None
         }
     };
+    if read_only == Some(true) && agent == Agent::Codex {
+        if let Some(codex_home) = codex_home_for_check(&catalog_env.extra_env) {
+            if let Some(reason) = crate::roles::codex_rules_refusal(&codex_home) {
+                return Err(reason);
+            }
+        }
+    }
     let validation = crate::agent_catalog::validate(
         agent.name(),
         selection.model.as_deref(),
@@ -482,6 +489,21 @@ fn check_agent_options(
         }
     }
     Ok((warnings, read_only))
+}
+
+fn codex_home_for_check(extra_env: &[(OsString, OsString)]) -> Option<PathBuf> {
+    let lookup = |key: &str| {
+        extra_env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var_os(key))
+            .filter(|v| !v.is_empty())
+    };
+    lookup("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| lookup("HOME").map(|h| PathBuf::from(h).join(".codex")))
 }
 
 fn check(
@@ -1033,7 +1055,14 @@ pub(crate) fn start(
         checked.read_only == Some(true),
     );
     let ro_socket = fs::canonicalize(&env.socket).unwrap_or_else(|_| env.socket.clone());
-    let ro_meta = (checked.read_only == Some(true)).then(|| json!({ "socket": ro_socket }));
+    let ro_exe = fs::canonicalize(&env.exe).unwrap_or_else(|_| env.exe.clone());
+    let ro_meta = (checked.read_only == Some(true)).then(|| {
+        if checked.agent == Agent::Codex {
+            json!({ "socket": ro_socket, "exe": ro_exe })
+        } else {
+            json!({ "socket": ro_socket })
+        }
+    });
     let launch = Launch::new(&env.temp, checked.agent, &args, ro_meta.as_ref()).map_err(in_repo)?;
     let line = format!(
         "{} {GROUP} {EXEC} {}",
@@ -1215,7 +1244,40 @@ pub fn exec(dir: &Path) -> i32 {
     // Rush adds these to a `claude` that it runs. It does not run this one, and
     // these arguments have no settings of their own.
     let brief = std::env::var_os(var!("AGENT_CONTEXT")).as_deref() != Some(OsStr::from_bytes(b"0"));
-    if let Some(ro_meta) = read_only_meta.as_ref().filter(|_| agent == Agent::Claude) {
+    if let Some(ro_meta) = read_only_meta.as_ref().filter(|_| agent == Agent::Codex) {
+        let Some(socket_str) = ro_meta["socket"].as_str().filter(|s| !s.is_empty()) else {
+            let why =
+                "read-only launch metadata is missing control socket; refusing to start weaker.";
+            report(dir, &format!("error {why}"));
+            eprintln!("{CLI} {GROUP}: {why}");
+            return 1;
+        };
+        let Some(exe_str) = ro_meta["exe"].as_str().filter(|s| !s.is_empty()) else {
+            let why =
+                "read-only launch metadata is missing executable path; refusing to start weaker.";
+            report(dir, &format!("error {why}"));
+            eprintln!("{CLI} {GROUP}: {why}");
+            return 1;
+        };
+        let mcp_args =
+            match crate::roles::codex_read_only_mcp_args(Path::new(exe_str), Path::new(socket_str))
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    let why = format!("{e}; refusing to start weaker.");
+                    report(dir, &format!("error {why}"));
+                    eprintln!("{CLI} {GROUP}: {why}");
+                    return 1;
+                }
+            };
+        let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+        args.splice(at..at, mcp_args);
+        if brief {
+            let offered = std::env::var(crate::start_hook::ARGS).unwrap_or_default();
+            let added = crate::start_hook::launch_args_for(&offered, agent.name(), &args);
+            args.splice(0..0, added);
+        }
+    } else if let Some(ro_meta) = read_only_meta.as_ref().filter(|_| agent == Agent::Claude) {
         let Some(socket_str) = ro_meta["socket"].as_str().filter(|s| !s.is_empty()) else {
             let why =
                 "read-only launch metadata is missing control socket; refusing to start weaker.";
@@ -1587,9 +1649,12 @@ pub(crate) fn start_in_folder(
         read_only == Some(true),
     );
     let ro_socket = fs::canonicalize(&env.socket).unwrap_or_else(|_| env.socket.clone());
+    let ro_exe = fs::canonicalize(&env.exe).unwrap_or_else(|_| env.exe.clone());
     let ro_meta = (read_only == Some(true)).then(|| {
         let mut obj = json!({ "socket": ro_socket });
-        if let Some(dir) = &local_cwd {
+        if agent == Agent::Codex {
+            obj["exe"] = json!(ro_exe);
+        } else if let Some(dir) = &local_cwd {
             obj["cwd"] = json!(dir);
         }
         obj

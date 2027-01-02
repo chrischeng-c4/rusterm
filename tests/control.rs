@@ -2580,7 +2580,7 @@ fn profile_roles_read_set_reset_and_running_tabs_stay_untouched() {
     assert_eq!(before["roles"]["console"]["effort"], "low");
     assert_eq!(before["roles"]["worker"]["agent"], "agy");
     assert_eq!(before["roles"]["reviewer"]["agent"], "codex");
-    assert_eq!(before["roles"]["reviewer"]["read_only"], false);
+    assert_eq!(before["roles"]["reviewer"]["read_only"], true);
     assert_eq!(before["roles"]["planner"]["agent"], "claude");
     assert_eq!(before["roles"]["planner"]["model"], "opus");
     assert_eq!(before["roles"]["planner"]["effort"], "high");

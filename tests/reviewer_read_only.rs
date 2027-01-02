@@ -573,25 +573,14 @@ fn mcp_open_tab_and_new_worktree_pass_identical_read_only_options() {
 #[test]
 fn unsupported_reviewer_agents_are_refused_before_any_change() {
     let w = World::new();
-    // Default reviewer is codex (currently unsupported).
+    // `agy` is unsupported in read-only mode.
     let app = MockApp::start(
         &w.dir,
         json!({"profile_id": "default", "name": "Default", "auth_source": "native"}),
         &w.repo,
-        "codex",
+        "agy",
     );
     for (label, args) in [
-        (
-            "tab open default codex",
-            vec![
-                "tab",
-                "open",
-                "--cwd",
-                w.plain.to_str().unwrap(),
-                "--role",
-                "reviewer",
-            ],
-        ),
         (
             "tab open agy override",
             vec![
@@ -606,7 +595,7 @@ fn unsupported_reviewer_agents_are_refused_before_any_change() {
             ],
         ),
         (
-            "wt new default codex",
+            "wt new agy override",
             vec![
                 "wt",
                 "new",
@@ -615,6 +604,8 @@ fn unsupported_reviewer_agents_are_refused_before_any_change() {
                 "main",
                 "--role",
                 "reviewer",
+                "--agent",
+                "agy",
             ],
         ),
     ] {
@@ -648,6 +639,7 @@ fn writable_opt_in_allows_unsupported_reviewer_and_reports_false() {
         &w.repo,
         "codex",
     );
+    // Explicit `--writable` allows launching with `read_only: false`.
     let out = w.cli(
         &app.socket,
         &[
@@ -671,8 +663,8 @@ fn writable_opt_in_allows_unsupported_reviewer_and_reports_false() {
     assert_eq!(body["role"], "reviewer");
     assert_eq!(body["read_only"], false);
     let args = w.read_args();
-    assert!(!args.iter().any(|a| a == "--permission-mode"), "{args:?}");
-    assert!(!args.iter().any(|a| a == "--settings"), "{args:?}");
+    assert!(!args.iter().any(|a| a == "--sandbox"), "{args:?}");
+    assert!(!args.iter().any(|a| a == "--ask-for-approval"), "{args:?}");
 
     // MCP writable: true works the same way.
     let w2 = World::new();
@@ -789,14 +781,16 @@ fn profile_roles_reports_reviewer_read_only_support_and_reason() {
     assert!(stdout.contains("read_only: false"), "{stdout}");
     assert!(stdout.contains("no reliable read-only mode"), "{stdout}");
 
-    // Directly check `roles::RoleDefaults::describe()` for claude vs agy vs codex.
+    // Directly check `roles::RoleDefaults::describe()` for codex vs claude vs agy.
     let mut roles = rusterm::roles::RoleDefaults::Empty;
     let default_desc = roles.describe();
-    assert_eq!(default_desc["reviewer"]["read_only"], false);
-    assert_eq!(default_desc["reviewer"]["read_only_supported"], false);
-    assert!(default_desc["reviewer"]["read_only_reason"]
-        .as_str()
-        .is_some_and(|s| s.contains("codex")));
+    assert_eq!(default_desc["reviewer"]["read_only"], true);
+    assert_eq!(default_desc["reviewer"]["read_only_supported"], true);
+    assert_eq!(
+        default_desc["reviewer"]["read_only_measured_version"],
+        "0.180.0"
+    );
+    assert!(default_desc["reviewer"]["read_only_reason"].is_null());
 
     roles
         .set(
@@ -989,16 +983,20 @@ fn assert_codex_read_only_args(args: &[String], expected_socket: &Path) {
     let has = |needle: &str| configs.iter().any(|c| c.contains(needle));
     assert!(has("mcp_servers.rusterm.command="), "{configs:?}");
     assert!(has(r#"mcp_servers.rusterm.args=["mcp"]"#), "{configs:?}");
-    assert!(has("mcp_servers.rusterm.env={RUSTERM_SOCKET="), "{configs:?}");
     assert!(
-        configs
-            .iter()
-            .any(|c| c.contains("RUSTERM_SOCKET=") && c.contains(&expected_socket.to_string_lossy().into_owned())),
+        has("mcp_servers.rusterm.env={RUSTERM_SOCKET="),
+        "{configs:?}"
+    );
+    assert!(
+        configs.iter().any(|c| c.contains("RUSTERM_SOCKET=")
+            && c.contains(&expected_socket.to_string_lossy().into_owned())),
         "{configs:?}"
     );
     assert!(
         has(r#"mcp_servers.rusterm.enabled_tools=["rusterm_send_message","rusterm_ask_user"]"#)
-            || has(r#"mcp_servers.rusterm.enabled_tools=["rusterm_send_message", "rusterm_ask_user"]"#),
+            || has(
+                r#"mcp_servers.rusterm.enabled_tools=["rusterm_send_message", "rusterm_ask_user"]"#
+            ),
         "{configs:?}"
     );
     assert!(
@@ -1133,7 +1131,11 @@ fn codex_reviewer_refused_when_rules_allow_writable_commands() {
             "reviewer",
         ],
     );
-    assert_ne!(out.status.code(), Some(0), "must refuse codex with writable allow rules");
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "must refuse codex with writable allow rules"
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("rules") && stderr.contains("--writable") && stderr.contains("claude"),
@@ -1210,6 +1212,22 @@ fn codex_reviewer_allowed_with_only_prompt_or_read_only_rules() {
     let body: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["read_only"], true);
     assert_codex_read_only_args(&w.read_args(), &app.socket);
+}
+
+#[test]
+fn codex_read_only_mcp_configs_are_valid_toml_with_special_paths() {
+    let exe = Path::new("/tmp/dir with spaces/quote\"here\\bin/rusterm");
+    let sock = Path::new("/tmp/dir with spaces/quote\"here/ctl.sock");
+    let args = rusterm::roles::codex_read_only_mcp_args(exe, sock).expect("valid args");
+    assert_eq!(args.len(), 12, "{args:?}");
+    let mut pairs = args.chunks(2);
+    while let Some([flag, kv]) = pairs.next() {
+        assert_eq!(flag, "-c");
+        let parsed: toml_edit::DocumentMut = kv
+            .parse()
+            .unwrap_or_else(|e| panic!("invalid TOML ({e}): {kv}"));
+        assert!(parsed.contains_key("mcp_servers"), "{kv}");
+    }
 }
 
 #[test]

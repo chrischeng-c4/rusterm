@@ -117,7 +117,7 @@ fn builtin_defaults_match_epic_517() {
     assert_eq!(reviewer.agent, "codex");
     assert_eq!(reviewer.model.as_deref(), Some("gpt-6.3-astra"));
     assert_eq!(reviewer.effort.as_deref(), Some("persistent"));
-    assert_eq!(AgentRole::Reviewer.read_only_flag(), Some(false));
+    assert_eq!(AgentRole::Reviewer.read_only_flag(), Some(true));
 
     let planner = AgentRole::Planner.default_spec();
     assert_eq!(planner.agent, "claude");
@@ -265,7 +265,7 @@ fn malformed_and_unknown_roles_warn_preserve_raw_values_and_never_substitute() {
     assert_eq!(described["console"]["source"], "profile");
     assert!(described["console"]["warning"].is_string());
     assert_eq!(described["reviewer"]["source"], "default");
-    assert_eq!(described["reviewer"]["read_only"], false);
+    assert_eq!(described["reviewer"]["read_only"], true);
 }
 
 #[test]
@@ -345,13 +345,13 @@ fn precedence_and_agent_override_drop_prior_model_and_effort() {
     assert_eq!(r.model.as_deref(), Some("gemini-4-neon"));
     assert_eq!(r.effort.as_deref(), Some("medium"));
 
-    // Reviewer always reports read_only: Some(false) until #515.
+    // Default reviewer (codex) now supports read-only via per-session MCP (#515, A10).
     let rev = resolve_role(&roles, AgentRole::Reviewer, &RoleFlags::default()).unwrap();
     assert_eq!(rev.source, RoleSource::Default);
     assert_eq!(rev.agent, "codex");
     assert_eq!(rev.model.as_deref(), Some("gpt-6.3-astra"));
     assert_eq!(rev.effort.as_deref(), Some("persistent"));
-    assert_eq!(rev.read_only, Some(false));
+    assert_eq!(rev.read_only, Some(true));
 
     // Partial profile entry (`agent` only) does not mix in another agent's defaults.
     roles.set(AgentRole::Console, "codex", None, None).unwrap();
@@ -1092,7 +1092,7 @@ fn every_role_appears_in_help_errors_and_mcp_schemas() {
                 values.contains(&name),
                 "role {name:?} missing from {tool_name} role enum: {values:?}"
             );
-            if role.read_only_flag() == Some(false) {
+            if role.read_only_flag() == Some(false) || role == AgentRole::Reviewer {
                 let desc = tool["inputSchema"]["properties"]["role"]["description"]
                     .as_str()
                     .unwrap();
@@ -1114,7 +1114,7 @@ fn every_role_appears_in_help_errors_and_mcp_schemas() {
 #[test]
 fn planner_output_and_mcp_text_do_not_say_until_515() {
     assert_eq!(AgentRole::Planner.read_only_flag(), Some(false));
-    assert_eq!(AgentRole::Reviewer.read_only_flag(), Some(false));
+    assert_eq!(AgentRole::Reviewer.read_only_flag(), Some(true));
 
     let started = new_work::Started {
         repository: PathBuf::from("/repo"),
